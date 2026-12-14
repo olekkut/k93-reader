@@ -132,7 +132,7 @@ int main(void) {
         fprintf(stderr, "Migration error (%d): %s\n", rc, err);
     }
     CHECK(rc == SQLITE_OK, "k93_db_apply_migrations failed");
-    CHECK(k93_db_get_schema_version(db) == 5, "schema version must be 5");
+    CHECK(k93_db_get_schema_version(db) == K93_DB_SCHEMA_VERSION, "schema version mismatch");
 
     insert_library_fts(db, "book", 101, "G\xc5\x82\xc3\xb3wna \xc5\x81\xc3\xb3\x64\xc5\xba \xc5\xb9\x64\xc5\xba\x62\xc5\x82o");
     insert_library_fts(db, "book", 102, "\xd0\x81\xd0\xbb\xd0\xba\xd0\xb0 \xd0\xb8 \xd0\x81\xd0\xb6\xd0\xb8\xd0\xba");

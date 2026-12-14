@@ -1,6 +1,7 @@
 #import "K93DictionaryService.h"
 #import "K93HTTPClient.h"
 #import "../core/K93ModuleRegistry.h"
+#import "../engines/K93StarDictManager.h"
 
 NSString * const K93DictionaryErrorDomain = @"org.olekkut.k93reader.dictionary";
 
@@ -12,6 +13,7 @@ NSString * const K93DictionaryErrorDomain = @"org.olekkut.k93reader.dictionary";
 
 @interface K93DictionaryService ()
 @property (nonatomic, strong) K93Database *database;
+@property (nonatomic, strong) K93StarDictManager *starDictManager;
 @end
 
 @implementation K93DictionaryService
@@ -20,15 +22,22 @@ NSString * const K93DictionaryErrorDomain = @"org.olekkut.k93reader.dictionary";
     static K93DictionaryService *shared = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        shared = [[K93DictionaryService alloc] initWithDatabase:[K93Database sharedDatabase]];
+        shared = [[K93DictionaryService alloc] initWithDatabase:[K93Database sharedDatabase]
+                                                starDictManager:[K93StarDictManager sharedManager]];
     });
     return shared;
 }
 
 - (instancetype)initWithDatabase:(K93Database *)database {
+    return [self initWithDatabase:database starDictManager:[K93StarDictManager sharedManager]];
+}
+
+- (instancetype)initWithDatabase:(K93Database *)database
+                 starDictManager:(nullable K93StarDictManager *)starDictManager {
     self = [super init];
     if (self) {
         _database = database ?: [K93Database sharedDatabase];
+        _starDictManager = starDictManager ?: [K93StarDictManager sharedManager];
     }
     return self;
 }
@@ -268,6 +277,8 @@ static NSString *k93_dict_stripHTML(NSString *raw) {
     entry.meanings = meanings;
     entry.source = @"dictionaryapi.dev";
     entry.fromCache = NO;
+    entry.fromOfflineDict = NO;
+    entry.offlineBookName = @"";
     entry.updatedAt = [[NSDate date] timeIntervalSince1970];
     return entry;
 }
@@ -349,11 +360,69 @@ static NSString *k93_dict_stripHTML(NSString *raw) {
     entry.meanings = meanings;
     entry.source = @"wiktionary.org";
     entry.fromCache = NO;
+    entry.fromOfflineDict = NO;
+    entry.offlineBookName = @"";
     entry.updatedAt = [[NSDate date] timeIntervalSince1970];
     return entry;
 }
 
-#pragma mark - Cache Operations
+#pragma mark - Tier-1 Offline StarDict & Tier-2 Cache Operations
+
++ (NSString *)trimWordPreservingCase:(NSString *)word {
+    if (word.length == 0) return @"";
+    NSMutableCharacterSet *trimSet = [[NSCharacterSet whitespaceAndNewlineCharacterSet] mutableCopy];
+    [trimSet formUnionWithCharacterSet:[NSCharacterSet punctuationCharacterSet]];
+    [trimSet formUnionWithCharacterSet:[NSCharacterSet symbolCharacterSet]];
+    return [word stringByTrimmingCharactersInSet:trimSet] ?: @"";
+}
+
+- (nullable K93DictionaryEntry *)offlineStarDictEntryForWord:(NSString *)word
+                                                    language:(nullable NSString *)language {
+    if (!self.starDictManager) return nil;
+    NSString *trimmed = [K93DictionaryService trimWordPreservingCase:word];
+    if (trimmed.length == 0) return nil;
+
+    K93StarDictLookupResult *sdRes = [self.starDictManager lookupWord:trimmed];
+    if (!sdRes) {
+        NSString *norm = [K93DictionaryService normalizeWord:word];
+        if (norm.length > 0 && ![norm isEqualToString:trimmed]) {
+            sdRes = [self.starDictManager lookupWord:norm];
+        }
+    }
+    if (!sdRes || sdRes.definition.length == 0) return nil;
+
+    NSMutableArray<NSString *> *defs = [NSMutableArray array];
+    NSArray<NSString *> *lines = [sdRes.definition componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
+    for (NSString *line in lines) {
+        NSString *clean = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (clean.length > 0) {
+            [defs addObject:clean];
+        }
+    }
+    if (defs.count == 0) {
+        [defs addObject:sdRes.definition];
+    }
+
+    K93DictionaryMeaning *meaning = [[K93DictionaryMeaning alloc] init];
+    meaning.partOfSpeech = sdRes.bookname.length > 0 ? sdRes.bookname : @"Offline Dictionary";
+    meaning.definitions = defs;
+    meaning.examples = @[];
+
+    NSString *matchedWord = sdRes.word.length > 0 ? sdRes.word : trimmed;
+    NSString *resolvedLang = [K93DictionaryService resolveLanguage:language forWord:matchedWord];
+
+    K93DictionaryEntry *entry = [[K93DictionaryEntry alloc] init];
+    entry.word = matchedWord;
+    entry.language = resolvedLang;
+    entry.phonetic = sdRes.phonetic ?: @"";
+    entry.meanings = @[meaning];
+    entry.source = sdRes.bookname.length > 0 ? sdRes.bookname : @"StarDict";
+    entry.fromCache = NO;
+    entry.fromOfflineDict = YES;
+    entry.offlineBookName = sdRes.bookname.length > 0 ? sdRes.bookname : @"StarDict";
+    entry.updatedAt = [[NSDate date] timeIntervalSince1970];
+    return entry;
+}
 
 - (nullable K93DictionaryEntry *)cachedEntryForWord:(NSString *)word
                                            language:(nullable NSString *)language {
@@ -373,6 +442,8 @@ static NSString *k93_dict_stripHTML(NSString *raw) {
     entry.meanings = meanings;
     entry.source = rec.source ?: @"cache";
     entry.fromCache = YES;
+    entry.fromOfflineDict = NO;
+    entry.offlineBookName = @"";
     entry.updatedAt = rec.updatedAt;
     return entry;
 }
@@ -478,7 +549,16 @@ static NSString *k93_dict_stripHTML(NSString *raw) {
 
     NSString *resolvedLang = [K93DictionaryService resolveLanguage:language forWord:normWord];
 
-    /* 1. Instant offline lookup from SQLite dictionary_cache */
+    /* Tier 1: Instant offline StarDict lookup */
+    K93DictionaryEntry *offlineEntry = [self offlineStarDictEntryForWord:word language:resolvedLang];
+    if (offlineEntry) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (completion) completion(offlineEntry, nil);
+        });
+        return;
+    }
+
+    /* Tier 2: Instant offline lookup from SQLite dictionary_cache */
     K93DictionaryEntry *cached = [self cachedEntryForWord:normWord language:resolvedLang];
     if (cached) {
         dispatch_async(dispatch_get_main_queue(), ^{

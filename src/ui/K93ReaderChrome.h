@@ -1,7 +1,10 @@
 #import <UIKit/UIKit.h>
 #import "K93Theme.h"
+#import "K93TapZoneConfig.h"
 
 NS_ASSUME_NONNULL_BEGIN
+
+FOUNDATION_EXPORT NSString *const K93TapProfileDidChangeNotification;
 
 typedef NS_ENUM(NSInteger, K93FooterDisplayMode) {
     K93FooterDisplayModeFull    = 0, /* 2px chapter-tick track + 11pt tabular metadata row */
@@ -55,6 +58,9 @@ typedef NS_ENUM(NSInteger, K93SelectionAction) {
 - (void)readerChromeDidDismissJumpBack:(K93ReaderChrome *)chrome;
 - (void)readerChrome:(K93ReaderChrome *)chrome didSelectTextAction:(K93SelectionAction)action;
 - (void)readerChromeDidCancelRangeSelection:(K93ReaderChrome *)chrome;
+
+/* v0.7.0 optional callbacks (Paired Audiobook) */
+- (void)readerChromeDidTapAudio:(K93ReaderChrome *)chrome;
 @end
 
 @interface K93ReaderChrome : NSObject <UIGestureRecognizerDelegate>
@@ -69,6 +75,8 @@ typedef NS_ENUM(NSInteger, K93SelectionAction) {
 @property (nonatomic, assign) BOOL showSearchButton;
 @property (nonatomic, assign) BOOL showDictionaryButton;
 @property (nonatomic, assign) BOOL showSyncButton;
+@property (nonatomic, assign) BOOL showAudioButton;
+@property (nonatomic, assign) K93TapProfile tapProfile;
 @property (nonatomic, assign) BOOL currentPageBookmarked;
 @property (nonatomic, assign) BOOL totalPagesApproximate;
 
@@ -78,6 +86,11 @@ typedef NS_ENUM(NSInteger, K93SelectionAction) {
 @property (nonatomic, strong, readonly, nullable) UIButton *settingsButton;
 @property (nonatomic, strong, readonly, nullable) UIButton *syncButton;
 @property (nonatomic, strong, readonly, nullable) UIButton *dictionaryButton;
+@property (nonatomic, strong, readonly, nullable) UIButton *audioButton;
+
+/* Global persisted tap-zone profile helpers (NSUserDefaults). */
++ (K93TapProfile)savedTapProfile;
++ (void)setSavedTapProfile:(K93TapProfile)profile;
 
 /* v0.5.0 chapter-tick footer state */
 @property (nonatomic, copy, readonly) NSArray<NSNumber *> *chapterTickPositions;

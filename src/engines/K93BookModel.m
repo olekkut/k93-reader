@@ -473,6 +473,11 @@ NSString *K93FormatISOTimestamp(double epochSeconds) {
     s.scanContrast = 1.0;
     s.scanWhiteClip = 255;
     s.inkBoldness = K93InkBoldnessOff;
+    s.hyphenationEnabled = YES;
+    s.overridePublisherStyles = NO;
+    s.paragraphSpacing = 0.4;
+    s.firstLineIndent = 0.0;
+    s.pairedAudioBookId = 0;
     return s;
 }
 
@@ -525,7 +530,147 @@ NSString *K93FormatISOTimestamp(double epochSeconds) {
     c.scanContrast = self.scanContrast;
     c.scanWhiteClip = self.scanWhiteClip;
     c.inkBoldness = self.inkBoldness;
+    c.hyphenationEnabled = self.hyphenationEnabled;
+    c.overridePublisherStyles = self.overridePublisherStyles;
+    c.paragraphSpacing = self.paragraphSpacing;
+    c.firstLineIndent = self.firstLineIndent;
+    c.pairedAudioBookId = self.pairedAudioBookId;
     return c;
+}
+
+@end
+
+@implementation K93CustomOPDSFeed
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _title = @"";
+        _url = @"";
+    }
+    return self;
+}
+
+- (id)copyWithZone:(NSZone *)zone {
+    K93CustomOPDSFeed *c = [[[self class] allocWithZone:zone] init];
+    c.feedId = self.feedId;
+    c.title = self.title;
+    c.url = self.url;
+    c.addedAt = self.addedAt;
+    return c;
+}
+
+@end
+
+@implementation K93DailyReadingBucket
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _dateISO = @"";
+    }
+    return self;
+}
+
+- (id)copyWithZone:(NSZone *)zone {
+    K93DailyReadingBucket *c = [[[self class] allocWithZone:zone] init];
+    c.dateISO = self.dateISO;
+    c.minutes = self.minutes;
+    c.totalSeconds = self.totalSeconds;
+    c.pages = self.pages;
+    return c;
+}
+
+- (NSDictionary *)toJSONDictionary {
+    return @{
+        @"date": self.dateISO ?: @"",
+        @"minutes": @(round(self.minutes * 10.0) / 10.0),
+        @"pages": @(self.pages)
+    };
+}
+
+@end
+
+@implementation K93TopBookReadingStat
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _title = @"";
+        _author = @"";
+    }
+    return self;
+}
+
+- (id)copyWithZone:(NSZone *)zone {
+    K93TopBookReadingStat *c = [[[self class] allocWithZone:zone] init];
+    c.bookId = self.bookId;
+    c.title = self.title;
+    c.author = self.author;
+    c.minutes = self.minutes;
+    c.totalSeconds = self.totalSeconds;
+    c.pages = self.pages;
+    return c;
+}
+
+- (NSDictionary *)toJSONDictionary {
+    return @{
+        @"bookId": @(self.bookId),
+        @"title": self.title ?: @"",
+        @"author": self.author ?: @"",
+        @"minutes": @(round(self.minutes * 10.0) / 10.0),
+        @"pages": @(self.pages)
+    };
+}
+
+@end
+
+@implementation K93ReadingStatsSummary
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _dailyBuckets = @[];
+        _topBooks = @[];
+    }
+    return self;
+}
+
+- (id)copyWithZone:(NSZone *)zone {
+    K93ReadingStatsSummary *c = [[[self class] allocWithZone:zone] init];
+    c.todayMinutes = self.todayMinutes;
+    c.last7DaysMinutes = self.last7DaysMinutes;
+    c.totalMinutes = self.totalMinutes;
+    c.todaySeconds = self.todaySeconds;
+    c.last7DaysSeconds = self.last7DaysSeconds;
+    c.totalSeconds = self.totalSeconds;
+    c.currentStreakDays = self.currentStreakDays;
+    c.longestStreakDays = self.longestStreakDays;
+    c.booksFinished = self.booksFinished;
+    c.dailyBuckets = self.dailyBuckets;
+    c.topBooks = self.topBooks;
+    return c;
+}
+
+- (NSDictionary *)toJSONDictionary {
+    NSMutableArray *dailyArr = [NSMutableArray arrayWithCapacity:self.dailyBuckets.count];
+    for (K93DailyReadingBucket *b in self.dailyBuckets) {
+        [dailyArr addObject:[b toJSONDictionary]];
+    }
+    NSMutableArray *topArr = [NSMutableArray arrayWithCapacity:self.topBooks.count];
+    for (K93TopBookReadingStat *tb in self.topBooks) {
+        [topArr addObject:[tb toJSONDictionary]];
+    }
+    return @{
+        @"todayMinutes": @(round(self.todayMinutes * 10.0) / 10.0),
+        @"last7DaysMinutes": @(round(self.last7DaysMinutes * 10.0) / 10.0),
+        @"totalMinutes": @(round(self.totalMinutes * 10.0) / 10.0),
+        @"currentStreakDays": @(self.currentStreakDays),
+        @"longestStreakDays": @(self.longestStreakDays),
+        @"booksFinished": @(self.booksFinished),
+        @"daily": dailyArr,
+        @"topBooks": topArr
+    };
 }
 
 @end

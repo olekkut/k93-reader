@@ -1,6 +1,7 @@
 #import "K93SettingsPanel.h"
 #import "K93Theme.h"
 #import "K93FontManager.h"
+#import "K93ReaderChrome.h"
 #import <math.h>
 
 static const CGFloat kK93PopoverWidth  = 320.0;
@@ -101,8 +102,17 @@ static UIImage *k93_settingsSunIcon(CGFloat size) {
 @property (nonatomic, strong) NSMutableArray<UIButton *> *marginButtons;
 @property (nonatomic, strong) UISegmentedControl *columnsControl;
 @property (nonatomic, strong) UISegmentedControl *alignmentControl;
+@property (nonatomic, strong) UILabel *paragraphSpacingValueLabel;
+@property (nonatomic, strong) UISlider *paragraphSpacingSlider;
+@property (nonatomic, strong) UISegmentedControl *firstLineIndentControl;
+@property (nonatomic, strong) UIButton *hyphenationRowButton;
+@property (nonatomic, strong) K93TouchTargetSwitch *hyphenationSwitch;
+@property (nonatomic, strong) UIButton *overrideStylesRowButton;
+@property (nonatomic, strong) K93TouchTargetSwitch *overrideStylesSwitch;
 @property (nonatomic, strong) UIButton *rememberRowButton;
 @property (nonatomic, strong) K93TouchTargetSwitch *rememberPerBookSwitch;
+@property (nonatomic, strong) UISegmentedControl *tapProfileControl;
+@property (nonatomic, strong) UILabel *tapProfileDescLabel;
 
 @property (nonatomic, strong) NSMutableArray<UIButton *> *pdfCropButtons;
 @property (nonatomic, strong) UIButton *manualCropButton;
@@ -136,9 +146,16 @@ static UIImage *k93_settingsSunIcon(CGFloat size) {
         if (_settings.scanWhiteClip < 200 || _settings.scanWhiteClip > 255) {
             _settings.scanWhiteClip = 255;
         }
+        if (_settings.paragraphSpacing < 0.0 || _settings.paragraphSpacing > 1.2) {
+            _settings.paragraphSpacing = 0.4;
+        }
+        if (_settings.firstLineIndent < 0.0 || _settings.firstLineIndent > 48.0) {
+            _settings.firstLineIndent = 0.0;
+        }
         _mode = mode;
         _showProgressBar = YES;
         _rememberPerBook = _settings.rememberPerBook;
+        _tapProfile = [K93ReaderChrome savedTapProfile];
         _themeButtons = [NSMutableArray array];
         _fontButtons = [NSMutableArray array];
         _marginButtons = [NSMutableArray array];
@@ -200,6 +217,16 @@ static UIImage *k93_settingsSunIcon(CGFloat size) {
     _showProgressBar = showProgressBar;
     if (self.progressBarSwitch) {
         self.progressBarSwitch.on = showProgressBar;
+    }
+}
+
+- (void)setTapProfile:(K93TapProfile)tapProfile {
+    _tapProfile = k93_tap_profile_normalize((int)tapProfile);
+    if (self.tapProfileControl) {
+        self.tapProfileControl.selectedSegmentIndex = (NSInteger)_tapProfile;
+    }
+    if (self.tapProfileDescLabel) {
+        self.tapProfileDescLabel.text = [NSString stringWithUTF8String:k93_tap_profile_description(_tapProfile)];
     }
 }
 
@@ -551,6 +578,56 @@ static UIImage *k93_settingsSunIcon(CGFloat size) {
         [self.alignmentControl addTarget:self action:@selector(alignmentChanged:) forControlEvents:UIControlEventValueChanged];
         [c addSubview:self.alignmentControl];
 
+        /* Paragraph Spacing: 0.0em - 1.2em */
+        [self sectionLabelInView:c text:@"PARAGRAPH SPACING" tag:123];
+        self.paragraphSpacingValueLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+        self.paragraphSpacingValueLabel.font = [UIFont systemFontOfSize:12.0];
+        self.paragraphSpacingValueLabel.textAlignment = NSTextAlignmentRight;
+        self.paragraphSpacingValueLabel.tag = 229;
+        [c addSubview:self.paragraphSpacingValueLabel];
+
+        self.paragraphSpacingSlider = [[UISlider alloc] initWithFrame:CGRectZero];
+        self.paragraphSpacingSlider.minimumValue = 0.0f;
+        self.paragraphSpacingSlider.maximumValue = 1.2f;
+        self.paragraphSpacingSlider.value = (float)self.settings.paragraphSpacing;
+        [self.paragraphSpacingSlider addTarget:self action:@selector(paragraphSpacingChanged:) forControlEvents:UIControlEventValueChanged];
+        [c addSubview:self.paragraphSpacingSlider];
+
+        /* First-Line Indent: 0pt / 16pt / 24pt */
+        [self sectionLabelInView:c text:@"FIRST-LINE INDENT" tag:124];
+        self.firstLineIndentControl = [[UISegmentedControl alloc] initWithItems:@[@"0pt", @"16pt", @"24pt"]];
+        NSInteger indSel = 0;
+        if (self.settings.firstLineIndent >= 20.0) {
+            indSel = 2;
+        } else if (self.settings.firstLineIndent >= 8.0) {
+            indSel = 1;
+        }
+        self.firstLineIndentControl.selectedSegmentIndex = indSel;
+        [self.firstLineIndentControl addTarget:self action:@selector(firstLineIndentChanged:) forControlEvents:UIControlEventValueChanged];
+        [c addSubview:self.firstLineIndentControl];
+
+        /* Hyphenation */
+        K93TouchTargetSwitch *hySw = nil;
+        self.hyphenationRowButton = [self makeSwitchRowInView:c
+                                                        title:@"Soft Hyphenation"
+                                                     labelTag:230
+                                                    rowAction:@selector(toggleHyphenationRow)
+                                                outSwitchView:&hySw
+                                                 switchAction:@selector(hyphenationChanged:)
+                                                    initialOn:self.settings.hyphenationEnabled];
+        self.hyphenationSwitch = hySw;
+
+        /* Override Publisher Styles */
+        K93TouchTargetSwitch *ovSw = nil;
+        self.overrideStylesRowButton = [self makeSwitchRowInView:c
+                                                           title:@"Override Publisher Styles"
+                                                        labelTag:231
+                                                       rowAction:@selector(toggleOverrideStylesRow)
+                                                   outSwitchView:&ovSw
+                                                    switchAction:@selector(overrideStylesChanged:)
+                                                       initialOn:self.settings.overridePublisherStyles];
+        self.overrideStylesSwitch = ovSw;
+
         /* Remember Per-Book */
         K93TouchTargetSwitch *remSw = nil;
         self.rememberRowButton = [self makeSwitchRowInView:c
@@ -650,6 +727,26 @@ static UIImage *k93_settingsSunIcon(CGFloat size) {
         self.cbzAutoCropSwitch = cropSw;
     }
 
+    /* Tap-Zone Profile selector (global, shared across all readers) */
+    [self sectionLabelInView:c text:@"TAP ZONES" tag:125];
+    NSMutableArray<NSString *> *tapTitles = [NSMutableArray arrayWithCapacity:K93TapProfileCount];
+    for (int i = 0; i < (int)K93TapProfileCount; i++) {
+        [tapTitles addObject:[NSString stringWithUTF8String:k93_tap_profile_short_name((K93TapProfile)i)]];
+    }
+    self.tapProfileControl = [[UISegmentedControl alloc] initWithItems:tapTitles];
+    [self.tapProfileControl setTitleTextAttributes:@{ NSFontAttributeName: [UIFont systemFontOfSize:11.5] }
+                                          forState:UIControlStateNormal];
+    self.tapProfileControl.selectedSegmentIndex = (NSInteger)k93_tap_profile_normalize((int)self.tapProfile);
+    [self.tapProfileControl addTarget:self action:@selector(tapProfileChanged:) forControlEvents:UIControlEventValueChanged];
+    [c addSubview:self.tapProfileControl];
+
+    self.tapProfileDescLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.tapProfileDescLabel.font = [UIFont systemFontOfSize:11.0];
+    self.tapProfileDescLabel.numberOfLines = 2;
+    self.tapProfileDescLabel.tag = 127;
+    self.tapProfileDescLabel.text = [NSString stringWithUTF8String:k93_tap_profile_description(self.tapProfile)];
+    [c addSubview:self.tapProfileDescLabel];
+
     [self sectionLabelInView:c text:@"FOOTER" tag:126];
 
     K93TouchTargetSwitch *footerSw = nil;
@@ -671,6 +768,7 @@ static UIImage *k93_settingsSunIcon(CGFloat size) {
                                              switchAction:@selector(progressBarChanged:)
                                                 initialOn:self.showProgressBar];
     self.progressBarSwitch = progSw;
+    [self refreshValueLabels];
 }
 
 #pragma mark - Layout (All interactive controls >= 44 x 44pt)
@@ -858,6 +956,31 @@ static UIImage *k93_settingsSunIcon(CGFloat size) {
         self.alignmentControl.frame = CGRectMake(pad, y, innerW, kK93MinTouchSize);
         y += kK93MinTouchSize + 12.0;
 
+        /* Paragraph Spacing */
+        [c viewWithTag:123].frame = CGRectMake(pad, y, innerW * 0.65, 16.0);
+        self.paragraphSpacingValueLabel.frame = CGRectMake(pad + innerW * 0.65, y, innerW * 0.35, 16.0);
+        y += 18.0;
+        self.paragraphSpacingSlider.frame = CGRectMake(pad, y, innerW, kK93MinTouchSize);
+        y += kK93MinTouchSize + 8.0;
+
+        /* First-Line Indent */
+        [c viewWithTag:124].frame = CGRectMake(pad, y, innerW, 16.0);
+        y += 20.0;
+        self.firstLineIndentControl.frame = CGRectMake(pad, y, innerW, kK93MinTouchSize);
+        y += kK93MinTouchSize + 10.0;
+
+        /* Soft Hyphenation */
+        y = [self layoutSwitchRowAtY:y pad:pad innerW:innerW container:c
+                           rowButton:self.hyphenationRowButton
+                            labelTag:230
+                          switchView:self.hyphenationSwitch];
+
+        /* Override Publisher Styles */
+        y = [self layoutSwitchRowAtY:y pad:pad innerW:innerW container:c
+                           rowButton:self.overrideStylesRowButton
+                            labelTag:231
+                          switchView:self.overrideStylesSwitch];
+
         /* Remember Per-Book */
         y = [self layoutSwitchRowAtY:y pad:pad innerW:innerW container:c
                            rowButton:self.rememberRowButton
@@ -913,6 +1036,14 @@ static UIImage *k93_settingsSunIcon(CGFloat size) {
                           switchView:self.cbzAutoCropSwitch];
         y += 8.0;
     }
+
+    /* Tap Zones */
+    [c viewWithTag:125].frame = CGRectMake(pad, y, innerW, 16.0);
+    y += 20.0;
+    self.tapProfileControl.frame = CGRectMake(pad, y, innerW, kK93MinTouchSize);
+    y += kK93MinTouchSize + 4.0;
+    self.tapProfileDescLabel.frame = CGRectMake(pad, y, innerW, 28.0);
+    y += 32.0;
 
     [c viewWithTag:126].frame = CGRectMake(pad, y, innerW, 16.0);
     y += 20.0;
@@ -1044,6 +1175,8 @@ static UIImage *k93_settingsSunIcon(CGFloat size) {
     self.fontSizeSlider.maximumTrackTintColor = theme.hairlineColor;
     self.lineHeightSlider.minimumTrackTintColor = theme.accentColor;
     self.lineHeightSlider.maximumTrackTintColor = theme.hairlineColor;
+    self.paragraphSpacingSlider.minimumTrackTintColor = theme.accentColor;
+    self.paragraphSpacingSlider.maximumTrackTintColor = theme.hairlineColor;
     self.scanContrastSlider.minimumTrackTintColor = theme.accentColor;
     self.scanContrastSlider.maximumTrackTintColor = theme.hairlineColor;
     self.scanWhiteClipSlider.minimumTrackTintColor = theme.accentColor;
@@ -1054,8 +1187,12 @@ static UIImage *k93_settingsSunIcon(CGFloat size) {
     self.pdfDirectionControl.tintColor = theme.accentColor;
     self.columnsControl.tintColor = theme.accentColor;
     self.alignmentControl.tintColor = theme.accentColor;
+    self.firstLineIndentControl.tintColor = theme.accentColor;
+    self.tapProfileControl.tintColor = theme.accentColor;
     self.directionControl.tintColor = theme.accentColor;
 
+    self.hyphenationSwitch.onTintColor = theme.accentColor;
+    self.overrideStylesSwitch.onTintColor = theme.accentColor;
     self.rememberPerBookSwitch.onTintColor = theme.accentColor;
     self.zoomLockSwitch.onTintColor = theme.accentColor;
     self.spreadSwitch.onTintColor = theme.accentColor;
@@ -1070,6 +1207,9 @@ static UIImage *k93_settingsSunIcon(CGFloat size) {
     CGFloat snappedPx = K93SnappedLineHeight(self.settings.fontSize, self.settings.lineHeight);
     self.lineHeightValueLabel.text = [NSString stringWithFormat:@"%.2fx (%.0fpx)", self.settings.lineHeight, snappedPx];
     self.marginValueLabel.text = [NSString stringWithFormat:@"%.0fpt", self.settings.marginHorizontal];
+    if (self.paragraphSpacingValueLabel) {
+        self.paragraphSpacingValueLabel.text = [NSString stringWithFormat:@"%.2fem", (double)self.settings.paragraphSpacing];
+    }
 
     if (self.scanContrastValueLabel) {
         self.scanContrastValueLabel.text = [NSString stringWithFormat:@"%.2fx", (double)self.settings.scanContrast];
@@ -1208,6 +1348,53 @@ static UIImage *k93_settingsSunIcon(CGFloat size) {
 - (void)alignmentChanged:(UISegmentedControl *)sender {
     self.settings.textAlignment = (sender.selectedSegmentIndex == 1) ? K93TextAlignmentJustified : K93TextAlignmentLeft;
     [self notifyChanged];
+}
+
+- (void)paragraphSpacingChanged:(UISlider *)sender {
+    CGFloat ps = roundf(sender.value * 20.0f) / 20.0f;
+    if (ps < 0.0) ps = 0.0;
+    if (ps > 1.2) ps = 1.2;
+    self.settings.paragraphSpacing = ps;
+    [self refreshValueLabels];
+    [self notifyChanged];
+}
+
+- (void)firstLineIndentChanged:(UISegmentedControl *)sender {
+    static const CGFloat kIndents[3] = { 0.0, 16.0, 24.0 };
+    NSInteger idx = sender.selectedSegmentIndex;
+    if (idx < 0 || idx > 2) idx = 0;
+    self.settings.firstLineIndent = kIndents[idx];
+    [self notifyChanged];
+}
+
+- (void)toggleHyphenationRow {
+    [self.hyphenationSwitch setOn:!self.hyphenationSwitch.isOn animated:YES];
+    [self hyphenationChanged:self.hyphenationSwitch];
+}
+
+- (void)hyphenationChanged:(UISwitch *)sender {
+    self.settings.hyphenationEnabled = sender.isOn;
+    [self notifyChanged];
+}
+
+- (void)toggleOverrideStylesRow {
+    [self.overrideStylesSwitch setOn:!self.overrideStylesSwitch.isOn animated:YES];
+    [self overrideStylesChanged:self.overrideStylesSwitch];
+}
+
+- (void)overrideStylesChanged:(UISwitch *)sender {
+    self.settings.overridePublisherStyles = sender.isOn;
+    [self notifyChanged];
+}
+
+- (void)tapProfileChanged:(UISegmentedControl *)sender {
+    K93TapProfile profile = k93_tap_profile_normalize((int)sender.selectedSegmentIndex);
+    _tapProfile = profile;
+    [K93ReaderChrome setSavedTapProfile:profile];
+    self.tapProfileDescLabel.text = [NSString stringWithUTF8String:k93_tap_profile_description(profile)];
+    if (self.onTapProfileChanged) {
+        self.onTapProfileChanged(profile);
+    }
 }
 
 - (void)toggleRememberRow {

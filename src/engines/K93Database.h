@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import "K93BookModel.h"
+#import "K93SQLiteSchema.h"
 
 FOUNDATION_EXPORT NSString *const K93DefaultDatabasePath;
 
@@ -166,5 +167,45 @@ FOUNDATION_EXPORT NSString *const K93DefaultDatabasePath;
 - (BOOL)deleteDictionaryCacheForWord:(NSString *)word lang:(NSString *)lang;
 - (BOOL)clearDictionaryCache;
 - (NSInteger)dictionaryCacheCount;
+
+#pragma mark - Typography, Hyphenation & Audiobook Pairing (Schema v6)
+- (BOOL)updateTypographySettingsForBookId:(int64_t)bookId
+                       hyphenationEnabled:(BOOL)hyphenationEnabled
+                  overridePublisherStyles:(BOOL)overridePublisherStyles
+                         paragraphSpacing:(CGFloat)paragraphSpacing
+                          firstLineIndent:(CGFloat)firstLineIndent;
+- (BOOL)updatePairedAudioBookId:(int64_t)audioBookId forBookId:(int64_t)bookId;
+- (int64_t)pairedAudioBookIdForBookId:(int64_t)bookId;
+
+#pragma mark - Custom OPDS Feeds (Schema v6)
+- (NSArray<K93CustomOPDSFeed *> *)allCustomOPDSFeeds;
+- (K93CustomOPDSFeed *)addCustomOPDSFeedWithTitle:(NSString *)title url:(NSString *)url;
+- (BOOL)deleteCustomOPDSFeedWithId:(int64_t)feedId;
+- (BOOL)deleteCustomOPDSFeedWithURL:(NSString *)url;
+
+#pragma mark - Batch Book Updates (v0.7.0)
+/*
+ * Updates all books in bookIds inside a single SQLite transaction.
+ * - seriesName: non-nil sets series_name (empty string clears); nil leaves unchanged.
+ * - readingStatus: non-nil NSNumber(K93ReadingStatus) sets reading_status; nil leaves unchanged.
+ * - collectionName: non-nil non-empty creates (if needed) and adds all books to that collection; nil leaves unchanged.
+ * Returns count of books updated, or -1 on error/empty bookIds.
+ */
+- (NSInteger)batchUpdateBookIds:(NSArray<NSNumber *> *)bookIds
+                     seriesName:(NSString *)seriesName
+                  readingStatus:(NSNumber *)readingStatus
+                 collectionName:(NSString *)collectionName;
+
+#pragma mark - Reading Telemetry & 90-Day Stats (Schema v6)
+- (BOOL)insertPageStatEntries:(const K93PageStatEntry *)entries count:(NSUInteger)count;
+- (BOOL)insertPageStatForBookId:(int64_t)bookId
+                           page:(NSInteger)page
+                        startTs:(int64_t)startTs
+                      durationS:(NSInteger)durationS
+                     totalPages:(NSInteger)totalPages;
+- (K93ReadingStatsSummary *)readingStatsSummaryAsOf:(int64_t)referenceTimestamp;
+- (K93ReadingStatsSummary *)readingStatsSummary;
+- (NSInteger)pageStatRowCount;
+- (BOOL)clearPageStats;
 
 @end

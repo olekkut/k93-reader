@@ -3,6 +3,8 @@
 NS_ASSUME_NONNULL_BEGIN
 
 @class K93WiFiServer;
+@class K93Database;
+@class K93StarDictManager;
 
 typedef NS_ENUM(NSInteger, K93ServerMode) {
     K93ServerModeOff          = 0, /* Server completely stopped (0 RAM, 0 open sockets/ports) */
@@ -54,6 +56,10 @@ typedef void (^K93WiFiServerChangeBlock)(NSString * _Nullable affectedFilePath);
 
 @property (nonatomic, copy, nullable) K93WiFiServerChangeBlock onBooksChanged;
 @property (nonatomic, weak, nullable) id<K93WiFiServerDelegate> delegate;
+
+/* Optional dependency overrides (nil defaults to sharedDatabase / sharedManager). */
+@property (nonatomic, strong, nullable) K93Database *database;
+@property (nonatomic, strong, nullable) K93StarDictManager *starDictManager;
 
 /* Thread-safe upload session metrics (reset on start or resetUploadStats). */
 @property (nonatomic, assign, readonly) NSUInteger uploadedFileCount;
@@ -116,6 +122,10 @@ typedef void (^K93WiFiServerChangeBlock)(NSString * _Nullable affectedFilePath);
  */
 + (nullable NSString *)sanitizeRelativeUploadPath:(nullable NSString *)rawPath
                                     derivedSeries:(NSString * _Nullable * _Nullable)outSeriesName;
+
+/* Strictly sanitizes StarDict filenames (.ifo/.idx/.idx.gz/.dict/.dict.dz/.syn) and basenames. */
++ (nullable NSString *)sanitizeDictionaryFilename:(nullable NSString *)rawFilename;
++ (nullable NSString *)sanitizeDictionaryBasename:(nullable NSString *)rawBasename;
 
 @end
 

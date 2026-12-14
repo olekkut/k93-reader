@@ -234,6 +234,12 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
     [UIApplication sharedApplication].idleTimerDisabled = NO;
 }
 
+- (void)viewDidDisappear:(BOOL)animated {
+    [super viewDidDisappear:animated];
+    self.isScreenVisible = NO;
+    [UIApplication sharedApplication].idleTimerDisabled = NO;
+}
+
 - (void)buildSubviews {
     self.scrollView = [[UIScrollView alloc] initWithFrame:CGRectZero];
     self.scrollView.alwaysBounceVertical = YES;
@@ -323,13 +329,13 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
     [self.scrollView addSubview:self.awakeCard];
 
     self.awakeTitleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-    self.awakeTitleLabel.text = @"Keep screen awake while Server is open";
+    self.awakeTitleLabel.text = @"Keep Screen Awake";
     self.awakeTitleLabel.font = [UIFont boldSystemFontOfSize:13.5];
-    self.awakeTitleLabel.numberOfLines = 2;
+    self.awakeTitleLabel.numberOfLines = 1;
     [self.awakeCard addSubview:self.awakeTitleLabel];
 
     self.awakeSubtitleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-    self.awakeSubtitleLabel.text = @"Prevents auto-lock during active transfers. Restores sleep when closed or stopped.";
+    self.awakeSubtitleLabel.text = @"Prevents auto-lock during large Wi-Fi transfers. Resets on dismiss or server stop.";
     self.awakeSubtitleLabel.font = [UIFont systemFontOfSize:11.5];
     self.awakeSubtitleLabel.numberOfLines = 2;
     [self.awakeCard addSubview:self.awakeSubtitleLabel];

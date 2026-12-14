@@ -246,7 +246,56 @@ typedef NS_ENUM(NSInteger, K93ExportableNoteKind) {
 @property (nonatomic, assign) NSInteger scanWhiteClip;        /* 200 .. 255 (default 255 = off) */
 @property (nonatomic, assign) K93InkBoldnessMode inkBoldness; /* 0=Off, 1=Light, 2=Strong */
 
+/* Typography, Hyphenation & Audiobook Pairing (Schema v6) */
+@property (nonatomic, assign) BOOL hyphenationEnabled;       /* default YES */
+@property (nonatomic, assign) BOOL overridePublisherStyles;  /* default NO */
+@property (nonatomic, assign) CGFloat paragraphSpacing;      /* 0.0 .. 1.2 em (default 0.4) */
+@property (nonatomic, assign) CGFloat firstLineIndent;       /* 0.0 / 16.0 / 24.0 pt (default 0.0) */
+@property (nonatomic, assign) int64_t pairedAudioBookId;     /* 0 = none */
+
 + (instancetype)defaultSettingsForBookId:(int64_t)bookId;
+@end
+
+#pragma mark - Custom OPDS & Reading Telemetry Models (Schema v6)
+
+@interface K93CustomOPDSFeed : NSObject <NSCopying>
+@property (nonatomic, assign) int64_t feedId;
+@property (nonatomic, copy) NSString *title;
+@property (nonatomic, copy) NSString *url;
+@property (nonatomic, assign) int64_t addedAt;
+@end
+
+@interface K93DailyReadingBucket : NSObject <NSCopying>
+@property (nonatomic, copy) NSString *dateISO; /* YYYY-MM-DD (UTC) */
+@property (nonatomic, assign) double minutes;
+@property (nonatomic, assign) NSInteger totalSeconds;
+@property (nonatomic, assign) NSInteger pages;
+- (NSDictionary *)toJSONDictionary;
+@end
+
+@interface K93TopBookReadingStat : NSObject <NSCopying>
+@property (nonatomic, assign) int64_t bookId;
+@property (nonatomic, copy) NSString *title;
+@property (nonatomic, copy) NSString *author;
+@property (nonatomic, assign) double minutes;
+@property (nonatomic, assign) NSInteger totalSeconds;
+@property (nonatomic, assign) NSInteger pages;
+- (NSDictionary *)toJSONDictionary;
+@end
+
+@interface K93ReadingStatsSummary : NSObject <NSCopying>
+@property (nonatomic, assign) double todayMinutes;
+@property (nonatomic, assign) double last7DaysMinutes;
+@property (nonatomic, assign) double totalMinutes;
+@property (nonatomic, assign) NSInteger todaySeconds;
+@property (nonatomic, assign) NSInteger last7DaysSeconds;
+@property (nonatomic, assign) int64_t totalSeconds;
+@property (nonatomic, assign) NSInteger currentStreakDays;
+@property (nonatomic, assign) NSInteger longestStreakDays;
+@property (nonatomic, assign) NSInteger booksFinished;
+@property (nonatomic, copy) NSArray<K93DailyReadingBucket *> *dailyBuckets; /* up to 90 entries, ASC */
+@property (nonatomic, copy) NSArray<K93TopBookReadingStat *> *topBooks;     /* up to 8 entries, DESC */
+- (NSDictionary *)toJSONDictionary;
 @end
 
 @interface K93TOCItem : NSObject

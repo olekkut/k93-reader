@@ -40,6 +40,7 @@ TARGET_FLAGS  := -target armv7-apple-ios8.0 -arch armv7 -miphoneos-version-min=8
 COMMON_CFLAGS := $(TARGET_FLAGS) -Os -Wall -Wextra -fvisibility=hidden
 
 FRAMEWORKS    := -framework Foundation \
+                 -framework CoreFoundation \
                  -framework UIKit \
                  -framework Accelerate \
                  -framework CoreGraphics \
@@ -85,7 +86,7 @@ APP_BUNDLE    := $(BUILD_DIR)/$(APP_NAME).app
 APP_BIN       := $(APP_BUNDLE)/$(APP_NAME)
 DEB_STAGE     := $(BUILD_DIR)/deb-stage
 DEB_OUT_DIR   ?= build/out
-DEB_VERSION   := 0.6.0
+DEB_VERSION   := 0.7.0
 DEB_PKG       := org.olekkut.k93reader
 DEB_OUT       := $(DEB_OUT_DIR)/$(DEB_PKG)_$(DEB_VERSION)_iphoneos-arm.deb
 

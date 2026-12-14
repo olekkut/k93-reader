@@ -49,6 +49,11 @@
 #import "K93KoSyncClient.h"
 #import "K93OPDSClient.h"
 #import "K93DictionaryService.h"
+#import "K93TapZoneConfig.h"
+#import "K93StarDictCore.h"
+#import "K93StarDictManager.h"
+#import "K93ReadingStatsTracker.h"
+#include "miniz.h"
 
 static volatile sig_atomic_t gK93StopServerFlag = 0;
 
@@ -271,6 +276,229 @@ static void k93_remove_sqlite_files(NSFileManager *fm, NSString *dbPath) {
     [fm removeItemAtPath:dbPath error:nil];
     [fm removeItemAtPath:[dbPath stringByAppendingString:@"-wal"] error:nil];
     [fm removeItemAtPath:[dbPath stringByAppendingString:@"-shm"] error:nil];
+}
+
+typedef struct {
+    char word[96];
+    char def[384];
+    uint32_t offset;
+    uint32_t size;
+} k93_st_sd_entry_t;
+
+typedef struct {
+    char syn[48];
+    uint32_t target_idx;
+} k93_st_sd_syn_t;
+
+static int k93_st_sd_cmp_entry(const void *a, const void *b) {
+    return k93_stardict_strcmp(((const k93_st_sd_entry_t *)a)->word,
+                               ((const k93_st_sd_entry_t *)b)->word);
+}
+
+static int k93_st_sd_cmp_syn(const void *a, const void *b) {
+    return k93_stardict_strcmp(((const k93_st_sd_syn_t *)a)->syn,
+                               ((const k93_st_sd_syn_t *)b)->syn);
+}
+
+static BOOL k93_st_write_le16(FILE *fp, uint16_t v) {
+    uint8_t b[2] = { (uint8_t)(v & 0xFF), (uint8_t)((v >> 8) & 0xFF) };
+    return (fwrite(b, 1, 2, fp) == 2);
+}
+
+static BOOL k93_st_write_le32(FILE *fp, uint32_t v) {
+    uint8_t b[4] = {
+        (uint8_t)(v & 0xFF), (uint8_t)((v >> 8) & 0xFF),
+        (uint8_t)((v >> 16) & 0xFF), (uint8_t)((v >> 24) & 0xFF)
+    };
+    return (fwrite(b, 1, 4, fp) == 4);
+}
+
+static BOOL k93_st_write_be32(FILE *fp, uint32_t v) {
+    uint8_t b[4] = {
+        (uint8_t)((v >> 24) & 0xFF), (uint8_t)((v >> 16) & 0xFF),
+        (uint8_t)((v >> 8) & 0xFF), (uint8_t)(v & 0xFF)
+    };
+    return (fwrite(b, 1, 4, fp) == 4);
+}
+
+static BOOL k93_build_synthetic_stardict_bundle_in_dir(NSString *dirPath, NSString *basename) {
+    const int nSpecial = 8;
+    const int nFiller = 140;
+    const int total = nSpecial + nFiller;
+    k93_st_sd_entry_t *entries = (k93_st_sd_entry_t *)calloc((size_t)total, sizeof(k93_st_sd_entry_t));
+    if (!entries) return NO;
+
+    int k = 0;
+    snprintf(entries[k].word, sizeof(entries[k].word), "%s", "book");
+    snprintf(entries[k++].def, sizeof(entries[0].def), "%s", "<b>book</b><br/>A bound printed volume.");
+
+    snprintf(entries[k].word, sizeof(entries[k].word), "%s", "city");
+    snprintf(entries[k++].def, sizeof(entries[0].def), "%s", "<b>city</b><br/>A large permanent settlement.");
+
+    snprintf(entries[k].word, sizeof(entries[k].word), "%s", "ephemeral");
+    snprintf(entries[k++].def, sizeof(entries[0].def), "%s", "<b>ephemeral</b><br/>Lasting for a very short time.");
+
+    snprintf(entries[k].word, sizeof(entries[k].word), "%s", "play");
+    snprintf(entries[k++].def, sizeof(entries[0].def), "%s", "<b>play</b><br/>To engage in activity for enjoyment.");
+
+    snprintf(entries[k].word, sizeof(entries[k].word), "%s", "straddle");
+    snprintf(entries[k++].def, sizeof(entries[0].def), "%s",
+             "<b>straddle</b><br/>Multi-chunk DictZip boundary payload "
+             "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ END_DZ_BOUNDARY.");
+
+    snprintf(entries[k].word, sizeof(entries[k].word), "%s", "walk");
+    snprintf(entries[k++].def, sizeof(entries[0].def), "%s", "<b>walk</b><br/>To move on foot at a regular pace.");
+
+    snprintf(entries[k].word, sizeof(entries[k].word), "%s", "ksi\xc4\x85\xc5\xbcka");
+    snprintf(entries[k++].def, sizeof(entries[0].def), "%s", "<b>ksi\xc4\x85\xc5\xbcka</b><br/>Polish noun: book.");
+
+    snprintf(entries[k].word, sizeof(entries[k].word), "%s", "\xd0\xba\xd0\xbd\xd0\xb8\xd0\xb3\xd0\xb0");
+    snprintf(entries[k++].def, sizeof(entries[0].def), "%s", "<b>\xd0\xba\xd0\xbd\xd0\xb8\xd0\xb3\xd0\xb0</b><br/>Russian noun: book.");
+
+    for (int f = 0; f < nFiller; f++) {
+        snprintf(entries[k].word, sizeof(entries[k].word), "item_%03d", f);
+        snprintf(entries[k].def, sizeof(entries[k].def),
+                 "<b>item_%03d</b><br/>Synthetic StarDict definition #%03d for DictZip chunk testing.", f, f);
+        k++;
+    }
+    qsort(entries, (size_t)total, sizeof(k93_st_sd_entry_t), k93_st_sd_cmp_entry);
+
+    NSMutableData *dictData = [NSMutableData dataWithCapacity:16384];
+    NSMutableData *idxData = [NSMutableData dataWithCapacity:4096];
+    uint32_t bookIdx = 0, ephIdx = 0;
+
+    for (int i = 0; i < total; i++) {
+        uint32_t off = (uint32_t)dictData.length;
+        uint32_t sz = (uint32_t)strlen(entries[i].def);
+        entries[i].offset = off;
+        entries[i].size = sz;
+        [dictData appendBytes:entries[i].def length:sz];
+
+        [idxData appendBytes:entries[i].word length:strlen(entries[i].word) + 1];
+        uint8_t meta[8] = {
+            (uint8_t)((off >> 24) & 0xFF), (uint8_t)((off >> 16) & 0xFF),
+            (uint8_t)((off >> 8) & 0xFF),  (uint8_t)(off & 0xFF),
+            (uint8_t)((sz >> 24) & 0xFF),  (uint8_t)((sz >> 16) & 0xFF),
+            (uint8_t)((sz >> 8) & 0xFF),   (uint8_t)(sz & 0xFF)
+        };
+        [idxData appendBytes:meta length:8];
+        if (strcmp(entries[i].word, "book") == 0) bookIdx = (uint32_t)i;
+        if (strcmp(entries[i].word, "ephemeral") == 0) ephIdx = (uint32_t)i;
+    }
+    free(entries);
+
+    NSString *ifoPath = [dirPath stringByAppendingPathComponent:[basename stringByAppendingString:@".ifo"]];
+    NSString *idxGzPath = [dirPath stringByAppendingPathComponent:[basename stringByAppendingString:@".idx.gz"]];
+    NSString *dzPath = [dirPath stringByAppendingPathComponent:[basename stringByAppendingString:@".dict.dz"]];
+    NSString *synPath = [dirPath stringByAppendingPathComponent:[basename stringByAppendingString:@".syn"]];
+
+    /* 1. Write .idx.gz */
+    size_t idxCompLen = 0;
+    void *idxComp = tdefl_compress_mem_to_heap(idxData.bytes, idxData.length, &idxCompLen, TDEFL_DEFAULT_MAX_PROBES);
+    if (!idxComp || idxCompLen == 0) return NO;
+    FILE *gzfp = fopen(idxGzPath.UTF8String, "wb");
+    if (!gzfp) { mz_free(idxComp); return NO; }
+    const uint8_t gzHdr[10] = { 0x1F, 0x8B, 0x08, 0x00, 0, 0, 0, 0, 0, 0x03 };
+    BOOL gzOK = (fwrite(gzHdr, 1, 10, gzfp) == 10 &&
+                 fwrite(idxComp, 1, idxCompLen, gzfp) == idxCompLen &&
+                 k93_st_write_le32(gzfp, (uint32_t)mz_crc32(MZ_CRC32_INIT, (const unsigned char *)idxData.bytes, idxData.length)) &&
+                 k93_st_write_le32(gzfp, (uint32_t)idxData.length));
+    fclose(gzfp);
+    mz_free(idxComp);
+    if (!gzOK) return NO;
+
+    /* 2. Write multi-chunk RFC 1952 DictZip .dict.dz (chlen = 1024) */
+    const uint16_t chlen = 1024;
+    const uint8_t *rawBytes = (const uint8_t *)dictData.bytes;
+    const size_t rawLen = dictData.length;
+    uint16_t chcnt = (uint16_t)((rawLen + chlen - 1) / chlen);
+    uint8_t **chunks = (uint8_t **)calloc(chcnt, sizeof(uint8_t *));
+    uint16_t *clens = (uint16_t *)calloc(chcnt, sizeof(uint16_t));
+    if (!chunks || !clens) { free(chunks); free(clens); return NO; }
+
+    mz_stream zs;
+    memset(&zs, 0, sizeof(zs));
+    BOOL dzOK = (mz_deflateInit2(&zs, MZ_DEFAULT_COMPRESSION, MZ_DEFLATED,
+                                 -MZ_DEFAULT_WINDOW_BITS, 8, MZ_DEFAULT_STRATEGY) == MZ_OK);
+    size_t outCap = (size_t)chlen + 2048;
+    for (uint16_t c = 0; dzOK && c < chcnt; c++) {
+        size_t start = (size_t)c * (size_t)chlen;
+        size_t take = rawLen - start;
+        if (take > chlen) take = chlen;
+        chunks[c] = (uint8_t *)malloc(outCap);
+        if (!chunks[c]) { dzOK = NO; break; }
+        zs.next_in = rawBytes + start;
+        zs.avail_in = (unsigned int)take;
+        zs.next_out = chunks[c];
+        zs.avail_out = (unsigned int)outCap;
+        int fl = (c + 1 == chcnt) ? MZ_FINISH : MZ_FULL_FLUSH;
+        int rc = mz_deflate(&zs, fl);
+        if ((fl == MZ_FINISH && rc != MZ_STREAM_END) || (fl == MZ_FULL_FLUSH && (rc != MZ_OK || zs.avail_in != 0))) {
+            dzOK = NO;
+            break;
+        }
+        clens[c] = (uint16_t)(outCap - zs.avail_out);
+    }
+    mz_deflateEnd(&zs);
+
+    if (dzOK) {
+        FILE *dzfp = fopen(dzPath.UTF8String, "wb");
+        if (!dzfp) {
+            dzOK = NO;
+        } else {
+            const uint8_t dzHdr[10] = { 0x1F, 0x8B, 0x08, 0x04, 0, 0, 0, 0, 0, 0x03 };
+            uint16_t raLen = (uint16_t)(6U + 2U * chcnt);
+            uint16_t xlen = (uint16_t)(4U + raLen);
+            const uint8_t raTag[2] = { 'R', 'A' };
+            dzOK = (fwrite(dzHdr, 1, 10, dzfp) == 10 &&
+                    k93_st_write_le16(dzfp, xlen) &&
+                    fwrite(raTag, 1, 2, dzfp) == 2 &&
+                    k93_st_write_le16(dzfp, raLen) &&
+                    k93_st_write_le16(dzfp, 1) &&
+                    k93_st_write_le16(dzfp, chlen) &&
+                    k93_st_write_le16(dzfp, chcnt));
+            for (uint16_t c = 0; dzOK && c < chcnt; c++) {
+                dzOK = k93_st_write_le16(dzfp, clens[c]);
+            }
+            for (uint16_t c = 0; dzOK && c < chcnt; c++) {
+                dzOK = (fwrite(chunks[c], 1, clens[c], dzfp) == clens[c]);
+            }
+            if (dzOK) {
+                dzOK = (k93_st_write_le32(dzfp, (uint32_t)mz_crc32(MZ_CRC32_INIT, rawBytes, rawLen)) &&
+                        k93_st_write_le32(dzfp, (uint32_t)(rawLen & 0xFFFFFFFFU)));
+            }
+            fclose(dzfp);
+        }
+    }
+    for (uint16_t c = 0; c < chcnt; c++) free(chunks[c]);
+    free(chunks);
+    free(clens);
+    if (!dzOK) return NO;
+
+    /* 3. Write .syn */
+    k93_st_sd_syn_t syns[2] = { { "tome", bookIdx }, { "fleeting", ephIdx } };
+    qsort(syns, 2, sizeof(k93_st_sd_syn_t), k93_st_sd_cmp_syn);
+    FILE *sfp = fopen(synPath.UTF8String, "wb");
+    if (!sfp) return NO;
+    BOOL synOK = YES;
+    for (int i = 0; synOK && i < 2; i++) {
+        size_t slen = strlen(syns[i].syn) + 1;
+        synOK = (fwrite(syns[i].syn, 1, slen, sfp) == slen && k93_st_write_be32(sfp, syns[i].target_idx));
+    }
+    fclose(sfp);
+    if (!synOK) return NO;
+
+    /* 4. Write .ifo */
+    NSString *ifoStr = [NSString stringWithFormat:
+                        @"StarDict's dict ifo file\n"
+                        @"version=2.4.2\n"
+                        @"wordcount=%d\n"
+                        @"synwordcount=2\n"
+                        @"idxfilesize=%lu\n"
+                        @"bookname=SelfTest Offline DictZip\n"
+                        @"sametypesequence=h\n",
+                        total, (unsigned long)idxData.length];
+    return [ifoStr writeToFile:ifoPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
 }
 
 static BOOL k93_verify_pdf_preheat_lru(K93PDFDocument *pdf, NSString **outDetail) {
@@ -549,7 +777,7 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
         fflush(stdout);
     };
 
-    printf("=== K93Reader v0.6.0 On-Device Silicon Self-Test ===\n");
+    printf("=== K93Reader v0.7.0 On-Device Silicon Self-Test ===\n");
     printf("Books directory: %s\n", rootDir.UTF8String);
     if (realBooksDir.length > 0) {
         printf("Real books directory: %s\n", realBooksDir.UTF8String);
@@ -1611,7 +1839,7 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
         NSString *v5Detail = v5Err.localizedDescription ?: @"v4 seed failed";
 
         if (v5DB) {
-            BOOL verOK = (v5DB.schemaVersion == 5);
+            BOOL verOK = (v5DB.schemaVersion == K93_DB_SCHEMA_VERSION);
             NSArray<NSNumber *> *plIds = [v5DB searchBookIdsMatchingFTS:@"glow"];
             NSArray<NSNumber *> *ruIds = [v5DB searchBookIdsMatchingFTS:@"\u0435\u043b\u043a"];
             BOOL libFtsOK = ([plIds containsObject:@(1)] && [ruIds containsObject:@(2)]);
@@ -1746,6 +1974,271 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
                @"K93MemoryCoordinator Tier 1/2/3 Dispatch",
                [NSString stringWithFormat:@"t1=%d t2=%d(evict=%d) t3=%d(zoomReset=%d) hits=%ld",
                 t1OK, t2OK, sawEvict, t3OK, sawResetZoom, (long)tierHits]);
+    }
+
+    /* 6h. SQLite v5->v6, K93ReadingStatsTracker (120s Dwell Cap + Flush + 90-Day Stats), custom_opds_feeds & paired_audio_book_id */
+    @autoreleasepool {
+        NSString *v5Path = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                            [NSString stringWithFormat:@"k93_mig_v5v6_%d.sqlite", getpid()]];
+        k93_remove_sqlite_files(fm, v5Path);
+
+        BOOL v5Seeded = NO;
+        sqlite3 *rawV5 = NULL;
+        if (sqlite3_open(v5Path.UTF8String, &rawV5) == SQLITE_OK && rawV5 != NULL) {
+            const char *v5DDL =
+                "CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+                "CREATE TABLE books ("
+                "  id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL UNIQUE, filename TEXT NOT NULL,"
+                "  title TEXT NOT NULL, author TEXT NOT NULL DEFAULT '', language TEXT NOT NULL DEFAULT '',"
+                "  format INTEGER NOT NULL DEFAULT 0, file_size INTEGER NOT NULL DEFAULT 0,"
+                "  file_mtime REAL NOT NULL DEFAULT 0, partial_md5 TEXT NOT NULL DEFAULT '',"
+                "  cover_path TEXT NOT NULL DEFAULT '', total_pages INTEGER NOT NULL DEFAULT 0,"
+                "  current_page INTEGER NOT NULL DEFAULT 0, current_chapter INTEGER NOT NULL DEFAULT 0,"
+                "  char_offset INTEGER NOT NULL DEFAULT 0, progress REAL NOT NULL DEFAULT 0.0,"
+                "  last_opened REAL NOT NULL DEFAULT 0, added_at REAL NOT NULL DEFAULT 0,"
+                "  duration_sec REAL NOT NULL DEFAULT 0.0, last_position_sec REAL NOT NULL DEFAULT 0.0,"
+                "  playback_rate REAL NOT NULL DEFAULT 1.0, series_name TEXT NOT NULL DEFAULT '',"
+                "  series_index REAL NOT NULL DEFAULT 0.0, reading_status INTEGER NOT NULL DEFAULT 0,"
+                "  tags TEXT NOT NULL DEFAULT '', folder_relpath TEXT NOT NULL DEFAULT ''"
+                ");"
+                "CREATE TABLE bookmarks ("
+                "  id INTEGER PRIMARY KEY AUTOINCREMENT, book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,"
+                "  page_index INTEGER NOT NULL DEFAULT 0, chapter_index INTEGER NOT NULL DEFAULT 0,"
+                "  char_offset INTEGER NOT NULL DEFAULT 0, label TEXT NOT NULL DEFAULT '',"
+                "  excerpt TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL DEFAULT 0, timestamp_sec REAL NOT NULL DEFAULT -1.0"
+                ");"
+                "CREATE TABLE highlights ("
+                "  id INTEGER PRIMARY KEY AUTOINCREMENT, book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,"
+                "  chapter_index INTEGER NOT NULL DEFAULT 0, char_offset INTEGER NOT NULL DEFAULT 0,"
+                "  char_length INTEGER NOT NULL DEFAULT 0, page_index INTEGER NOT NULL DEFAULT 0,"
+                "  selected_text TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '',"
+                "  color_hex TEXT NOT NULL DEFAULT '#FFE58F', created_at REAL NOT NULL DEFAULT 0"
+                ");"
+                "CREATE TABLE book_settings ("
+                "  book_id INTEGER PRIMARY KEY REFERENCES books(id) ON DELETE CASCADE,"
+                "  theme_mode INTEGER NOT NULL DEFAULT 0, font_family TEXT NOT NULL DEFAULT 'Literata',"
+                "  font_size REAL NOT NULL DEFAULT 19.0, line_height REAL NOT NULL DEFAULT 1.45,"
+                "  margin_h REAL NOT NULL DEFAULT 44.0, margin_v REAL NOT NULL DEFAULT 36.0,"
+                "  text_alignment INTEGER NOT NULL DEFAULT 1, pdf_crop_mode INTEGER NOT NULL DEFAULT 3,"
+                "  reading_direction INTEGER NOT NULL DEFAULT 0, two_page_spread INTEGER NOT NULL DEFAULT 0,"
+                "  show_footer INTEGER NOT NULL DEFAULT 1, updated_at REAL NOT NULL DEFAULT 0,"
+                "  column_mode INTEGER NOT NULL DEFAULT 0, crop_mode INTEGER NOT NULL DEFAULT 3,"
+                "  odd_crop TEXT NOT NULL DEFAULT '', even_crop TEXT NOT NULL DEFAULT '',"
+                "  article_flow INTEGER NOT NULL DEFAULT 0, zoom_lock INTEGER NOT NULL DEFAULT 0,"
+                "  scan_contrast REAL NOT NULL DEFAULT 1.0, scan_white_clip INTEGER NOT NULL DEFAULT 255,"
+                "  ink_boldness INTEGER NOT NULL DEFAULT 0"
+                ");"
+                "CREATE TABLE chapter_cache ("
+                "  book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,"
+                "  file_mtime REAL NOT NULL, file_size INTEGER NOT NULL, font_key TEXT NOT NULL,"
+                "  viewport_key TEXT NOT NULL, chapter_page_counts_json TEXT NOT NULL DEFAULT '[]',"
+                "  total_pages INTEGER NOT NULL DEFAULT 0, toc_json TEXT NOT NULL DEFAULT '[]',"
+                "  updated_at REAL NOT NULL DEFAULT 0, PRIMARY KEY (book_id, file_mtime, file_size, font_key, viewport_key)"
+                ");"
+                "CREATE TABLE dictionary_cache ("
+                "  word TEXT NOT NULL, lang TEXT NOT NULL, phonetic TEXT NOT NULL DEFAULT '',"
+                "  definitions_json TEXT NOT NULL DEFAULT '[]', source TEXT NOT NULL DEFAULT '',"
+                "  updated_at REAL NOT NULL DEFAULT 0, PRIMARY KEY (word, lang)"
+                ");"
+                "CREATE TABLE audio_notes ("
+                "  id INTEGER PRIMARY KEY AUTOINCREMENT, book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,"
+                "  timestamp_sec REAL NOT NULL DEFAULT 0.0, chapter_index INTEGER NOT NULL DEFAULT 0,"
+                "  chapter_title TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL DEFAULT 0"
+                ");"
+                "CREATE TABLE collections (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, created_at REAL NOT NULL DEFAULT 0);"
+                "CREATE TABLE book_collections (book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE, collection_id INTEGER NOT NULL REFERENCES collections(id) ON DELETE CASCADE, PRIMARY KEY (book_id, collection_id));"
+                "CREATE TABLE custom_fonts (id INTEGER PRIMARY KEY AUTOINCREMENT, family_name TEXT NOT NULL, style_name TEXT NOT NULL DEFAULT 'Regular', postscript_name TEXT NOT NULL UNIQUE, file_path TEXT NOT NULL UNIQUE, file_size INTEGER NOT NULL DEFAULT 0, added_at REAL NOT NULL DEFAULT 0);"
+                "CREATE VIRTUAL TABLE library_fts USING fts4(entity_type, book_id, folded_text, tokenize=simple);"
+                "CREATE VIRTUAL TABLE active_book_fts USING fts4(chapter_idx, folded_body, tokenize=simple);"
+                "INSERT INTO schema_meta(key, value) VALUES('schema_version', '5');"
+                "INSERT INTO books(id, path, filename, title, author, format, reading_status) VALUES(1, '/tmp/v5-ebook.epub', 'v5-ebook.epub', 'V5 Novel', 'Author', 1, 2);"
+                "INSERT INTO books(id, path, filename, title, author, format) VALUES(2, '/tmp/v5-audio.m4b', 'v5-audio.m4b', 'V5 Audio', 'Narrator', 12);"
+                "INSERT INTO book_settings(book_id, theme_mode) VALUES(1, 0);"
+                "PRAGMA user_version = 5;";
+            v5Seeded = (sqlite3_exec(rawV5, v5DDL, NULL, NULL, NULL) == SQLITE_OK);
+            sqlite3_close(rawV5);
+        }
+
+        NSError *v6Err = nil;
+        K93Database *v6DB = v5Seeded ? [[K93Database alloc] initWithPath:v5Path error:&v6Err] : nil;
+        BOOL v6OK = NO;
+        NSString *v6Detail = v6Err.localizedDescription ?: @"v5 seed failed";
+
+        if (v6DB) {
+            BOOL verOK = (v6DB.schemaVersion == 6);
+
+            /* Typography settings & paired_audio_book_id */
+            BOOL typoOK = [v6DB updateTypographySettingsForBookId:1
+                                               hyphenationEnabled:YES
+                                          overridePublisherStyles:YES
+                                                 paragraphSpacing:0.75
+                                                  firstLineIndent:16.0];
+            BOOL pairOK = [v6DB updatePairedAudioBookId:2 forBookId:1] &&
+                          ([v6DB pairedAudioBookIdForBookId:1] == 2);
+            K93BookSettings *reSt = [v6DB settingsForBookId:1];
+            typoOK = typoOK && reSt.hyphenationEnabled && reSt.overridePublisherStyles &&
+                     fabs(reSt.paragraphSpacing - 0.75) < 0.01 &&
+                     fabs(reSt.firstLineIndent - 16.0) < 0.01 &&
+                     reSt.pairedAudioBookId == 2;
+            BOOL unpairOK = [v6DB updatePairedAudioBookId:0 forBookId:1] &&
+                            ([v6DB pairedAudioBookIdForBookId:1] == 0);
+
+            /* custom_opds_feeds CRUD */
+            K93CustomOPDSFeed *f1 = [v6DB addCustomOPDSFeedWithTitle:@"Local Calibre" url:@"http://127.0.0.1:8080/opds"];
+            K93CustomOPDSFeed *fBad = [v6DB addCustomOPDSFeedWithTitle:@"Bad" url:@"ftp://bad.example/opds"];
+            NSArray<K93CustomOPDSFeed *> *feeds = [v6DB allCustomOPDSFeeds];
+            BOOL delFeedOK = (f1 != nil && [v6DB deleteCustomOPDSFeedWithId:f1.feedId] &&
+                              [v6DB allCustomOPDSFeeds].count == 0);
+            BOOL opdsCrudOK = (f1 != nil && fBad == nil && feeds.count == 1 && delFeedOK);
+
+            /* K93ReadingStatsTracker: 120s dwell cap + flush + 90-day streak & summary */
+            K93ReadingStatsTracker *tracker = [[K93ReadingStatsTracker alloc] initWithDatabase:v6DB];
+            BOOL ramOK = (tracker.residentBytes > 0 && tracker.residentBytes < 4096);
+            int64_t refTs = 1781524800LL; /* 2026-06-15 12:00:00 UTC */
+            int64_t dayS = 86400LL;
+            /* Day -2: 90s; Day -1: 60s; Today: rapid 0s flip (ignored) + 400s dwell (capped to 120s) + 30s */
+            [tracker beginPage:1 totalPages:200 forBookId:1 timestamp:refTs - 2 * dayS];
+            [tracker endCurrentPageAtTimestamp:refTs - 2 * dayS + 90 flush:NO];
+            [tracker beginPage:2 totalPages:200 forBookId:1 timestamp:refTs - 1 * dayS];
+            [tracker endCurrentPageAtTimestamp:refTs - 1 * dayS + 60 flush:NO];
+            [tracker beginPage:3 totalPages:200 forBookId:1 timestamp:refTs - 600];
+            [tracker beginPage:4 totalPages:200 forBookId:1 timestamp:refTs - 600]; /* 0s rapid flip ignored */
+            [tracker beginPage:5 totalPages:200 forBookId:1 timestamp:refTs - 200]; /* 400s -> capped 120s */
+            BOOL flushOK = [tracker endCurrentPageAtTimestamp:refTs - 170 flush:YES]; /* +30s */
+
+            K93ReadingStatsSummary *sum = [v6DB readingStatsSummaryAsOf:refTs];
+            NSDictionary *sumJSON = [sum toJSONDictionary];
+            BOOL statsOK = (ramOK && flushOK &&
+                            tracker.pendingEntryCount == 0 &&
+                            [v6DB pageStatRowCount] == 4 &&
+                            sum.todaySeconds == 150 &&
+                            sum.totalSeconds == 300 &&
+                            sum.currentStreakDays == 3 &&
+                            sum.longestStreakDays == 3 &&
+                            sum.booksFinished == 1 &&
+                            sum.dailyBuckets.count == 3 &&
+                            sum.topBooks.count == 1 &&
+                            sumJSON[@"daily"] != nil && sumJSON[@"topBooks"] != nil);
+
+            v6OK = (verOK && typoOK && pairOK && unpairOK && opdsCrudOK && statsOK);
+            v6Detail = [NSString stringWithFormat:@"v5->v%ld typo=%d pair=%d/%d opds=%d tracker(ram=%luB,rows=%ld,today=%lds,streak=%ldd,daily=%lu)",
+                        (long)v6DB.schemaVersion, typoOK, pairOK, unpairOK, opdsCrudOK,
+                        (unsigned long)tracker.residentBytes, (long)[v6DB pageStatRowCount],
+                        (long)sum.todaySeconds, (long)sum.currentStreakDays,
+                        (unsigned long)sum.dailyBuckets.count];
+            [v6DB close];
+        }
+        k93_remove_sqlite_files(fm, v5Path);
+        record(v6OK, @"SQLite v5->v6, ReadingStatsTracker, Custom OPDS & Audio Pairing", v6Detail);
+    }
+
+    /* 6i. CoreText CFStringGetHyphenationLocationBeforeIndex (EN + PL) & 4 Tap-Zone Profiles */
+    @autoreleasepool {
+        NSString *enLoc = [K93CoreTextPaginator detectedHyphenationLocaleForText:@"The internationalization of typography improves readability."
+                                                                    languageHint:@"en"];
+        NSString *plLoc = [K93CoreTextPaginator detectedHyphenationLocaleForText:@"Za\u017c\u00f3\u0142\u0107 g\u0119\u015bl\u0105 ja\u017a\u0144 prawdopodobie\u0144stwo."
+                                                                    languageHint:@"pl"];
+        NSInteger enCount = 0;
+        NSString *enHyph = [K93CoreTextPaginator softHyphenatedString:@"internationalization comprehension typography documentation"
+                                                     localeIdentifier:enLoc
+                                                     outInsertedCount:&enCount];
+        NSInteger plCount = 0;
+        NSString *plHyph = [K93CoreTextPaginator softHyphenatedString:@"prawdopodobie\u0144stwo przeczytanie rozdzia\u0142ami literatury"
+                                                     localeIdentifier:plLoc
+                                                     outInsertedCount:&plCount];
+        BOOL hyphOK = ([enLoc hasPrefix:@"en"] && [plLoc hasPrefix:@"pl"] &&
+                       enCount > 0 && [enHyph rangeOfString:@"\u00AD"].location != NSNotFound &&
+                       plCount > 0 && [plHyph rangeOfString:@"\u00AD"].location != NSNotFound);
+
+        /* Verify layout cache key folds hyphenation + paragraphSpacing + firstLineIndent + overridePublisherStyles */
+        K93BookSettings *hs1 = [K93BookSettings defaultSettingsForBookId:99];
+        K93BookSettings *hs2 = [hs1 copy];
+        hs2.hyphenationEnabled = !hs1.hyphenationEnabled;
+        hs2.paragraphSpacing = 0.9;
+        hs2.firstLineIndent = 24.0;
+        hs2.overridePublisherStyles = YES;
+        NSString *fk1 = [[K93TextLayoutConfig configFromSettings:hs1 viewportSize:CGSizeMake(768.0, 960.0)] fontCacheKey];
+        NSString *fk2 = [[K93TextLayoutConfig configFromSettings:hs2 viewportSize:CGSizeMake(768.0, 960.0)] fontCacheKey];
+        BOOL keyOK = ![fk1 isEqualToString:fk2];
+
+        /* Verify all 4 Tap-Zone profiles across Portrait (768x1024) & Landscape (1024x768) */
+        BOOL tapOK = (k93_tap_zone_resolve(K93TapProfileClassic, 80.0, 500.0, 768.0, 1024.0, 0) == K93TapActionPrev &&
+                      k93_tap_zone_resolve(K93TapProfileClassic, 384.0, 500.0, 768.0, 1024.0, 0) == K93TapActionToggleHUD &&
+                      k93_tap_zone_resolve(K93TapProfileClassic, 700.0, 500.0, 768.0, 1024.0, 0) == K93TapActionNext &&
+                      k93_tap_zone_resolve(K93TapProfileOneHandRight, 80.0, 100.0, 768.0, 1024.0, 0) == K93TapActionPrev &&
+                      k93_tap_zone_resolve(K93TapProfileOneHandRight, 80.0, 600.0, 768.0, 1024.0, 0) == K93TapActionNext &&
+                      k93_tap_zone_resolve(K93TapProfileOneHandLeft, 950.0, 100.0, 1024.0, 768.0, 0) == K93TapActionPrev &&
+                      k93_tap_zone_resolve(K93TapProfileOneHandLeft, 950.0, 500.0, 1024.0, 768.0, 0) == K93TapActionNext &&
+                      k93_tap_zone_resolve(K93TapProfileVertical, 512.0, 100.0, 1024.0, 768.0, 0) == K93TapActionPrev &&
+                      k93_tap_zone_resolve(K93TapProfileVertical, 512.0, 384.0, 1024.0, 768.0, 0) == K93TapActionToggleHUD &&
+                      k93_tap_zone_resolve(K93TapProfileVertical, 512.0, 700.0, 1024.0, 768.0, 0) == K93TapActionNext);
+
+        record(hyphOK && keyOK && tapOK,
+               @"CoreText Soft Hyphenation (EN+PL) & 4 Tap-Zone Profiles",
+               [NSString stringWithFormat:@"en(%@)=%ld pl(%@)=%ld cacheKey=%d tapZones=%d",
+                enLoc ?: @"", (long)enCount, plLoc ?: @"", (long)plCount, keyOK, tapOK]);
+    }
+
+    /* 6j. Offline StarDict Synthetic Bundle (< 10 ms Lookup, DictZip .dict.dz, .syn + Stem Fallback, < 40 KB RAM) */
+    @autoreleasepool {
+        NSString *tmpSDDir = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                              [NSString stringWithFormat:@"k93_sd_st_%d", getpid()]];
+        NSString *tmpSDDBPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                                 [NSString stringWithFormat:@"k93_sd_db_%d.sqlite", getpid()]];
+        [fm removeItemAtPath:tmpSDDir error:nil];
+        k93_remove_sqlite_files(fm, tmpSDDBPath);
+        [fm createDirectoryAtPath:tmpSDDir withIntermediateDirectories:YES attributes:nil error:nil];
+
+        BOOL built = k93_build_synthetic_stardict_bundle_in_dir(tmpSDDir, @"selftest_dz");
+        K93StarDictManager *sdMgr = built ? [[K93StarDictManager alloc] initWithDirectory:tmpSDDir] : nil;
+        NSArray<K93StarDictInfo *> *dicts = sdMgr ? [sdMgr reloadDictionariesSync] : @[];
+
+        BOOL sdOK = NO;
+        NSString *sdDetail = @"bundle build failed";
+        if (built && sdMgr && dicts.count == 1 && dicts[0].ready && dicts[0].isDictZip && dicts[0].hasSyn) {
+            /* Warm open + timed lookup (< 10 ms) */
+            K93StarDictLookupResult *rWarm = [sdMgr lookupWord:@"book"];
+            CFTimeInterval t0 = CACurrentMediaTime();
+            K93StarDictLookupResult *rExact = [sdMgr lookupWord:@"ephemeral"];
+            double lookupMs = (CACurrentMediaTime() - t0) * 1000.0;
+
+            K93StarDictLookupResult *rStraddle = [sdMgr lookupWord:@"straddle"];
+            K93StarDictLookupResult *rSyn = [sdMgr lookupWord:@"fleeting"];
+            K93StarDictLookupResult *rStem = [sdMgr lookupWord:@"cities"];
+            K93StarDictLookupResult *rPl = [sdMgr lookupWord:@"ksi\u0105\u017cki"];
+            K93StarDictLookupResult *rRu = [sdMgr lookupWord:@"\u043a\u043d\u0438\u0433\u0438"];
+
+            NSUInteger resBytes = [sdMgr totalResidentBytes];
+            BOOL ramOK = (resBytes > 0 && resBytes < K93_STARDICT_MAX_RESIDENT_BYTES);
+
+            /* Tier-1 K93DictionaryService integration */
+            K93Database *sdDB = [[K93Database alloc] initWithPath:tmpSDDBPath error:nil];
+            K93DictionaryService *svc = sdDB ? [[K93DictionaryService alloc] initWithDatabase:sdDB starDictManager:sdMgr] : nil;
+            K93DictionaryEntry *t1Entry = [svc offlineStarDictEntryForWord:@"ephemeral" language:@"en"];
+            BOOL tier1OK = (t1Entry != nil && t1Entry.fromOfflineDict &&
+                            [t1Entry.offlineBookName rangeOfString:@"SelfTest Offline DictZip"].location != NSNotFound &&
+                            t1Entry.meanings.count > 0);
+            [sdDB close];
+
+            BOOL lookupsOK = (rWarm != nil && rExact != nil &&
+                              [rExact.definition rangeOfString:@"very short time"].location != NSNotFound &&
+                              lookupMs < 10.0 &&
+                              rStraddle != nil && [rStraddle.definition rangeOfString:@"END_DZ_BOUNDARY"].location != NSNotFound &&
+                              rSyn != nil && [rSyn.word isEqualToString:@"ephemeral"] &&
+                              rStem != nil && [rStem.word isEqualToString:@"city"] &&
+                              rPl != nil && [rPl.definition rangeOfString:@"Polish noun"].location != NSNotFound &&
+                              rRu != nil && [rRu.definition rangeOfString:@"Russian noun"].location != NSNotFound);
+
+            sdOK = (lookupsOK && ramOK && tier1OK);
+            sdDetail = [NSString stringWithFormat:@"words=%lu dz=%d syn=%d lookup_ms=%.2f (<10) resident=%luB (<40KB) straddle=%d synHit=%d stem=%d pl=%d ru=%d tier1=%d",
+                        (unsigned long)dicts[0].wordcount, dicts[0].isDictZip, dicts[0].hasSyn,
+                        lookupMs, (unsigned long)resBytes,
+                        (rStraddle != nil), (rSyn != nil), (rStem != nil), (rPl != nil), (rRu != nil), tier1OK];
+        }
+        [sdMgr releaseResidentTables];
+        [fm removeItemAtPath:tmpSDDir error:nil];
+        k93_remove_sqlite_files(fm, tmpSDDBPath);
+        record(sdOK, @"Offline StarDict (DictZip .dict.dz, .syn, Stems, <10ms, <40KB RAM)", sdDetail);
     }
 
     /* 7. Live Wi-Fi HTTP Server (GET / + 80 KB POST /upload + stats + GET /books + GET /books/<name> + DELETE) */
@@ -2272,6 +2765,164 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
                 fontsGetOK, fontsWoff400OK, fontsUploadDelOK, relPathOK, traversal400OK, coverPutOK, coverBad400OK]);
     }
 
+    /* 7e. K93Center v0.7.0 (/k93center.js, /api/dicts, /api/stats, /api/books/batch) */
+    @autoreleasepool {
+        NSString *tmpV7Dir = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                              [NSString stringWithFormat:@"k93_center_v7_%d", getpid()]];
+        NSString *tmpV7DictsDir = [tmpV7Dir stringByAppendingPathComponent:@".dicts"];
+        NSString *tmpV7DBPath = [tmpV7Dir stringByAppendingPathComponent:@"v7_center.sqlite"];
+        [fm removeItemAtPath:tmpV7Dir error:nil];
+        [fm createDirectoryAtPath:tmpV7DictsDir withIntermediateDirectories:YES attributes:nil error:nil];
+
+        K93Database *v7DB = [[K93Database alloc] initWithPath:tmpV7DBPath error:nil];
+        K93StarDictManager *v7SDMgr = [[K93StarDictManager alloc] initWithDirectory:tmpV7DictsDir];
+
+        /* Seed 2 books + reading stats in isolated v7DB */
+        K93Book *bA = [[K93Book alloc] init];
+        bA.filePath = [tmpV7Dir stringByAppendingPathComponent:@"batch_a.txt"];
+        bA.fileName = @"batch_a.txt";
+        bA.title = @"Batch Book A";
+        bA.author = @"Tester";
+        bA.format = K93BookFormatTXT;
+        K93Book *savedA = [v7DB upsertBook:bA];
+
+        K93Book *bB = [[K93Book alloc] init];
+        bB.filePath = [tmpV7Dir stringByAppendingPathComponent:@"batch_b.txt"];
+        bB.fileName = @"batch_b.txt";
+        bB.title = @"Batch Book B";
+        bB.author = @"Tester";
+        bB.format = K93BookFormatTXT;
+        K93Book *savedB = [v7DB upsertBook:bB];
+
+        if (savedA && savedA.bookId > 0) {
+            [v7DB insertPageStatForBookId:savedA.bookId page:1 startTs:(int64_t)time(NULL) - 60 durationS:60 totalPages:100];
+        }
+
+        K93ModuleRegistry *reg = [K93ModuleRegistry sharedRegistry];
+        BOOL prevCCEnabled = [reg isModuleEnabled:K93ModuleIdControlCenter];
+        K93ServerMode prevMode = [K93WiFiServer savedServerMode];
+        BOOL prevPinEnabled = [K93WiFiServer savedPinEnabled];
+        NSString *prevPinCode = [K93WiFiServer savedPinCode];
+        [reg setModule:K93ModuleIdControlCenter enabled:YES];
+
+        K93WiFiServer *v7Srv = [[K93WiFiServer alloc] initWithRootDirectory:tmpV7Dir];
+        v7Srv.database = v7DB;
+        v7Srv.starDictManager = v7SDMgr;
+        v7Srv.pinEnabled = NO;
+        NSError *v7Err = nil;
+        BOOL v7Started = [v7Srv startWithMode:K93ServerModeFullControl port:0 loopbackOnly:YES error:&v7Err];
+
+        BOOL jsOK = NO, dictsGetOK = NO, dictsTrav400OK = NO, dictsUpDelOK = NO;
+        BOOL statsGetOK = NO, batchPostOK = NO;
+
+        if (v7Started && v7Srv.boundPort > 0) {
+            usleep(40000);
+            uint16_t p = v7Srv.boundPort;
+
+            /* 1. GET /k93center.js */
+            NSString *jsBody = nil;
+            NSInteger jsCode = k93_loopback_http_request(p, @"GET", @"/k93center.js", nil, nil, &jsBody);
+            jsOK = (jsCode == 200 &&
+                    [jsBody rangeOfString:@"/api/dicts"].location != NSNotFound &&
+                    [jsBody rangeOfString:@"/api/stats"].location != NSNotFound &&
+                    [jsBody rangeOfString:@"/api/books/batch"].location != NSNotFound);
+
+            /* 2. GET /api/dicts */
+            NSString *dictsBody = nil;
+            NSInteger dictsCode = k93_loopback_http_request(p, @"GET", @"/api/dicts", nil, nil, &dictsBody);
+            dictsGetOK = (dictsCode == 200 &&
+                          [dictsBody rangeOfString:@"\"dictionaries\""].location != NSNotFound &&
+                          [dictsBody rangeOfString:@"\"totalResidentBytes\""].location != NSNotFound);
+
+            /* 3. POST /api/dicts traversal rejection -> 400 */
+            NSData *badDictData = [@"bad" dataUsingEncoding:NSUTF8StringEncoding];
+            NSInteger travCode = k93_loopback_http_request(p, @"POST", @"/api/dicts",
+                                                           @{@"X-K93-CSRF": @"1",
+                                                             @"X-K93-Filename": @"../evil.ifo",
+                                                             @"Content-Type": @"application/octet-stream"},
+                                                           badDictData, nil);
+            dictsTrav400OK = (travCode == 400);
+
+            /* 4. POST /api/dicts tiny valid bundle (.dict + .idx + .ifo) + DELETE /api/dicts/mini */
+            const char *miniDef = "Compact test definition.";
+            NSData *miniDict = [NSData dataWithBytes:miniDef length:strlen(miniDef)];
+            NSMutableData *miniIdx = [NSMutableData data];
+            const char *miniWord = "alpha";
+            [miniIdx appendBytes:miniWord length:strlen(miniWord) + 1];
+            uint32_t msz = (uint32_t)miniDict.length;
+            uint8_t mMeta[8] = { 0, 0, 0, 0, (uint8_t)(msz >> 24), (uint8_t)(msz >> 16), (uint8_t)(msz >> 8), (uint8_t)msz };
+            [miniIdx appendBytes:mMeta length:8];
+            NSString *miniIfoStr = [NSString stringWithFormat:
+                                    @"StarDict's dict ifo file\nversion=2.4.2\nwordcount=1\nidxfilesize=%lu\nbookname=Mini HTTP Dict\nsametypesequence=m\n",
+                                    (unsigned long)miniIdx.length];
+            NSData *miniIfo = [miniIfoStr dataUsingEncoding:NSUTF8StringEncoding];
+
+            NSInteger up1 = k93_loopback_http_request(p, @"POST", @"/api/dicts",
+                                                      @{@"X-K93-CSRF": @"1", @"X-K93-Filename": @"mini.dict", @"Content-Type": @"application/octet-stream"},
+                                                      miniDict, nil);
+            NSInteger up2 = k93_loopback_http_request(p, @"POST", @"/api/dicts",
+                                                      @{@"X-K93-CSRF": @"1", @"X-K93-Filename": @"mini.idx", @"Content-Type": @"application/octet-stream"},
+                                                      miniIdx, nil);
+            NSString *up3Body = nil;
+            NSInteger up3 = k93_loopback_http_request(p, @"POST", @"/api/dicts",
+                                                      @{@"X-K93-CSRF": @"1", @"X-K93-Filename": @"mini.ifo", @"Content-Type": @"application/octet-stream"},
+                                                      miniIfo, &up3Body);
+            NSString *delBody = nil;
+            NSInteger delCode = -1;
+            if (up1 == 200 && up2 == 200 && up3 == 200 &&
+                [up3Body rangeOfString:@"Mini HTTP Dict"].location != NSNotFound) {
+                delCode = k93_loopback_http_request(p, @"DELETE", @"/api/dicts/mini",
+                                                    @{@"X-K93-CSRF": @"1"}, nil, &delBody);
+            }
+            dictsUpDelOK = (up1 == 200 && up2 == 200 && up3 == 200 && delCode == 200 &&
+                            [v7SDMgr dictionaryCount] == 0);
+
+            /* 5. GET /api/stats */
+            NSString *statsBody = nil;
+            NSInteger statsCode = k93_loopback_http_request(p, @"GET", @"/api/stats", nil, nil, &statsBody);
+            statsGetOK = (statsCode == 200 &&
+                          [statsBody rangeOfString:@"\"todayMinutes\""].location != NSNotFound &&
+                          [statsBody rangeOfString:@"\"currentStreakDays\""].location != NSNotFound &&
+                          [statsBody rangeOfString:@"\"daily\""].location != NSNotFound &&
+                          [statsBody rangeOfString:@"\"topBooks\""].location != NSNotFound);
+
+            /* 6. POST /api/books/batch */
+            if (savedA && savedB) {
+                NSString *batchJSON = [NSString stringWithFormat:
+                                       @"{\"ids\":[%lld,%lld],\"series_name\":\"Batch Saga\",\"reading_status\":2,\"collection\":\"Batch Shelf\"}",
+                                       savedA.bookId, savedB.bookId];
+                NSString *batchResp = nil;
+                NSInteger batchCode = k93_loopback_http_request(p, @"POST", @"/api/books/batch",
+                                                                @{@"X-K93-CSRF": @"1", @"Content-Type": @"application/json"},
+                                                                [batchJSON dataUsingEncoding:NSUTF8StringEncoding],
+                                                                &batchResp);
+                K93Book *chkA = [v7DB bookForId:savedA.bookId];
+                K93Book *chkB = [v7DB bookForId:savedB.bookId];
+                batchPostOK = (batchCode == 200 &&
+                               [batchResp rangeOfString:@"\"updatedCount\":2"].location != NSNotFound &&
+                               [chkA.seriesName isEqualToString:@"Batch Saga"] &&
+                               chkA.readingStatus == K93ReadingStatusFinished &&
+                               [chkB.seriesName isEqualToString:@"Batch Saga"] &&
+                               chkB.readingStatus == K93ReadingStatusFinished);
+            }
+
+            [v7Srv stop];
+        }
+
+        [v7SDMgr releaseResidentTables];
+        [v7DB close];
+        [K93WiFiServer setSavedServerMode:prevMode];
+        [K93WiFiServer setSavedPinEnabled:prevPinEnabled];
+        [K93WiFiServer setSavedPinCode:prevPinCode];
+        [reg setModule:K93ModuleIdControlCenter enabled:prevCCEnabled];
+        [fm removeItemAtPath:tmpV7Dir error:nil];
+
+        record(jsOK && dictsGetOK && dictsTrav400OK && dictsUpDelOK && statsGetOK && batchPostOK,
+               @"K93Center v0.7.0 (/k93center.js, /api/dicts, /api/stats, /api/books/batch)",
+               [NSString stringWithFormat:@"js=%d dicts(get=%d,trav400=%d,upDel=%d) stats=%d batch=%d",
+                jsOK, dictsGetOK, dictsTrav400OK, dictsUpDelOK, statsGetOK, batchPostOK]);
+    }
+
     /* 8. PartialMD5 / kosync Payload + Embedded TLS 1.3 Context (Full Mozilla CA) + OPDS Parser */
     @autoreleasepool {
         NSString *hash = [fm fileExistsAtPath:epubPath]
@@ -2567,7 +3218,7 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
 
     /* 9. Real-World Multi-Format Library Verification (--real-books-dir / --test-dir) */
     if (realBooksDir.length > 0) {
-        printf("\n--- Real-World v0.6.0 Latency & Multi-Format Verification (%s) ---\n", realBooksDir.UTF8String);
+        printf("\n--- Real-World v0.7.0 Latency & Multi-Format Verification (%s) ---\n", realBooksDir.UTF8String);
         fflush(stdout);
 
         NSString *benchDBPath = [NSTemporaryDirectory() stringByAppendingPathComponent:

@@ -11,7 +11,7 @@
     } \
 } while (0)
 
-static void check_no_cdn(const char *html, const char *label) {
+static void check_no_cdn(const char *asset, const char *label) {
     static const char *const kForbidden[] = {
         "fonts.googleapis.com",
         "fonts.gstatic.com",
@@ -26,7 +26,7 @@ static void check_no_cdn(const char *html, const char *label) {
         "<link rel='stylesheet' href='http",
     };
     for (size_t i = 0; i < sizeof(kForbidden) / sizeof(kForbidden[0]); i++) {
-        if (strstr(html, kForbidden[i]) != NULL) {
+        if (strstr(asset, kForbidden[i]) != NULL) {
             fprintf(stderr, "FAIL: External CDN reference '%s' found in %s\n",
                     kForbidden[i], label);
             exit(1);
@@ -34,28 +34,48 @@ static void check_no_cdn(const char *html, const char *label) {
     }
 }
 
+static int has_either(const char *a, const char *b, const char *needle) {
+    return (strstr(a, needle) != NULL || strstr(b, needle) != NULL);
+}
+
 int main(void) {
     size_t full_len = 0;
     const char *full = k93_center_full_html(&full_len);
     CHECK(full != NULL && full_len > 1000, "k93_center_full_html returned empty");
     CHECK(strlen(full) == full_len, "k93_center_full_html length mismatch");
-    CHECK(full_len < 45 * 1024, "k93_center_full_html exceeds 45 KB budget");
     check_no_cdn(full, "k93_center_full_html");
+
+    size_t js_len = 0;
+    const char *js = k93_center_js(&js_len);
+    CHECK(js != NULL && js_len > 1000, "k93_center_js returned empty");
+    CHECK(strlen(js) == js_len, "k93_center_js length mismatch");
+    check_no_cdn(js, "k93_center_js");
 
     size_t simple_len = 0;
     const char *simple = k93_center_simple_html(&simple_len);
     CHECK(simple != NULL && simple_len > 200, "k93_center_simple_html returned empty");
     CHECK(strlen(simple) == simple_len, "k93_center_simple_html length mismatch");
     CHECK(simple_len < 16 * 1024, "k93_center_simple_html exceeds 16 KB budget");
-    CHECK(full_len + simple_len < 45 * 1024, "combined K93CenterHTML assets exceed 45 KB budget");
     check_no_cdn(simple, "k93_center_simple_html");
 
-    /* v0.5.0 required UI hooks */
-    CHECK(strstr(full, "X-K93-CSRF") != NULL, "k93_center_full_html missing X-K93-CSRF header");
-    CHECK(strstr(full, "localStorage") != NULL, "k93_center_full_html missing localStorage theme persistence");
+    size_t combined_len = full_len + js_len;
+    CHECK(combined_len < 64 * 1024, "combined kK93CenterFullHTML + kK93CenterJS exceeds 64 KB budget");
 
-    printf("PASS: test_center_html (full=%zu B / %.2f KB < 45 KB, simple=%zu B / %.2f KB, 0 external CDNs, X-K93-CSRF + theme persistence present)\n",
-           full_len, (double)full_len / 1024.0,
-           simple_len, (double)simple_len / 1024.0);
+    /* Required contract markers across v0.5.0 - v0.7.0 */
+    CHECK(strstr(full, "K93Reader Control Center") != NULL, "k93_center_full_html missing K93Reader Control Center title");
+    CHECK(strstr(full, "/k93center.js") != NULL, "k93_center_full_html missing /k93center.js script reference");
+    CHECK(strstr(simple, "K93Reader Simple Upload") != NULL, "k93_center_simple_html missing K93Reader Simple Upload title");
+    CHECK(has_either(full, js, ".fb2.zip"), "K93Center missing .fb2.zip contract marker");
+    CHECK(has_either(full, js, "DjVu"), "K93Center missing DjVu contract marker");
+    CHECK(has_either(full, js, "X-K93-CSRF"), "K93Center missing X-K93-CSRF header");
+    CHECK(has_either(full, js, "localStorage"), "K93Center missing localStorage theme persistence");
+
+    /* v0.7.0 required API hooks */
+    CHECK(has_either(full, js, "/api/dicts"), "K93Center missing /api/dicts endpoint hook");
+    CHECK(has_either(full, js, "/api/stats"), "K93Center missing /api/stats endpoint hook");
+    CHECK(has_either(full, js, "/api/books/batch"), "K93Center missing /api/books/batch endpoint hook");
+
+    printf("PASS: test_center_html (full=%zu B, js=%zu B, full+js=%zu B / %.2f KB < 64 KB, simple=%zu B, 0 external CDNs, v0.7.0 endpoints present)\n",
+           full_len, js_len, combined_len, (double)combined_len / 1024.0, simple_len);
     return 0;
 }

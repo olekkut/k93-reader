@@ -1,5 +1,6 @@
 #import <UIKit/UIKit.h>
 #import "K93BookModel.h"
+#import "K93TapZoneConfig.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -33,6 +34,10 @@ typedef void (^K93SettingsChangedBlock)(K93BookSettings *settings);
 /* v0.6.0 PDF/DjVu manual crop editor & study settings reset callbacks. */
 @property (nonatomic, copy, nullable) void (^onRequestManualCrop)(void);
 @property (nonatomic, copy, nullable) void (^onResetStudySettings)(void);
+
+/* v0.7.0 Tap-Zone profile state & callback (persisted globally in NSUserDefaults). */
+@property (nonatomic, assign) K93TapProfile tapProfile;
+@property (nonatomic, copy, nullable) void (^onTapProfileChanged)(K93TapProfile profile);
 
 - (instancetype)initWithSettings:(K93BookSettings *)settings mode:(K93SettingsPanelMode)mode;
 

@@ -15,6 +15,10 @@
 @property (nonatomic, assign) K93TextAlignment alignment;
 @property (nonatomic, assign) K93ColumnMode columnMode;
 @property (nonatomic, assign) K93ThemeMode themeMode;
+@property (nonatomic, assign) BOOL hyphenationEnabled;
+@property (nonatomic, assign) BOOL overridePublisherStyles;
+@property (nonatomic, assign) CGFloat paragraphSpacing;  /* 0.0 .. 1.2 em */
+@property (nonatomic, assign) CGFloat firstLineIndent;   /* 0.0 / 16.0 / 24.0 pt */
 @property (nonatomic, assign, readonly) BOOL isLightTheme;
 @property (nonatomic, assign) CGSize viewportSize;
 @property (nonatomic, strong) UIColor *textColor;
@@ -166,6 +170,13 @@ typedef void (^K93PaginatorProgressBlock)(NSInteger totalPageCount,
 
 /* Full-text case-insensitive search across all chapters. */
 - (NSArray<K93SearchResult *> *)searchText:(NSString *)query maxResults:(NSInteger)maxResults;
+
+/* Native iOS CoreText soft-hyphenation helpers (CFStringGetHyphenationLocationBeforeIndex, zero extra RAM). */
++ (NSString *)detectedHyphenationLocaleForText:(NSString *)sampleText
+                                  languageHint:(NSString *)languageHint;
++ (NSString *)softHyphenatedString:(NSString *)text
+                  localeIdentifier:(NSString *)localeIdentifier
+                  outInsertedCount:(NSInteger *)outInsertedCount;
 
 /* Releases cached inline images & framesetter state on memory warning. */
 - (void)clearCaches;

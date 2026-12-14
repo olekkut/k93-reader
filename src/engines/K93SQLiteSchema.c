@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <time.h>
 #include <unistd.h>
 
 /* =========================================================================
@@ -541,6 +542,27 @@ static const char *k93_migration_v5_finalize_sql =
     "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version', '5');"
     "PRAGMA user_version = 5;";
 
+static const char *k93_migration_v6_tables_sql =
+    "CREATE TABLE IF NOT EXISTS page_stat_data ("
+    "  book_id INTEGER NOT NULL,"
+    "  page INTEGER NOT NULL,"
+    "  start_ts INTEGER NOT NULL,"
+    "  duration_s INTEGER NOT NULL,"
+    "  total_pages INTEGER NOT NULL DEFAULT 0"
+    ");"
+    "CREATE INDEX IF NOT EXISTS idx_page_stat_start_ts ON page_stat_data(start_ts);"
+    "CREATE INDEX IF NOT EXISTS idx_page_stat_book_ts ON page_stat_data(book_id, start_ts);"
+    "CREATE TABLE IF NOT EXISTS custom_opds_feeds ("
+    "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+    "  title TEXT NOT NULL,"
+    "  url TEXT NOT NULL UNIQUE,"
+    "  added_at INTEGER NOT NULL"
+    ");";
+
+static const char *k93_migration_v6_finalize_sql =
+    "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version', '6');"
+    "PRAGMA user_version = 6;";
+
 static int k93_backfill_library_fts_v5(sqlite3 *db, char *err_buf, size_t err_cap) {
     int rc = k93_exec_sql(db, "DELETE FROM library_fts;", err_buf, err_cap);
     if (rc != SQLITE_OK) return rc;
@@ -862,6 +884,51 @@ int k93_db_apply_migrations(sqlite3 *db, char *err_buf, size_t err_cap) {
         }
     }
 
+    if (version < 6) {
+        rc = k93_exec_sql(db, "BEGIN IMMEDIATE;", err_buf, err_cap);
+        if (rc != SQLITE_OK) return rc;
+
+        rc = k93_exec_sql(db, k93_migration_v6_tables_sql, err_buf, err_cap);
+        if (rc != SQLITE_OK) {
+            (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+            return rc;
+        }
+
+        static const struct {
+            const char *table;
+            const char *col;
+            const char *ddl;
+        } v6_cols[] = {
+            { "book_settings", "hyphenation_enabled",       "ALTER TABLE book_settings ADD COLUMN hyphenation_enabled INTEGER NOT NULL DEFAULT 1;" },
+            { "book_settings", "override_publisher_styles", "ALTER TABLE book_settings ADD COLUMN override_publisher_styles INTEGER NOT NULL DEFAULT 0;" },
+            { "book_settings", "paragraph_spacing",         "ALTER TABLE book_settings ADD COLUMN paragraph_spacing REAL NOT NULL DEFAULT 0.4;" },
+            { "book_settings", "first_line_indent",         "ALTER TABLE book_settings ADD COLUMN first_line_indent REAL NOT NULL DEFAULT 0.0;" },
+            { "book_settings", "paired_audio_book_id",      "ALTER TABLE book_settings ADD COLUMN paired_audio_book_id INTEGER NOT NULL DEFAULT 0;" }
+        };
+
+        for (size_t i = 0; i < sizeof(v6_cols) / sizeof(v6_cols[0]); i++) {
+            if (!k93_table_has_column(db, v6_cols[i].table, v6_cols[i].col)) {
+                rc = k93_exec_sql(db, v6_cols[i].ddl, err_buf, err_cap);
+                if (rc != SQLITE_OK) {
+                    (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+                    return rc;
+                }
+            }
+        }
+
+        rc = k93_exec_sql(db, k93_migration_v6_finalize_sql, err_buf, err_cap);
+        if (rc != SQLITE_OK) {
+            (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+            return rc;
+        }
+
+        rc = k93_exec_sql(db, "COMMIT;", err_buf, err_cap);
+        if (rc != SQLITE_OK) {
+            (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+            return rc;
+        }
+    }
+
     return SQLITE_OK;
 }
 
@@ -1058,5 +1125,353 @@ int k93_db_verify_integrity(const char *sqlite_path, char *err_buf, size_t err_c
         k93_set_err(err_buf, err_cap, "database missing core books table");
         return SQLITE_ERROR;
     }
+    return SQLITE_OK;
+}
+
+/* =========================================================================
+ * Zero-Cloud Reading Telemetry Ring Buffer & 90-Day Aggregate Queries (C99)
+ * ========================================================================= */
+
+void k93_stat_ring_init(K93PageStatRing *ring) {
+    if (ring == NULL) return;
+    memset(ring, 0, sizeof(*ring));
+}
+
+int k93_stat_clamp_dwell(int64_t elapsed_sec) {
+    if (elapsed_sec < K93_STATS_MIN_DWELL_SEC) {
+        return 0;
+    }
+    if (elapsed_sec > K93_STATS_MAX_DWELL_SEC) {
+        return K93_STATS_MAX_DWELL_SEC;
+    }
+    return (int)elapsed_sec;
+}
+
+int k93_stat_ring_record_entry(K93PageStatRing *ring,
+                               int64_t book_id,
+                               int32_t page,
+                               int64_t start_ts,
+                               int64_t elapsed_sec,
+                               int32_t total_pages) {
+    if (ring == NULL || book_id <= 0) {
+        return 0;
+    }
+    int clamped = k93_stat_clamp_dwell(elapsed_sec);
+    if (clamped <= 0) {
+        return (ring->count >= K93_STATS_FLUSH_THRESHOLD) ? 1 : 0;
+    }
+
+    if (ring->count >= K93_STATS_RING_CAPACITY) {
+        memmove(&ring->entries[0],
+                &ring->entries[1],
+                (K93_STATS_RING_CAPACITY - 1) * sizeof(K93PageStatEntry));
+        ring->count = K93_STATS_RING_CAPACITY - 1;
+    }
+
+    K93PageStatEntry *slot = &ring->entries[ring->count++];
+    slot->book_id = book_id;
+    slot->page = (page >= 0) ? page : 0;
+    slot->start_ts = (start_ts > 0) ? start_ts : 0;
+    slot->duration_s = (int32_t)clamped;
+    slot->total_pages = (total_pages >= 0) ? total_pages : 0;
+
+    return (ring->count >= K93_STATS_FLUSH_THRESHOLD) ? 1 : 0;
+}
+
+int k93_stat_ring_begin_page(K93PageStatRing *ring,
+                             int64_t book_id,
+                             int32_t page,
+                             int32_t total_pages,
+                             int64_t now_ts) {
+    if (ring == NULL) {
+        return 0;
+    }
+    int64_t ts = (now_ts > 0) ? now_ts : (int64_t)time(NULL);
+    int needs_flush = 0;
+
+    if (ring->active && ring->active_book_id > 0) {
+        int64_t elapsed = ts - ring->active_start_ts;
+        needs_flush = k93_stat_ring_record_entry(ring,
+                                                 ring->active_book_id,
+                                                 ring->active_page,
+                                                 ring->active_start_ts,
+                                                 elapsed,
+                                                 ring->active_total_pages);
+    }
+
+    if (book_id > 0) {
+        ring->active = 1;
+        ring->active_book_id = book_id;
+        ring->active_page = (page >= 0) ? page : 0;
+        ring->active_total_pages = (total_pages >= 0) ? total_pages : 0;
+        ring->active_start_ts = ts;
+    } else {
+        ring->active = 0;
+        ring->active_book_id = 0;
+        ring->active_page = 0;
+        ring->active_total_pages = 0;
+        ring->active_start_ts = 0;
+    }
+
+    return (needs_flush || ring->count >= K93_STATS_FLUSH_THRESHOLD) ? 1 : 0;
+}
+
+void k93_stat_ring_end_page(K93PageStatRing *ring, int64_t now_ts) {
+    if (ring == NULL || !ring->active) {
+        return;
+    }
+    int64_t ts = (now_ts > 0) ? now_ts : (int64_t)time(NULL);
+    if (ring->active_book_id > 0) {
+        int64_t elapsed = ts - ring->active_start_ts;
+        (void)k93_stat_ring_record_entry(ring,
+                                         ring->active_book_id,
+                                         ring->active_page,
+                                         ring->active_start_ts,
+                                         elapsed,
+                                         ring->active_total_pages);
+    }
+    ring->active = 0;
+    ring->active_book_id = 0;
+    ring->active_page = 0;
+    ring->active_total_pages = 0;
+    ring->active_start_ts = 0;
+}
+
+int k93_db_insert_page_stats(sqlite3 *db,
+                             const K93PageStatEntry *entries,
+                             size_t count,
+                             char *err_buf,
+                             size_t err_cap) {
+    if (db == NULL) {
+        k93_set_err(err_buf, err_cap, "db handle is NULL");
+        return SQLITE_MISUSE;
+    }
+    if (entries == NULL || count == 0) {
+        return SQLITE_OK;
+    }
+
+    int rc = k93_exec_sql(db, "BEGIN IMMEDIATE;", err_buf, err_cap);
+    if (rc != SQLITE_OK) return rc;
+
+    const char *sql =
+        "INSERT INTO page_stat_data(book_id, page, start_ts, duration_s, total_pages) "
+        "VALUES(?, ?, ?, ?, ?);";
+    sqlite3_stmt *stmt = NULL;
+    rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
+    if (rc != SQLITE_OK) {
+        k93_set_err(err_buf, err_cap, sqlite3_errmsg(db));
+        (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+        return rc;
+    }
+
+    for (size_t i = 0; i < count; i++) {
+        const K93PageStatEntry *e = &entries[i];
+        if (e->book_id <= 0 || e->duration_s <= 0) {
+            continue;
+        }
+        sqlite3_reset(stmt);
+        sqlite3_bind_int64(stmt, 1, e->book_id);
+        sqlite3_bind_int(stmt, 2, (int)e->page);
+        sqlite3_bind_int64(stmt, 3, e->start_ts);
+        sqlite3_bind_int(stmt, 4, (int)e->duration_s);
+        sqlite3_bind_int(stmt, 5, (int)e->total_pages);
+        rc = sqlite3_step(stmt);
+        if (rc != SQLITE_DONE) {
+            k93_set_err(err_buf, err_cap, sqlite3_errmsg(db));
+            sqlite3_finalize(stmt);
+            (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+            return rc;
+        }
+    }
+
+    sqlite3_finalize(stmt);
+
+    rc = k93_exec_sql(db, "COMMIT;", err_buf, err_cap);
+    if (rc != SQLITE_OK) {
+        (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+        return rc;
+    }
+    return SQLITE_OK;
+}
+
+int k93_stat_ring_flush_to_db(K93PageStatRing *ring,
+                              sqlite3 *db,
+                              int64_t now_ts,
+                              int end_active,
+                              char *err_buf,
+                              size_t err_cap) {
+    if (ring == NULL || db == NULL) {
+        k93_set_err(err_buf, err_cap, "invalid arguments to k93_stat_ring_flush_to_db");
+        return SQLITE_MISUSE;
+    }
+    if (end_active) {
+        k93_stat_ring_end_page(ring, now_ts);
+    }
+    if (ring->count == 0) {
+        return SQLITE_OK;
+    }
+    int rc = k93_db_insert_page_stats(db, ring->entries, ring->count, err_buf, err_cap);
+    if (rc == SQLITE_OK) {
+        ring->count = 0;
+    }
+    return rc;
+}
+
+int k93_db_query_reading_stats(sqlite3 *db,
+                               int64_t now_ts,
+                               K93ReadingStatsSummaryC *out_summary,
+                               char *err_buf,
+                               size_t err_cap) {
+    if (db == NULL || out_summary == NULL) {
+        k93_set_err(err_buf, err_cap, "invalid arguments to k93_db_query_reading_stats");
+        return SQLITE_MISUSE;
+    }
+    memset(out_summary, 0, sizeof(*out_summary));
+
+    int64_t ref_ts = (now_ts > 0) ? now_ts : (int64_t)time(NULL);
+    int64_t today_day = ref_ts / 86400;
+    int64_t today_start = today_day * 86400;
+    int64_t tomorrow_start = (today_day + 1) * 86400;
+    int64_t week_start = (today_day - 6) * 86400;
+    int64_t window90_start = (today_day - 89) * 86400;
+
+    sqlite3_stmt *stmt = NULL;
+    int rc = SQLITE_OK;
+
+    /* 1. Total, Today, and Last-7-Days reading duration */
+    const char *totals_sql =
+        "SELECT "
+        "  COALESCE(SUM(duration_s), 0), "
+        "  COALESCE(SUM(CASE WHEN start_ts >= ?1 AND start_ts < ?2 THEN duration_s ELSE 0 END), 0), "
+        "  COALESCE(SUM(CASE WHEN start_ts >= ?3 AND start_ts < ?2 THEN duration_s ELSE 0 END), 0) "
+        "FROM page_stat_data "
+        "WHERE duration_s > 0;";
+    rc = sqlite3_prepare_v2(db, totals_sql, -1, &stmt, NULL);
+    if (rc != SQLITE_OK) {
+        k93_set_err(err_buf, err_cap, sqlite3_errmsg(db));
+        return rc;
+    }
+    sqlite3_bind_int64(stmt, 1, today_start);
+    sqlite3_bind_int64(stmt, 2, tomorrow_start);
+    sqlite3_bind_int64(stmt, 3, week_start);
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+        out_summary->total_seconds = sqlite3_column_int64(stmt, 0);
+        out_summary->today_seconds = (int32_t)sqlite3_column_int64(stmt, 1);
+        out_summary->last7_days_seconds = (int32_t)sqlite3_column_int64(stmt, 2);
+        out_summary->total_minutes = (double)out_summary->total_seconds / 60.0;
+        out_summary->today_minutes = (double)out_summary->today_seconds / 60.0;
+        out_summary->last7_days_minutes = (double)out_summary->last7_days_seconds / 60.0;
+    }
+    sqlite3_finalize(stmt);
+    stmt = NULL;
+
+    /* 2. Finished books count (reading_status == 2) */
+    rc = sqlite3_prepare_v2(db,
+                            "SELECT COUNT(*) FROM books WHERE reading_status = 2;",
+                            -1, &stmt, NULL);
+    if (rc == SQLITE_OK) {
+        if (sqlite3_step(stmt) == SQLITE_ROW) {
+            out_summary->books_finished = (int32_t)sqlite3_column_int(stmt, 0);
+        }
+        sqlite3_finalize(stmt);
+        stmt = NULL;
+    }
+
+    /* 3. Current & longest daily streak (UTC calendar days with > 0s reading) */
+    const char *streak_sql =
+        "SELECT DISTINCT (start_ts / 86400) AS day_num "
+        "FROM page_stat_data "
+        "WHERE duration_s > 0 AND start_ts >= 0 AND start_ts < ?1 "
+        "ORDER BY day_num ASC;";
+    rc = sqlite3_prepare_v2(db, streak_sql, -1, &stmt, NULL);
+    if (rc != SQLITE_OK) {
+        k93_set_err(err_buf, err_cap, sqlite3_errmsg(db));
+        return rc;
+    }
+    sqlite3_bind_int64(stmt, 1, tomorrow_start);
+    int32_t longest_streak = 0;
+    int32_t current_run = 0;
+    int64_t prev_day = -1;
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        int64_t day = sqlite3_column_int64(stmt, 0);
+        if (prev_day >= 0 && day == prev_day + 1) {
+            current_run++;
+        } else {
+            current_run = 1;
+        }
+        if (current_run > longest_streak) {
+            longest_streak = current_run;
+        }
+        prev_day = day;
+    }
+    sqlite3_finalize(stmt);
+    stmt = NULL;
+
+    out_summary->longest_streak_days = longest_streak;
+    if (prev_day == today_day || prev_day == today_day - 1) {
+        out_summary->current_streak_days = current_run;
+    } else {
+        out_summary->current_streak_days = 0;
+    }
+
+    /* 4. Up to 90 daily ISO buckets (UTC YYYY-MM-DD, ordered ASC) */
+    const char *daily_sql =
+        "SELECT strftime('%Y-%m-%d', start_ts, 'unixepoch') AS day_iso, "
+        "       COALESCE(SUM(duration_s), 0) AS dur_s, "
+        "       COUNT(*) AS page_cnt "
+        "FROM page_stat_data "
+        "WHERE duration_s > 0 AND start_ts >= ?1 AND start_ts < ?2 "
+        "GROUP BY day_iso "
+        "ORDER BY day_iso ASC "
+        "LIMIT 90;";
+    rc = sqlite3_prepare_v2(db, daily_sql, -1, &stmt, NULL);
+    if (rc != SQLITE_OK) {
+        k93_set_err(err_buf, err_cap, sqlite3_errmsg(db));
+        return rc;
+    }
+    sqlite3_bind_int64(stmt, 1, window90_start);
+    sqlite3_bind_int64(stmt, 2, tomorrow_start);
+    while (sqlite3_step(stmt) == SQLITE_ROW && out_summary->daily_count < K93_STATS_MAX_DAILY_BUCKETS) {
+        K93DailyStatBucket *b = &out_summary->daily[out_summary->daily_count++];
+        const unsigned char *iso = sqlite3_column_text(stmt, 0);
+        snprintf(b->date_iso, sizeof(b->date_iso), "%s", iso ? (const char *)iso : "");
+        b->total_seconds = (int32_t)sqlite3_column_int64(stmt, 1);
+        b->minutes = (double)b->total_seconds / 60.0;
+        b->pages = (int32_t)sqlite3_column_int(stmt, 2);
+    }
+    sqlite3_finalize(stmt);
+    stmt = NULL;
+
+    /* 5. Top 8 books by total reading duration */
+    const char *top_sql =
+        "SELECT p.book_id, "
+        "       COALESCE(b.title, ''), "
+        "       COALESCE(b.author, ''), "
+        "       COALESCE(SUM(p.duration_s), 0) AS dur_s, "
+        "       COUNT(*) AS page_cnt "
+        "FROM page_stat_data p "
+        "LEFT JOIN books b ON b.id = p.book_id "
+        "WHERE p.duration_s > 0 "
+        "GROUP BY p.book_id "
+        "ORDER BY dur_s DESC, p.book_id ASC "
+        "LIMIT 8;";
+    rc = sqlite3_prepare_v2(db, top_sql, -1, &stmt, NULL);
+    if (rc != SQLITE_OK) {
+        k93_set_err(err_buf, err_cap, sqlite3_errmsg(db));
+        return rc;
+    }
+    while (sqlite3_step(stmt) == SQLITE_ROW && out_summary->top_book_count < K93_STATS_MAX_TOP_BOOKS) {
+        K93TopBookStat *tb = &out_summary->top_books[out_summary->top_book_count++];
+        tb->book_id = sqlite3_column_int64(stmt, 0);
+        const unsigned char *title = sqlite3_column_text(stmt, 1);
+        const unsigned char *author = sqlite3_column_text(stmt, 2);
+        snprintf(tb->title, sizeof(tb->title), "%s", title ? (const char *)title : "");
+        snprintf(tb->author, sizeof(tb->author), "%s", author ? (const char *)author : "");
+        tb->total_seconds = (int32_t)sqlite3_column_int64(stmt, 3);
+        tb->minutes = (double)tb->total_seconds / 60.0;
+        tb->pages = (int32_t)sqlite3_column_int(stmt, 4);
+    }
+    sqlite3_finalize(stmt);
+
     return SQLITE_OK;
 }

@@ -11,6 +11,7 @@
 #import <ImageIO/ImageIO.h>
 #import <math.h>
 #import <stdlib.h>
+#import <string.h>
 
 static NSString *const kK93BlockTypeAttr    = @"K93BlockType";
 static NSString *const kK93ImageInfoAttr    = @"K93ImageInfo";
@@ -39,6 +40,10 @@ static NSString *const kK93ImageInfoAttr    = @"K93ImageInfo";
         ? s.columnMode
         : K93ColumnModeAuto;
     cfg.themeMode        = s.themeMode;
+    cfg.hyphenationEnabled      = s.hyphenationEnabled;
+    cfg.overridePublisherStyles = s.overridePublisherStyles;
+    cfg.paragraphSpacing        = fmin(1.2, fmax(0.0, s.paragraphSpacing));
+    cfg.firstLineIndent         = fmin(48.0, fmax(0.0, s.firstLineIndent));
     cfg.viewportSize     = viewportSize;
 
     switch (s.themeMode) {
@@ -122,14 +127,18 @@ static NSString *const kK93ImageInfoAttr    = @"K93ImageInfo";
 
 - (NSString *)fontCacheKey {
     NSString *fam = [K93FontManager normalizedFontFamily:self.fontFamily];
-    return [NSString stringWithFormat:@"%@|%.1f|%.2f|%.0f|%.0f|%.0f|%ld",
+    return [NSString stringWithFormat:@"%@|%.1f|%.2f|%.0f|%.0f|%.0f|%ld|hy%d|ov%d|ps%.2f|in%.0f",
             fam,
             (double)self.fontSize,
             (double)self.lineHeight,
             (double)[self snappedLineHeight],
             (double)self.marginHorizontal,
             (double)self.marginVertical,
-            (long)self.alignment];
+            (long)self.alignment,
+            self.hyphenationEnabled ? 1 : 0,
+            self.overridePublisherStyles ? 1 : 0,
+            (double)self.paragraphSpacing,
+            (double)self.firstLineIndent];
 }
 
 - (NSString *)viewportCacheKey {
@@ -152,6 +161,10 @@ static NSString *const kK93ImageInfoAttr    = @"K93ImageInfo";
     c.alignment = self.alignment;
     c.columnMode = self.columnMode;
     c.themeMode = self.themeMode;
+    c.hyphenationEnabled = self.hyphenationEnabled;
+    c.overridePublisherStyles = self.overridePublisherStyles;
+    c.paragraphSpacing = self.paragraphSpacing;
+    c.firstLineIndent = self.firstLineIndent;
     c.viewportSize = self.viewportSize;
     c.textColor = self.textColor;
     c.backgroundColor = self.backgroundColor;
@@ -252,6 +265,429 @@ static UIColor *K93ColorFromHex(NSString *hex, CGFloat alpha) {
                            alpha:alpha];
 }
 
+#pragma mark - Native CoreText Soft Hyphenation Helpers
+
+static BOOL K93IsPolishDistinctDiacritic(unichar c) {
+    switch (c) {
+        case 0x0104: case 0x0105: /* A/a ogonek */
+        case 0x0106: case 0x0107: /* C/c acute */
+        case 0x0118: case 0x0119: /* E/e ogonek */
+        case 0x0141: case 0x0142: /* L/l stroke */
+        case 0x0143: case 0x0144: /* N/n acute */
+        case 0x015A: case 0x015B: /* S/s acute */
+        case 0x0179: case 0x017A: /* Z/z acute */
+        case 0x017B: case 0x017C: /* Z/z dot above */
+            return YES;
+        default:
+            return NO;
+    }
+}
+
+static NSString *K93DetectHyphenationLocale(NSString *sampleText, NSString *languageHint) {
+    if (sampleText.length > 0) {
+        NSUInteger scanLen = MIN(sampleText.length, (NSUInteger)4096U);
+        NSUInteger cyrillicCount = 0;
+        NSUInteger polishDistinct = 0;
+        NSUInteger letterCount = 0;
+        CFCharacterSetRef letters = CFCharacterSetGetPredefined(kCFCharacterSetLetter);
+
+        for (NSUInteger i = 0; i < scanLen; i++) {
+            unichar c = [sampleText characterAtIndex:i];
+            if (c >= 0x0400 && c <= 0x04FF) {
+                cyrillicCount++;
+                letterCount++;
+            } else if (K93IsPolishDistinctDiacritic(c)) {
+                polishDistinct++;
+                letterCount++;
+            } else if (CFCharacterSetIsCharacterMember(letters, c)) {
+                letterCount++;
+            }
+        }
+
+        if (cyrillicCount >= 3 || (cyrillicCount > 0 && letterCount > 0 && cyrillicCount * 4 >= letterCount)) {
+            return @"ru_RU";
+        }
+        if (polishDistinct >= 1) {
+            return @"pl_PL";
+        }
+    }
+
+    if (languageHint.length > 0) {
+        NSString *hint = [[languageHint stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
+        if ([hint hasPrefix:@"pl"]) return @"pl_PL";
+        if ([hint hasPrefix:@"ru"]) return @"ru_RU";
+        if ([hint hasPrefix:@"en"]) return @"en_US";
+    }
+
+    return @"en_US";
+}
+
+static CFLocaleRef K93CreateSystemHyphenationLocaleRef(NSString *localeIdentifier) {
+    NSString *locId = (localeIdentifier.length > 0) ? localeIdentifier : @"en_US";
+    CFLocaleRef loc = CFLocaleCreate(kCFAllocatorDefault, (__bridge CFStringRef)locId);
+    if (loc != NULL && CFStringIsHyphenationAvailableForLocale(loc)) {
+        return loc;
+    }
+    if (loc != NULL) {
+        CFRelease(loc);
+        loc = NULL;
+    }
+
+    /* Try 2-letter base language code (e.g. pl_PL -> pl, ru_RU -> ru) if regional table unavailable */
+    NSRange sep = [locId rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"_-"]];
+    if (sep.location != NSNotFound && sep.location >= 2) {
+        NSString *base = [locId substringToIndex:sep.location];
+        CFLocaleRef baseLoc = CFLocaleCreate(kCFAllocatorDefault, (__bridge CFStringRef)base);
+        if (baseLoc != NULL && CFStringIsHyphenationAvailableForLocale(baseLoc)) {
+            return baseLoc;
+        }
+        if (baseLoc != NULL) {
+            CFRelease(baseLoc);
+        }
+    }
+    return NULL;
+}
+
+typedef struct {
+    CFLocaleRef cfLocale;    /* NULL if OS has no ICU hyphenation table for this locale */
+    BOOL polishFallback;     /* YES when pl_PL/pl uses zero-RAM Polish orthographic syllable fallback */
+    BOOL ownedLocale;        /* YES if caller must CFRelease(cfLocale) */
+} K93HyphenatorContext;
+
+static K93HyphenatorContext K93AcquireHyphenatorContext(NSString *localeIdentifier) {
+    static CFLocaleRef sEnLocale = NULL;
+    static CFLocaleRef sPlLocale = NULL;
+    static CFLocaleRef sRuLocale = NULL;
+    static dispatch_once_t sOnceToken;
+    dispatch_once(&sOnceToken, ^{
+        sEnLocale = K93CreateSystemHyphenationLocaleRef(@"en_US");
+        sPlLocale = K93CreateSystemHyphenationLocaleRef(@"pl_PL");
+        sRuLocale = K93CreateSystemHyphenationLocaleRef(@"ru_RU");
+    });
+
+    NSString *locId = (localeIdentifier.length > 0) ? localeIdentifier : @"en_US";
+    K93HyphenatorContext ctx = { NULL, NO, NO };
+    if ([locId isEqualToString:@"en_US"] || [locId isEqualToString:@"en"]) {
+        ctx.cfLocale = sEnLocale;
+        return ctx;
+    }
+    if ([locId isEqualToString:@"ru_RU"] || [locId isEqualToString:@"ru"]) {
+        ctx.cfLocale = sRuLocale;
+        return ctx;
+    }
+    if ([locId isEqualToString:@"pl_PL"] || [locId isEqualToString:@"pl"]) {
+        ctx.cfLocale = sPlLocale;
+        ctx.polishFallback = (sPlLocale == NULL);
+        return ctx;
+    }
+
+    ctx.cfLocale = K93CreateSystemHyphenationLocaleRef(locId);
+    ctx.ownedLocale = (ctx.cfLocale != NULL);
+    if (ctx.cfLocale == NULL && [[locId lowercaseString] hasPrefix:@"pl"]) {
+        ctx.polishFallback = YES;
+    }
+    return ctx;
+}
+
+static void K93ReleaseHyphenatorContext(K93HyphenatorContext *ctx) {
+    if (ctx && ctx->ownedLocale && ctx->cfLocale != NULL) {
+        CFRelease(ctx->cfLocale);
+        ctx->cfLocale = NULL;
+        ctx->ownedLocale = NO;
+    }
+}
+
+static unichar K93PolishLower(unichar c) {
+    if (c >= 'A' && c <= 'Z') return (unichar)(c + ('a' - 'A'));
+    switch (c) {
+        case 0x0104: return 0x0105; /* A -> a ogonek */
+        case 0x0106: return 0x0107; /* C -> c acute */
+        case 0x0118: return 0x0119; /* E -> e ogonek */
+        case 0x0141: return 0x0142; /* L -> l stroke */
+        case 0x0143: return 0x0144; /* N -> n acute */
+        case 0x00D3: return 0x00F3; /* O -> o acute */
+        case 0x015A: return 0x015B; /* S -> s acute */
+        case 0x0179: return 0x017A; /* Z -> z acute */
+        case 0x017B: return 0x017C; /* Z -> z dot above */
+        default: return c;
+    }
+}
+
+static BOOL K93IsPolishVowel(unichar c) {
+    unichar lc = K93PolishLower(c);
+    switch (lc) {
+        case 'a': case 'e': case 'i': case 'o': case 'u': case 'y':
+        case 0x0105: /* a ogonek */
+        case 0x0119: /* e ogonek */
+        case 0x00F3: /* o acute */
+            return YES;
+        default:
+            return NO;
+    }
+}
+
+static BOOL K93IsPolishDigraph(unichar c1, unichar c2) {
+    unichar a = K93PolishLower(c1);
+    unichar b = K93PolishLower(c2);
+    if (a == 'c' && (b == 'h' || b == 'z')) return YES;
+    if (a == 'r' && b == 'z') return YES;
+    if (a == 's' && b == 'z') return YES;
+    if (a == 'd' && (b == 'z' || b == 0x017A || b == 0x017C)) return YES;
+    return NO;
+}
+
+/*
+ * Zero-RAM Polish orthographic syllable fallback for iOS 8.4.1 (where ICU omits pl_PL).
+ * Splits V-CV / VC-CV across Polish vowels (a, a-ogonek, e, e-ogonek, i, o, o-acute, u, y),
+ * treats palatalizing i+vowel as one nucleus, preserves digraphs (ch, cz, dz, d-z-dot, d-z-acute, rz, sz),
+ * and enforces >= 2 characters at both word start and end.
+ * Outputs break offsets in ASCENDING order into outBreaks (capacity maxBreaks).
+ */
+static NSUInteger K93HyphenatePolishWord(const UniChar *chars,
+                                         NSUInteger wStart,
+                                         NSUInteger wEnd,
+                                         NSUInteger *outBreaks,
+                                         NSUInteger maxBreaks) {
+    NSUInteger wLen = wEnd - wStart;
+    if (wLen < 6 || maxBreaks == 0) return 0;
+
+    NSUInteger vStarts[64];
+    NSUInteger vEnds[64];
+    NSUInteger vCount = 0;
+
+    NSUInteger p = wStart;
+    while (p < wEnd && vCount < 64) {
+        if (K93IsPolishVowel(chars[p])) {
+            NSUInteger vs = p;
+            NSUInteger ve = p + 1;
+            /* Palatalizing 'i' before another vowel (ia, ie, io, iu, ia-ogonek, ie-ogonek, io-acute) stays one nucleus */
+            if (K93PolishLower(chars[vs]) == 'i' && ve < wEnd && K93IsPolishVowel(chars[ve])) {
+                ve++;
+            }
+            vStarts[vCount] = vs;
+            vEnds[vCount] = ve;
+            vCount++;
+            p = ve;
+        } else {
+            p++;
+        }
+    }
+
+    if (vCount < 2) return 0;
+
+    NSUInteger count = 0;
+    NSUInteger lastBp = wStart;
+    for (NSUInteger v = 0; v + 1 < vCount && count < maxBreaks; v++) {
+        NSUInteger cStart = vEnds[v];
+        NSUInteger cEnd = vStarts[v + 1];
+        if (cEnd <= cStart) continue;
+        NSUInteger cLen = cEnd - cStart;
+
+        NSUInteger bp = cStart;
+        if (cLen == 1) {
+            bp = cStart; /* V-CV */
+        } else if (cLen == 2) {
+            if (K93IsPolishDigraph(chars[cStart], chars[cStart + 1])) {
+                bp = cStart; /* Keep digraph intact with following vowel */
+            } else {
+                bp = cStart + 1; /* VC-CV */
+            }
+        } else {
+            /* 3+ consonants: split after first consonant (or after leading digraph) */
+            if (K93IsPolishDigraph(chars[cStart], chars[cStart + 1])) {
+                bp = cStart + 2;
+            } else {
+                bp = cStart + 1;
+            }
+            if (bp < cEnd && bp > cStart && K93IsPolishDigraph(chars[bp - 1], chars[bp])) {
+                bp = (bp > cStart + 1) ? (bp - 1) : (bp + 1);
+            }
+            if (bp >= cEnd) {
+                bp = cStart;
+            }
+        }
+
+        if (bp >= wStart + 2 && bp <= wEnd - 2 && bp > lastBp) {
+            outBreaks[count++] = bp;
+            lastBp = bp;
+        }
+    }
+    return count;
+}
+
+static NSUInteger K93CountBreaksBeforeOffset(NSUInteger origOffset,
+                                             const NSUInteger *breaks,
+                                             NSUInteger breakCount,
+                                             BOOL inclusive) {
+    NSUInteger lo = 0;
+    NSUInteger hi = breakCount;
+    while (lo < hi) {
+        NSUInteger mid = lo + ((hi - lo) >> 1);
+        if (inclusive ? (breaks[mid] <= origOffset) : (breaks[mid] < origOffset)) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+static NSString *K93SoftHyphenateStringWithContext(NSString *text,
+                                                   K93HyphenatorContext ctx,
+                                                   NSUInteger minWordLen,
+                                                   NSInteger *outInsertedCount,
+                                                   NSUInteger **outOrigBreaks,
+                                                   NSUInteger *outBreakCount) {
+    if (outInsertedCount) *outInsertedCount = 0;
+    if (outOrigBreaks) *outOrigBreaks = NULL;
+    if (outBreakCount) *outBreakCount = 0;
+
+    NSUInteger len = text.length;
+    if (minWordLen < 6) minWordLen = 6;
+    if (len < minWordLen || (ctx.cfLocale == NULL && !ctx.polishFallback)) {
+        return text ?: @"";
+    }
+
+    UniChar stackBuf[512];
+    UniChar *heapChars = NULL;
+    const UniChar *srcChars = CFStringGetCharactersPtr((__bridge CFStringRef)text);
+    if (srcChars == NULL) {
+        if (len <= 512) {
+            [text getCharacters:stackBuf range:NSMakeRange(0, len)];
+            srcChars = stackBuf;
+        } else {
+            heapChars = (UniChar *)malloc(len * sizeof(UniChar));
+            if (heapChars == NULL) {
+                return text;
+            }
+            [text getCharacters:heapChars range:NSMakeRange(0, len)];
+            srcChars = heapChars;
+        }
+    }
+
+    CFCharacterSetRef letterSet = CFCharacterSetGetPredefined(kCFCharacterSetLetter);
+    CFStringRef cfText = (__bridge CFStringRef)text;
+
+    NSUInteger breaksCap = 0;
+    NSUInteger breaksCount = 0;
+    NSUInteger *breaks = NULL;
+
+    NSUInteger i = 0;
+    while (i < len) {
+        if (!CFCharacterSetIsCharacterMember(letterSet, srcChars[i])) {
+            i++;
+            continue;
+        }
+        NSUInteger wStart = i;
+        while (i < len && CFCharacterSetIsCharacterMember(letterSet, srcChars[i])) {
+            i++;
+        }
+        NSUInteger wEnd = i;
+        NSUInteger wLen = wEnd - wStart;
+        if (wLen < minWordLen) {
+            continue;
+        }
+
+        NSUInteger wordBreaks[64];
+        NSUInteger wbCount = 0;
+        BOOL wordBreaksDescending = NO;
+
+        if (ctx.cfLocale != NULL) {
+            CFRange wordRange = CFRangeMake((CFIndex)wStart, (CFIndex)wLen);
+            CFIndex cursor = (CFIndex)(wEnd - 1);
+            wordBreaksDescending = YES;
+
+            while (cursor > (CFIndex)(wStart + 2) && wbCount < 64) {
+                UTF32Char hyChar = 0;
+                CFIndex hy = CFStringGetHyphenationLocationBeforeIndex(cfText, cursor, wordRange, 0, ctx.cfLocale, &hyChar);
+                if (hy == kCFNotFound || hy <= (CFIndex)(wStart + 1) || hy >= cursor) {
+                    break;
+                }
+                if (hy <= (CFIndex)(wEnd - 2)) {
+                    wordBreaks[wbCount++] = (NSUInteger)hy;
+                }
+                cursor = hy;
+            }
+        } else if (ctx.polishFallback) {
+            wbCount = K93HyphenatePolishWord(srcChars, wStart, wEnd, wordBreaks, 64);
+            wordBreaksDescending = NO;
+        }
+
+        if (wbCount > 0) {
+            if (breaks == NULL) {
+                breaksCap = (wbCount > 64) ? (wbCount * 2) : 64;
+                breaks = (NSUInteger *)malloc(breaksCap * sizeof(NSUInteger));
+                if (breaks == NULL) {
+                    break;
+                }
+            } else if (breaksCount + wbCount > breaksCap) {
+                NSUInteger newCap = breaksCap * 2;
+                while (newCap < breaksCount + wbCount) newCap *= 2;
+                NSUInteger *grown = (NSUInteger *)realloc(breaks, newCap * sizeof(NSUInteger));
+                if (grown == NULL) {
+                    break;
+                }
+                breaks = grown;
+                breaksCap = newCap;
+            }
+            if (wordBreaksDescending) {
+                for (NSInteger k = (NSInteger)wbCount - 1; k >= 0; k--) {
+                    breaks[breaksCount++] = wordBreaks[k];
+                }
+            } else {
+                for (NSUInteger k = 0; k < wbCount; k++) {
+                    breaks[breaksCount++] = wordBreaks[k];
+                }
+            }
+        }
+    }
+
+    if (breaksCount == 0 || breaks == NULL) {
+        if (breaks != NULL) free(breaks);
+        if (heapChars != NULL) free(heapChars);
+        return text;
+    }
+
+    NSUInteger outLen = len + breaksCount;
+    UniChar *dstChars = (UniChar *)malloc(outLen * sizeof(UniChar));
+    if (dstChars == NULL) {
+        free(breaks);
+        if (heapChars != NULL) free(heapChars);
+        return text;
+    }
+
+    NSUInteger srcPos = 0;
+    NSUInteger dstPos = 0;
+    for (NSUInteger b = 0; b < breaksCount; b++) {
+        NSUInteger bp = breaks[b];
+        if (bp > srcPos && bp <= len) {
+            NSUInteger seg = bp - srcPos;
+            memcpy(dstChars + dstPos, srcChars + srcPos, seg * sizeof(UniChar));
+            dstPos += seg;
+            srcPos = bp;
+        }
+        dstChars[dstPos++] = 0x00AD; /* U+00AD SOFT HYPHEN */
+    }
+    if (srcPos < len) {
+        NSUInteger rem = len - srcPos;
+        memcpy(dstChars + dstPos, srcChars + srcPos, rem * sizeof(UniChar));
+        dstPos += rem;
+    }
+
+    if (heapChars != NULL) free(heapChars);
+    NSString *result = [[NSString alloc] initWithCharactersNoCopy:dstChars
+                                                           length:dstPos
+                                                     freeWhenDone:YES];
+    if (outInsertedCount) *outInsertedCount = (NSInteger)breaksCount;
+    if (outOrigBreaks && outBreakCount) {
+        *outOrigBreaks = breaks;
+        *outBreakCount = breaksCount;
+    } else {
+        free(breaks);
+    }
+    return result ?: text;
+}
+
 #pragma mark - Paginator Implementation
 
 @interface K93CoreTextPaginator () {
@@ -290,9 +726,57 @@ static UIColor *K93ColorFromHex(NSString *hex, CGFloat alpha) {
 @property (nonatomic, assign) CGSize fastFirstPageViewportSize;
 @property (nonatomic, assign) CGRect fastFirstPageLeftCTRect;
 @property (nonatomic, assign) CGRect fastFirstPageRightCTRect;
+@property (nonatomic, copy) NSString *cachedHyphenationLocale;
 @end
 
 @implementation K93CoreTextPaginator
+
++ (NSString *)detectedHyphenationLocaleForText:(NSString *)sampleText
+                                  languageHint:(NSString *)languageHint {
+    return K93DetectHyphenationLocale(sampleText, languageHint);
+}
+
++ (NSString *)softHyphenatedString:(NSString *)text
+                  localeIdentifier:(NSString *)localeIdentifier
+                  outInsertedCount:(NSInteger *)outInsertedCount {
+    if (outInsertedCount) *outInsertedCount = 0;
+    if (text.length < 6) {
+        return text ?: @"";
+    }
+    NSString *resolvedLoc = (localeIdentifier.length > 0)
+        ? localeIdentifier
+        : K93DetectHyphenationLocale(text, nil);
+    K93HyphenatorContext ctx = K93AcquireHyphenatorContext(resolvedLoc);
+    if (ctx.cfLocale == NULL && !ctx.polishFallback) {
+        return text;
+    }
+    NSString *out = K93SoftHyphenateStringWithContext(text, ctx, 6, outInsertedCount, NULL, NULL);
+    K93ReleaseHyphenatorContext(&ctx);
+    return out;
+}
+
+- (NSString *)resolvedHyphenationLocaleForChapter:(K93TextChapter *)chapter {
+    @synchronized(self) {
+        if (self.cachedHyphenationLocale.length > 0) {
+            return self.cachedHyphenationLocale;
+        }
+    }
+    NSMutableString *sample = [NSMutableString stringWithCapacity:1024];
+    for (K93TextBlock *blk in chapter.blocks) {
+        if (blk.text.length > 0) {
+            [sample appendString:blk.text];
+            [sample appendString:@" "];
+            if (sample.length >= 1024) break;
+        }
+    }
+    NSString *detected = K93DetectHyphenationLocale(sample, self.document.language);
+    if (sample.length >= 64) {
+        @synchronized(self) {
+            self.cachedHyphenationLocale = detected;
+        }
+    }
+    return detected;
+}
 
 + (NSCache *)sharedInlineImageCache {
     static NSCache *cache = nil;
@@ -582,11 +1066,33 @@ static UIColor *K93ColorFromHex(NSString *hex, CGFloat alpha) {
     CGFloat bodySnappedLH = K93SnappedLineHeight(cfg.fontSize, cfg.lineHeight);
     CGFloat codeSnappedLH = K93SnappedLineHeight(codeFontSize, 1.25);
 
-    CTParagraphStyleRef bodyPara   = K93CreateParagraphStyle(bodyAlign, bodySnappedLH, cfg.lineHeight, cfg.fontSize * 0.55, 0.0, 0.0, 0.0, 0.0);
-    CTParagraphStyleRef quotePara  = K93CreateParagraphStyle(kCTTextAlignmentLeft, bodySnappedLH, cfg.lineHeight, cfg.fontSize * 0.65, cfg.fontSize * 0.25, 22.0, 22.0, -12.0);
-    CTParagraphStyleRef listPara   = K93CreateParagraphStyle(kCTTextAlignmentLeft, bodySnappedLH, cfg.lineHeight, cfg.fontSize * 0.35, 0.0, 12.0, 26.0, 0.0);
+    BOOL overridePub = cfg.overridePublisherStyles;
+    CGFloat bodyParaSpacing = cfg.fontSize * fmin(1.2, fmax(0.0, cfg.paragraphSpacing));
+    CGFloat bodyFirstIndent = fmin(48.0, fmax(0.0, cfg.firstLineIndent));
+
+    CTParagraphStyleRef bodyPara   = K93CreateParagraphStyle(bodyAlign, bodySnappedLH, cfg.lineHeight, bodyParaSpacing, 0.0, bodyFirstIndent, 0.0, 0.0);
+    CTParagraphStyleRef quotePara  = overridePub
+        ? K93CreateParagraphStyle(bodyAlign, bodySnappedLH, cfg.lineHeight, bodyParaSpacing, 0.0, bodyFirstIndent + 14.0, 14.0, -8.0)
+        : K93CreateParagraphStyle(kCTTextAlignmentLeft, bodySnappedLH, cfg.lineHeight, fmax(bodyParaSpacing, cfg.fontSize * 0.45), cfg.fontSize * 0.25, 22.0, 22.0, -12.0);
+    CTParagraphStyleRef listPara   = overridePub
+        ? K93CreateParagraphStyle(bodyAlign, bodySnappedLH, cfg.lineHeight, bodyParaSpacing, 0.0, 12.0, 24.0, 0.0)
+        : K93CreateParagraphStyle(kCTTextAlignmentLeft, bodySnappedLH, cfg.lineHeight, fmin(bodyParaSpacing, cfg.fontSize * 0.35), 0.0, 12.0, 26.0, 0.0);
     CTParagraphStyleRef codePara   = K93CreateParagraphStyle(kCTTextAlignmentLeft, codeSnappedLH, 1.25, cfg.fontSize * 0.65, cfg.fontSize * 0.3, 12.0, 12.0, -12.0);
     CTParagraphStyleRef centerPara = K93CreateParagraphStyle(kCTTextAlignmentCenter, 0.0, 1.15, cfg.fontSize * 0.7, cfg.fontSize * 0.4, 0.0, 0.0, 0.0);
+
+    /*
+     * Apply full >=6-char soft hyphenation when typography benefits most (Justified or 2-Column).
+     * In 1-column ragged-right (Left) mode, skip per-word hyphenation to preserve natural ragged-right
+     * typography and keep iPad 2 (A5) cold/warm Page-1 latencies well under 250ms / 80ms.
+     */
+    BOOL shouldHyphenateLayout = (cfg.hyphenationEnabled &&
+                                  (cfg.alignment == K93TextAlignmentJustified ||
+                                   [cfg resolvedColumnCount] >= 2));
+    K93HyphenatorContext hyphenCtx = { NULL, NO, NO };
+    if (shouldHyphenateLayout) {
+        NSString *locId = [self resolvedHyphenationLocaleForChapter:chapter];
+        hyphenCtx = K93AcquireHyphenatorContext(locId);
+    }
 
     CGFloat estHeight = 0.0;
     CGFloat approxCharsPerLine = fmax(24.0, contentSize.width / fmax(6.5, cfg.fontSize * 0.50));
@@ -667,7 +1173,23 @@ static UIColor *K93ColorFromHex(NSString *hex, CGFloat alpha) {
             }
         }
 
-        NSString *fullStr = [[prefix stringByAppendingString:blockText] stringByAppendingString:@"\n"];
+        NSString *renderBlockText = blockText;
+        NSUInteger *hyBreaks = NULL;
+        NSUInteger hyBreakCount = 0;
+        BOOL allowHyphenation = ((hyphenCtx.cfLocale != NULL || hyphenCtx.polishFallback) &&
+                                 (block.type == K93TextBlockParagraph ||
+                                  block.type == K93TextBlockBlockquote ||
+                                  block.type == K93TextBlockListItem));
+        if (allowHyphenation && blockText.length >= 6) {
+            renderBlockText = K93SoftHyphenateStringWithContext(blockText,
+                                                                hyphenCtx,
+                                                                6,
+                                                                NULL,
+                                                                &hyBreaks,
+                                                                &hyBreakCount);
+        }
+
+        NSString *fullStr = [[prefix stringByAppendingString:renderBlockText] stringByAppendingString:@"\n"];
         NSMutableAttributedString *blkAttr = [[NSMutableAttributedString alloc] initWithString:fullStr];
         NSRange fullRange = NSMakeRange(0, blkAttr.length);
 
@@ -676,36 +1198,45 @@ static UIColor *K93ColorFromHex(NSString *hex, CGFloat alpha) {
         CTParagraphStyleRef ownedHeadingPara = NULL;
         UIColor *blkColor = cfg.textColor;
         CGFloat blkEstLineH = bodySnappedLH;
-        CGFloat blkEstSpacing = round(cfg.fontSize * 0.55);
+        CGFloat blkEstSpacing = round(bodyParaSpacing);
 
         if (block.type >= K93TextBlockHeading1 && block.type <= K93TextBlockHeading6) {
             NSInteger lvl = (NSInteger)(block.type - K93TextBlockHeading1);
             if (lvl < 0) lvl = 0;
             if (lvl > 5) lvl = 5;
-            CGFloat mult = (lvl == 0) ? 1.50 : ((lvl == 1) ? 1.32 : ((lvl == 2) ? 1.18 : 1.08));
+            CGFloat mult = overridePub
+                ? ((lvl == 0) ? 1.24 : ((lvl == 1) ? 1.16 : 1.08))
+                : ((lvl == 0) ? 1.50 : ((lvl == 1) ? 1.32 : ((lvl == 2) ? 1.18 : 1.08)));
             CGFloat headSize = round(cfg.fontSize * mult);
             CGFloat headSnappedLH = K93SnappedLineHeight(headSize, 1.20);
             if (headingFonts[lvl] == NULL) {
                 headingFonts[lvl] = K93CreateFont(cfg.fontFamily, headSize, YES, NO);
             }
-            CGFloat headBefore = (out.length > 0 ? cfg.fontSize * 0.9 : 0.0);
-            ownedHeadingPara = K93CreateParagraphStyle(kCTTextAlignmentLeft, headSnappedLH, 1.20, cfg.fontSize * 0.65,
+            CGFloat headBefore = (out.length > 0 ? cfg.fontSize * (overridePub ? 0.55 : 0.9) : 0.0);
+            CGFloat headAfter = overridePub ? fmax(bodyParaSpacing, cfg.fontSize * 0.35) : (cfg.fontSize * 0.65);
+            ownedHeadingPara = K93CreateParagraphStyle(kCTTextAlignmentLeft, headSnappedLH, 1.20, headAfter,
                                                        headBefore, 0, 0, 0);
             blkFont = headingFonts[lvl];
             blkPara = ownedHeadingPara;
             blkEstLineH = headSnappedLH;
-            blkEstSpacing = round(cfg.fontSize * 0.65) + round(headBefore);
+            blkEstSpacing = round(headAfter) + round(headBefore);
         } else if (block.type == K93TextBlockBlockquote) {
-            if (italicFont == NULL) {
-                italicFont = K93CreateFont(cfg.fontFamily, cfg.fontSize, NO, YES);
+            if (!overridePub) {
+                if (italicFont == NULL) {
+                    italicFont = K93CreateFont(cfg.fontFamily, cfg.fontSize, NO, YES);
+                }
+                blkFont = italicFont;
+                blkColor = cfg.mutedTextColor ?: cfg.textColor;
+                blkEstSpacing = round(fmax(bodyParaSpacing, cfg.fontSize * 0.45)) + round(cfg.fontSize * 0.25);
+            } else {
+                blkFont = bodyFont;
+                blkColor = cfg.textColor;
+                blkEstSpacing = round(bodyParaSpacing);
             }
-            blkFont = italicFont;
             blkPara = quotePara;
-            blkColor = cfg.mutedTextColor ?: cfg.textColor;
-            blkEstSpacing = round(cfg.fontSize * 0.65) + round(cfg.fontSize * 0.25);
         } else if (block.type == K93TextBlockListItem) {
             blkPara = listPara;
-            blkEstSpacing = round(cfg.fontSize * 0.35);
+            blkEstSpacing = round(overridePub ? bodyParaSpacing : fmin(bodyParaSpacing, cfg.fontSize * 0.35));
         } else if (block.type == K93TextBlockCodeBlock) {
             if (codeFont == NULL) {
                 codeFont = K93CreateFont(@"Courier", codeFontSize, NO, NO);
@@ -723,11 +1254,24 @@ static UIColor *K93ColorFromHex(NSString *hex, CGFloat alpha) {
 
         NSUInteger prefLen = prefix.length;
         for (K93InlineSpan *sp in block.spans) {
-            NSUInteger loc = prefLen + sp.range.location;
+            NSUInteger origLoc = sp.range.location;
+            NSUInteger origEnd = NSMaxRange(sp.range);
+            if (origLoc >= blockText.length) continue;
+            if (origEnd > blockText.length) origEnd = blockText.length;
+            if (origEnd <= origLoc) continue;
+
+            NSUInteger mappedLoc = origLoc;
+            NSUInteger mappedEnd = origEnd;
+            if (hyBreaks != NULL && hyBreakCount > 0) {
+                mappedLoc = origLoc + K93CountBreaksBeforeOffset(origLoc, hyBreaks, hyBreakCount, YES);
+                mappedEnd = origEnd + K93CountBreaksBeforeOffset(origEnd, hyBreaks, hyBreakCount, NO);
+            }
+
+            NSUInteger loc = prefLen + mappedLoc;
             if (loc >= blkAttr.length) continue;
-            NSUInteger len = MIN(sp.range.length, blkAttr.length - loc);
-            if (len == 0) continue;
-            NSRange r = NSMakeRange(loc, len);
+            NSUInteger endPos = MIN(prefLen + mappedEnd, blkAttr.length);
+            if (endPos <= loc) continue;
+            NSRange r = NSMakeRange(loc, endPos - loc);
 
             if (sp.style & K93InlineStyleCode) {
                 if (codeFont == NULL) codeFont = K93CreateFont(@"Courier", codeFontSize, NO, NO);
@@ -743,12 +1287,17 @@ static UIColor *K93ColorFromHex(NSString *hex, CGFloat alpha) {
                 [blkAttr addAttribute:(id)kCTFontAttributeName value:(__bridge id)italicFont range:r];
             }
 
-            if (sp.style & K93InlineStyleUnderline) {
+            if (!overridePub && (sp.style & K93InlineStyleUnderline)) {
                 [blkAttr addAttribute:(id)kCTUnderlineStyleAttributeName value:@(kCTUnderlineStyleSingle) range:r];
                 if (sp.linkHref.length > 0 && cfg.accentColor != nil) {
                     [blkAttr addAttribute:(id)kCTForegroundColorAttributeName value:(id)cfg.accentColor.CGColor range:r];
                 }
             }
+        }
+
+        if (hyBreaks != NULL) {
+            free(hyBreaks);
+            hyBreaks = NULL;
         }
 
         [out appendAttributedString:blkAttr];
@@ -759,6 +1308,8 @@ static UIColor *K93ColorFromHex(NSString *hex, CGFloat alpha) {
 
         if (ownedHeadingPara != NULL) CFRelease(ownedHeadingPara);
     }
+
+    K93ReleaseHyphenatorContext(&hyphenCtx);
 
     if (bodyFont != NULL) CFRelease(bodyFont);
     if (boldFont != NULL) CFRelease(boldFont);
@@ -1741,11 +2292,12 @@ static UIColor *K93ColorFromHex(NSString *hex, CGFloat alpha) {
 
     NSUInteger len = MIN(s.attributedRange.length, attr.length - s.attributedRange.location);
     NSString *raw = [attr.string substringWithRange:NSMakeRange(s.attributedRange.location, len)];
-    NSString *clean = [[raw stringByReplacingOccurrencesOfString:@"\n" withString:@" "]
-                       stringByReplacingOccurrencesOfString:@"\uFFFC" withString:@""];
+    NSString *clean = [[[raw stringByReplacingOccurrencesOfString:@"\n" withString:@" "]
+                        stringByReplacingOccurrencesOfString:@"\uFFFC" withString:@""]
+                       stringByReplacingOccurrencesOfString:@"\u00AD" withString:@""];
     clean = [clean stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (maxLength > 0 && (NSInteger)clean.length > maxLength) {
-        return [[clean substringToIndex:(NSUInteger)maxLength] stringByAppendingString:@"…"];
+        return [[clean substringToIndex:(NSUInteger)maxLength] stringByAppendingString:@"..."];
     }
     return clean;
 }
@@ -2158,11 +2710,11 @@ static NSString *K93ExtractWordFromFrameAtPoint(CTFrameRef frame,
                     idx--;
                 }
             }
-            if ([letters characterIsMember:[raw characterAtIndex:idx]]) {
+            if ([letters characterIsMember:[raw characterAtIndex:idx]] || [raw characterAtIndex:idx] == 0x00AD) {
                 NSUInteger start = idx;
                 while (start > 0) {
                     unichar c = [raw characterAtIndex:start - 1];
-                    if ([letters characterIsMember:c] || c == '\'' || c == '-') {
+                    if ([letters characterIsMember:c] || c == '\'' || c == '-' || c == 0x00AD) {
                         start--;
                     } else {
                         break;
@@ -2171,13 +2723,14 @@ static NSString *K93ExtractWordFromFrameAtPoint(CTFrameRef frame,
                 NSUInteger end = idx + 1;
                 while (end < raw.length) {
                     unichar c = [raw characterAtIndex:end];
-                    if ([letters characterIsMember:c] || c == '\'' || c == '-') {
+                    if ([letters characterIsMember:c] || c == '\'' || c == '-' || c == 0x00AD) {
                         end++;
                     } else {
                         break;
                     }
                 }
-                NSString *candidate = [raw substringWithRange:NSMakeRange(start, end - start)];
+                NSString *candidate = [[raw substringWithRange:NSMakeRange(start, end - start)]
+                                       stringByReplacingOccurrencesOfString:@"\u00AD" withString:@""];
                 NSCharacterSet *trim = [NSCharacterSet characterSetWithCharactersInString:@"'-"];
                 candidate = [candidate stringByTrimmingCharactersInSet:trim];
                 if (candidate.length >= 2) {
@@ -2317,9 +2870,9 @@ static NSString *K93ExtractWordFromFrameAtPoint(CTFrameRef frame,
                 res.pageIndex = [self globalPageIndexForChapter:(NSInteger)chIdx charOffsetInChapter:(NSInteger)found.location];
                 res.chapterTitle = chTitle;
                 res.snippet = [NSString stringWithFormat:@"%@%@%@",
-                               (snipStart > 0 ? @"…" : @""),
+                               (snipStart > 0 ? @"..." : @""),
                                cleanSnip,
-                               (snipEnd < textLen ? @"…" : @"")];
+                               (snipEnd < textLen ? @"..." : @"")];
                 [results addObject:res];
 
                 searchLoc = NSMaxRange(found);

@@ -12,6 +12,8 @@
 #import "K93KoSyncClient.h"
 #import "K93ModuleRegistry.h"
 #import "K93DictionaryViewController.h"
+#import "K93AudioPlayerViewController.h"
+#import "K93ReadingStatsTracker.h"
 #import <CoreText/CoreText.h>
 #import <QuartzCore/QuartzCore.h>
 #import <stdlib.h>
@@ -24,9 +26,13 @@ static NSString * const kK93GlobalFontSizeKey        = @"K93GlobalTextFontSize";
 static NSString * const kK93GlobalLineHeightKey      = @"K93GlobalTextLineHeight";
 static NSString * const kK93GlobalMarginHKey         = @"K93GlobalTextMarginH";
 static NSString * const kK93GlobalMarginVKey         = @"K93GlobalTextMarginV";
-static NSString * const kK93GlobalAlignmentKey       = @"K93GlobalTextAlignment";
-static NSString * const kK93GlobalColumnModeKey      = @"K93GlobalTextColumnMode";
-static NSString * const kK93GlobalShowFooterKey      = @"K93GlobalTextShowFooter";
+static NSString * const kK93GlobalAlignmentKey        = @"K93GlobalTextAlignment";
+static NSString * const kK93GlobalColumnModeKey       = @"K93GlobalTextColumnMode";
+static NSString * const kK93GlobalShowFooterKey       = @"K93GlobalTextShowFooter";
+static NSString * const kK93GlobalHyphenationKey      = @"K93GlobalTextHyphenation";
+static NSString * const kK93GlobalOverrideStylesKey   = @"K93GlobalTextOverrideStyles";
+static NSString * const kK93GlobalParagraphSpacingKey = @"K93GlobalTextParagraphSpacing";
+static NSString * const kK93GlobalFirstLineIndentKey  = @"K93GlobalTextFirstLineIndent";
 
 #pragma mark - Theme Highlight Slot, Tokenizer & Margin Note Glyph Helpers
 
@@ -174,8 +180,9 @@ static NSString * _Nullable k93_firstCleanWordFromString(NSString *text) {
 
 static NSString *k93_cleanSelectedText(NSString *raw) {
     if (raw.length == 0) return @"";
-    NSString *s = [[raw stringByReplacingOccurrencesOfString:@"\uFFFC" withString:@""]
-                   stringByReplacingOccurrencesOfString:@"\u200B" withString:@""];
+    NSString *s = [[[raw stringByReplacingOccurrencesOfString:@"\uFFFC" withString:@""]
+                    stringByReplacingOccurrencesOfString:@"\u200B" withString:@""]
+                   stringByReplacingOccurrencesOfString:@"\u00AD" withString:@""];
     s = [s stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
     return [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
 }
@@ -1017,6 +1024,23 @@ static void k93_appendRangeRectsFromCTFrame(CTFrameRef frame,
     if ([ud objectForKey:kK93GlobalShowFooterKey]) {
         s.showFooter = [ud boolForKey:kK93GlobalShowFooterKey];
     }
+    if ([ud objectForKey:kK93GlobalHyphenationKey]) {
+        s.hyphenationEnabled = [ud boolForKey:kK93GlobalHyphenationKey];
+    }
+    if ([ud objectForKey:kK93GlobalOverrideStylesKey]) {
+        s.overridePublisherStyles = [ud boolForKey:kK93GlobalOverrideStylesKey];
+    }
+    if ([ud objectForKey:kK93GlobalParagraphSpacingKey]) {
+        CGFloat ps = (CGFloat)[ud doubleForKey:kK93GlobalParagraphSpacingKey];
+        if (ps >= 0.0 && ps <= 1.2) s.paragraphSpacing = ps;
+    }
+    if ([ud objectForKey:kK93GlobalFirstLineIndentKey]) {
+        CGFloat fi = (CGFloat)[ud doubleForKey:kK93GlobalFirstLineIndentKey];
+        if (fi >= 0.0 && fi <= 48.0) s.firstLineIndent = fi;
+    }
+    if (bookId > 0) {
+        s.pairedAudioBookId = [db pairedAudioBookIdForBookId:bookId];
+    }
     s.rememberPerBook = NO;
     return s;
 }
@@ -1033,17 +1057,30 @@ static void k93_appendRangeRectsFromCTFrame(CTFrameRef frame,
     [ud setInteger:(NSInteger)settings.textAlignment forKey:kK93GlobalAlignmentKey];
     [ud setInteger:(NSInteger)settings.columnMode forKey:kK93GlobalColumnModeKey];
     [ud setBool:settings.showFooter forKey:kK93GlobalShowFooterKey];
+    [ud setBool:settings.hyphenationEnabled forKey:kK93GlobalHyphenationKey];
+    [ud setBool:settings.overridePublisherStyles forKey:kK93GlobalOverrideStylesKey];
+    [ud setDouble:(double)settings.paragraphSpacing forKey:kK93GlobalParagraphSpacingKey];
+    [ud setDouble:(double)settings.firstLineIndent forKey:kK93GlobalFirstLineIndentKey];
 }
 
 - (void)persistCurrentSettings:(K93BookSettings *)settings {
     if (!settings) return;
     K93Database *db = [K93Database sharedDatabase];
+    int64_t preservedAudioId = (self.book.bookId > 0)
+        ? [db pairedAudioBookIdForBookId:self.book.bookId]
+        : settings.pairedAudioBookId;
+    if (preservedAudioId > 0 && settings.pairedAudioBookId <= 0) {
+        settings.pairedAudioBookId = preservedAudioId;
+    }
     if (settings.rememberPerBook) {
         [db saveSettings:settings];
     } else {
         [self saveGlobalTextSettings:settings];
         if (self.book.bookId > 0) {
             [db deleteSettingsForBookId:self.book.bookId];
+            if (preservedAudioId > 0) {
+                [db updatePairedAudioBookId:preservedAudioId forBookId:self.book.bookId];
+            }
         }
     }
 }
@@ -1121,6 +1158,7 @@ static void k93_appendRangeRectsFromCTFrame(CTFrameRef frame,
     self.chrome.showSyncButton = [reg isModuleEnabled:K93ModuleIdKoSync];
     [self.chrome attachToView:self.view];
     [self.chrome setBookTitle:(self.book.title.length > 0 ? self.book.title : self.book.fileName)];
+    [self refreshPairedAudioButton];
 
     /* 0.35s zero-lag CoreText long-press selection recognizer */
     self.selectionLongPressRecognizer = [[UILongPressGestureRecognizer alloc] initWithTarget:self
@@ -1150,9 +1188,25 @@ static void k93_appendRangeRectsFromCTFrame(CTFrameRef frame,
     [self applyThemeColors];
 }
 
+- (void)refreshPairedAudioButton {
+    int64_t audioId = (self.book.bookId > 0)
+        ? [[K93Database sharedDatabase] pairedAudioBookIdForBookId:self.book.bookId]
+        : 0;
+    self.settings.pairedAudioBookId = audioId;
+    BOOL hasValidAudio = NO;
+    if (audioId > 0) {
+        K93Book *audioBook = [[K93Database sharedDatabase] bookForId:audioId];
+        if (audioBook != nil && K93BookFormatIsAudiobook(audioBook.format)) {
+            hasValidAudio = YES;
+        }
+    }
+    self.chrome.showAudioButton = hasValidAudio;
+}
+
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     [self.navigationController setNavigationBarHidden:YES animated:animated];
+    [self refreshPairedAudioButton];
 }
 
 - (void)viewDidAppear:(BOOL)animated {
@@ -1161,6 +1215,11 @@ static void k93_appendRangeRectsFromCTFrame(CTFrameRef frame,
         self.enteredReaderNotified = YES;
         [[K93MemoryCoordinator sharedCoordinator] notifyDidEnterReader];
     }
+    if (self.documentLoaded && self.book.bookId > 0 && self.paginator && self.paginator.totalPageCount > 0) {
+        [[K93ReadingStatsTracker sharedTracker] beginPage:self.currentPageIndex
+                                               totalPages:self.paginator.totalPageCount
+                                                forBookId:self.book.bookId];
+    }
     [self beginAsyncOpenIfNeeded];
 }
 
@@ -1168,16 +1227,20 @@ static void k93_appendRangeRectsFromCTFrame(CTFrameRef frame,
     [super viewWillDisappear:animated];
     [self clearActiveSelectionAnimated:NO];
     [self persistProgress];
-    if (self.isMovingFromParentViewController) {
+    if (self.isMovingFromParentViewController || self.isBeingDismissed) {
+        [[K93ReadingStatsTracker sharedTracker] endCurrentPageAndFlush:YES];
         self.openGeneration++;
         self.reflowGeneration++;
         [self.paginator cancelBackgroundPagination];
         [self purgeActiveBookFTSIfNeeded];
+    } else {
+        [[K93ReadingStatsTracker sharedTracker] endCurrentPageAndFlush:NO];
     }
 }
 
 - (void)dealloc {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
+    [[K93ReadingStatsTracker sharedTracker] endCurrentPageAndFlush:YES];
     self.openGeneration++;
     self.reflowGeneration++;
     [self.paginator cancelBackgroundPagination];
@@ -1488,6 +1551,11 @@ static void k93_appendRangeRectsFromCTFrame(CTFrameRef frame,
                     chapterTitle:slice.chapterTitle];
     [self updateBookmarkIndicator];
     [self persistProgress];
+    if (self.book.bookId > 0 && self.paginator && self.paginator.totalPageCount > 0) {
+        [[K93ReadingStatsTracker sharedTracker] beginPage:self.currentPageIndex
+                                               totalPages:self.paginator.totalPageCount
+                                                forBookId:self.book.bookId];
+    }
 }
 
 - (void)updateBookmarkIndicator {
@@ -2228,6 +2296,7 @@ static void k93_appendRangeRectsFromCTFrame(CTFrameRef frame,
 - (void)readerChromeDidTapBack:(K93ReaderChrome *)chrome {
     (void)chrome;
     [self clearActiveSelectionAnimated:NO];
+    [[K93ReadingStatsTracker sharedTracker] endCurrentPageAndFlush:YES];
     self.openGeneration++;
     self.reflowGeneration++;
     [self.paginator cancelBackgroundPagination];
@@ -2327,6 +2396,27 @@ static void k93_appendRangeRectsFromCTFrame(CTFrameRef frame,
     [self presentDictionaryLookupForWord:nil];
 }
 
+- (void)readerChromeDidTapAudio:(K93ReaderChrome *)chrome {
+    (void)chrome;
+    int64_t audioId = (self.book.bookId > 0)
+        ? [[K93Database sharedDatabase] pairedAudioBookIdForBookId:self.book.bookId]
+        : 0;
+    if (audioId <= 0) {
+        self.chrome.showAudioButton = NO;
+        [self.chrome showToastMessage:@"No paired audiobook"];
+        return;
+    }
+    K93Book *audioBook = [[K93Database sharedDatabase] bookForId:audioId];
+    if (!audioBook || !K93BookFormatIsAudiobook(audioBook.format)) {
+        self.chrome.showAudioButton = NO;
+        [self.chrome showToastMessage:@"Paired audiobook unavailable"];
+        return;
+    }
+    [self clearActiveSelectionAnimated:NO];
+    UINavigationController *nav = [K93AudioPlayerViewController modalSheetNavigationControllerForBook:audioBook];
+    [self presentViewController:nav animated:YES completion:nil];
+}
+
 - (void)readerChromeDidTapSettings:(K93ReaderChrome *)chrome {
     (void)chrome;
     [self clearActiveSelectionAnimated:NO];
@@ -2334,12 +2424,18 @@ static void k93_appendRangeRectsFromCTFrame(CTFrameRef frame,
                                                                     mode:K93SettingsPanelModeText];
     panel.showProgressBar = self.chrome.showProgressBar;
     panel.rememberPerBook = self.settings.rememberPerBook;
+    panel.tapProfile = self.chrome.tapProfile;
     __weak typeof(self) weakSelf = self;
     panel.onProgressBarChanged = ^(BOOL showProgressBar) {
         __strong typeof(weakSelf) s = weakSelf;
         if (!s) return;
         s.chrome.showProgressBar = showProgressBar;
         [[NSUserDefaults standardUserDefaults] setBool:showProgressBar forKey:kK93TextShowProgressBarKey];
+    };
+    panel.onTapProfileChanged = ^(K93TapProfile profile) {
+        __strong typeof(weakSelf) s = weakSelf;
+        if (!s) return;
+        s.chrome.tapProfile = profile;
     };
     panel.onRememberPerBookChanged = ^(BOOL rememberPerBook) {
         __strong typeof(weakSelf) s = weakSelf;
@@ -2359,6 +2455,10 @@ static void k93_appendRangeRectsFromCTFrame(CTFrameRef frame,
                             fabs(s.settings.marginVertical - updated.marginVertical) > 0.5 ||
                             s.settings.textAlignment != updated.textAlignment ||
                             s.settings.columnMode != updated.columnMode ||
+                            s.settings.hyphenationEnabled != updated.hyphenationEnabled ||
+                            s.settings.overridePublisherStyles != updated.overridePublisherStyles ||
+                            fabs(s.settings.paragraphSpacing - updated.paragraphSpacing) > 0.005 ||
+                            fabs(s.settings.firstLineIndent - updated.firstLineIndent) > 0.5 ||
                             s.settings.showFooter != updated.showFooter);
         BOOL themeChanged = (s.settings.themeMode != updated.themeMode);
 

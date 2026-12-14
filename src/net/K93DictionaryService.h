@@ -1,6 +1,8 @@
 #import <Foundation/Foundation.h>
 #import "K93Database.h"
 
+@class K93StarDictManager;
+
 NS_ASSUME_NONNULL_BEGIN
 
 FOUNDATION_EXPORT NSString * const K93DictionaryErrorDomain;
@@ -16,8 +18,10 @@ FOUNDATION_EXPORT NSString * const K93DictionaryErrorDomain;
 @property (nonatomic, copy) NSString *language; /* @"en", @"pl", @"ru" */
 @property (nonatomic, copy) NSString *phonetic;
 @property (nonatomic, copy) NSArray<K93DictionaryMeaning *> *meanings;
-@property (nonatomic, copy) NSString *source;   /* @"dictionaryapi.dev" or @"wiktionary.org" */
+@property (nonatomic, copy) NSString *source;   /* StarDict bookname, @"dictionaryapi.dev", or @"wiktionary.org" */
 @property (nonatomic, assign) BOOL fromCache;
+@property (nonatomic, assign) BOOL fromOfflineDict;
+@property (nonatomic, copy) NSString *offlineBookName;
 @property (nonatomic, assign) double updatedAt;
 @end
 
@@ -27,6 +31,8 @@ typedef void (^K93DictionaryCompletionBlock)(K93DictionaryEntry * _Nullable entr
 
 + (instancetype)sharedService;
 - (instancetype)initWithDatabase:(K93Database *)database;
+- (instancetype)initWithDatabase:(K93Database *)database
+                 starDictManager:(nullable K93StarDictManager *)starDictManager;
 
 /* Auto-detects Cyrillic -> @"ru", Polish diacritics -> @"pl", fallback -> @"en". */
 + (NSString *)detectLanguageForWord:(NSString *)word;
@@ -34,13 +40,18 @@ typedef void (^K93DictionaryCompletionBlock)(K93DictionaryEntry * _Nullable entr
 
 /*
  * Lookup a word (pass nil or @"auto" for language auto-detection).
- * Checks SQLite dictionary_cache first for instant offline lookup; fetches online
- * via K93HTTPClient on cache miss and stores the result in SQLite.
+ * Tier 1: Instant offline StarDict (K93StarDictManager).
+ * Tier 2: SQLite dictionary_cache.
+ * Tier 3: Online Mbed TLS DictionaryAPI / Wiktionary (stored in SQLite on hit).
  * Respects K93ModuleRegistry ("dictionary" module). Completion runs on main queue.
  */
 - (void)lookupWord:(NSString *)word
           language:(nullable NSString *)language
         completion:(K93DictionaryCompletionBlock)completion;
+
+/* Synchronous Tier-1 offline StarDict lookup (returns nil on miss). */
+- (nullable K93DictionaryEntry *)offlineStarDictEntryForWord:(NSString *)word
+                                                    language:(nullable NSString *)language;
 
 /* Synchronous offline cache-only lookup (returns nil on miss). */
 - (nullable K93DictionaryEntry *)cachedEntryForWord:(NSString *)word

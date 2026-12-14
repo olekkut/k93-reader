@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 """
-Host x86_64 Unit Test Suite for K93Reader v0.6.0 (Gate 2 Verification).
+Host x86_64 Unit Test Suite for K93Reader v0.7.0 (Gate 2 Verification).
 
 Compiles and runs all portable C modules under `-std=c99 -Wall -Wextra -Werror`
 (serialized with `flock /tmp/k93-reader-build.lock`), tests synthetic fixtures for
 every format (FB2, FB2.ZIP, MOBI PalmDOC + HuffCDIC + DRM, RTF Win1251 + 2.5MB \\pict,
-HTML, DOCX, TextEncoding, EPUB, CBZ, partialMD5, multipart, SQLite3 v0/v1/v2/v3/v4->v5,
-Mozilla Root CA bundle integrity, K93CenterHTML size/zero-CDN, Center security/exports,
-K93ArticleFlow, K93SFNTValidator, and k93_fold_utf8 + FTS4 MATCH), enforces all 7 v0.6.0
-automated static gates (Anti-Slop Unicode, Zero-Blur UIVisualEffectView, Zero Drop Shadows,
-Static non-fvar OFL Fonts, Privacy, CATiledLayer teardown safety, K93CenterHTML), and
-automatically exercises any real test books present in `$K93_REAL_BOOKS_DIR (optional)`
-(read-only, never copied).
+HTML, DOCX, TextEncoding, EPUB, CBZ, partialMD5, multipart, SQLite3 v0/v1/v2/v3/v4/v5->v6,
+Mozilla Root CA bundle integrity, K93CenterHTML+JS size/zero-CDN, Center security/exports,
+K93ArticleFlow, K93SFNTValidator, k93_fold_utf8 + FTS4 MATCH, K93StarDictCore DictZip/Stride-64,
+K93ReadingStats 120s dwell/50-turn ring/90-day streaks, and K93TapZoneConfig 4 profiles),
+enforces all 7 v0.7.0 automated static gates (Anti-Slop Unicode, Zero-Blur UIVisualEffectView,
+Zero Drop Shadows, Static non-fvar OFL Fonts, Privacy, CATiledLayer teardown safety,
+K93CenterHTML+JS), and automatically exercises any real test books present in
+`$K93_REAL_BOOKS_DIR (optional)` (read-only, never copied).
 """
 
 import base64
@@ -182,7 +183,7 @@ def verify_sqlite_schema_py(db_path: Path, label: str = "fresh"):
     conn = sqlite3.connect(str(db_path))
     cur = conn.cursor()
     user_ver = cur.execute("PRAGMA user_version").fetchone()[0]
-    assert user_ver == 5, f"Expected PRAGMA user_version == 5, got {user_ver}"
+    assert user_ver == 6, f"Expected PRAGMA user_version == 6, got {user_ver}"
 
     tables = {
         row[0]
@@ -201,9 +202,11 @@ def verify_sqlite_schema_py(db_path: Path, label: str = "fresh"):
         "chapter_cache",
         "collections",
         "custom_fonts",
+        "custom_opds_feeds",
         "dictionary_cache",
         "highlights",
         "library_fts",
+        "page_stat_data",
         "schema_meta",
     }
     assert expected_tables.issubset(tables), f"Missing tables: {expected_tables - tables}"
@@ -222,6 +225,8 @@ def verify_sqlite_schema_py(db_path: Path, label: str = "fresh"):
     for required_col in (
         "column_mode", "crop_mode", "odd_crop", "even_crop",
         "article_flow", "zoom_lock", "scan_contrast", "scan_white_clip", "ink_boldness",
+        "hyphenation_enabled", "override_publisher_styles", "paragraph_spacing",
+        "first_line_indent", "paired_audio_book_id",
     ):
         assert required_col in st_cols, f"Missing column book_settings.{required_col} in {label}"
 
@@ -237,12 +242,24 @@ def verify_sqlite_schema_py(db_path: Path, label: str = "fresh"):
         f"Missing custom_fonts columns in {label}: {expected_cf_cols - cf_cols}"
     )
 
+    ps_cols = {row[1] for row in cur.execute("PRAGMA table_info(page_stat_data)").fetchall()}
+    expected_ps_cols = {"book_id", "page", "start_ts", "duration_s", "total_pages"}
+    assert expected_ps_cols.issubset(ps_cols), (
+        f"Missing page_stat_data columns in {label}: {expected_ps_cols - ps_cols}"
+    )
+
+    opds_cols = {row[1] for row in cur.execute("PRAGMA table_info(custom_opds_feeds)").fetchall()}
+    expected_opds_cols = {"id", "title", "url", "added_at"}
+    assert expected_opds_cols.issubset(opds_cols), (
+        f"Missing custom_opds_feeds columns in {label}: {expected_opds_cols - opds_cols}"
+    )
+
     integ = cur.execute("PRAGMA integrity_check").fetchone()[0]
     assert integ == "ok", f"SQLite integrity_check failed: {integ}"
     conn.close()
     print(
         f"PASS: sqlite3 schema inspection ({label}: v{user_ver}, {len(tables)} tables, "
-        f"v5 collections + custom_fonts + PDF study + FTS4 present, integrity=ok)"
+        f"v6 page_stat_data + custom_opds_feeds + typography/pairing + FTS4 present, integrity=ok)"
     )
 
 
@@ -705,7 +722,7 @@ def main():
         print(run_cmd([str(epub_bin), str(SAMPLES / "sample-guide.epub")]).stdout.strip())
         suites_passed += 1
 
-        # 5. SQLite3 schema & migrations (v0/v1/v2/v3/v4->v5 + PRAGMA cache_size=-1024 + FTS4 + hot backup/integrity)
+        # 5. SQLite3 schema & migrations (v0/v1/v2/v3/v4/v5->v6 + PRAGMA cache_size=-1024 + FTS4 + hot backup/integrity)
         sqlite_lib = "/usr/lib/x86_64-linux-gnu/libsqlite3.so.0"
         if not os.path.exists(sqlite_lib):
             raise FileNotFoundError(f"Missing {sqlite_lib}")
@@ -721,6 +738,7 @@ def main():
         test_db_v2 = tmp_dir / "test_library_v2_upgrade.sqlite"
         test_db_v3 = tmp_dir / "test_library_v3_upgrade.sqlite"
         test_db_v4 = tmp_dir / "test_library_v4_upgrade.sqlite"
+        test_db_v5 = tmp_dir / "test_library_v5_upgrade.sqlite"
         test_db_backup = tmp_dir / "test_library_hot_backup.sqlite"
         test_db_corrupt = tmp_dir / "test_library_corrupt.sqlite"
         print(run_cmd([
@@ -730,14 +748,16 @@ def main():
             str(test_db_v2),
             str(test_db_v3),
             str(test_db_v4),
+            str(test_db_v5),
             str(test_db_backup),
             str(test_db_corrupt),
         ]).stdout.strip())
-        verify_sqlite_schema_py(test_db_fresh, "v0->v5")
-        verify_sqlite_schema_py(test_db_v1, "v1->v5")
-        verify_sqlite_schema_py(test_db_v2, "v2->v5")
-        verify_sqlite_schema_py(test_db_v3, "v3->v5")
-        verify_sqlite_schema_py(test_db_v4, "v4->v5")
+        verify_sqlite_schema_py(test_db_fresh, "v0->v6")
+        verify_sqlite_schema_py(test_db_v1, "v1->v6")
+        verify_sqlite_schema_py(test_db_v2, "v2->v6")
+        verify_sqlite_schema_py(test_db_v3, "v3->v6")
+        verify_sqlite_schema_py(test_db_v4, "v4->v6")
+        verify_sqlite_schema_py(test_db_v5, "v5->v6")
         verify_sqlite_schema_py(test_db_backup, "hot-backup")
         suites_passed += 1
 
@@ -900,7 +920,44 @@ def main():
         print(run_cmd([str(fts_bin)]).stdout.strip())
         suites_passed += 1
 
-        # 12. Automated v0.6.0 Static Gates (7/7: Anti-Slop, Zero-Blur, Zero Drop Shadows, CATiledLayer, Static Fonts, Privacy, K93CenterHTML)
+        # 11f. K93StarDictCore (IFO, .idx.gz unpack, Stride-64 .k93idx, RFC 1952 DictZip, .syn, stems, PL/RU prefix, < 40 KB RAM)
+        sd_bin = tmp_dir / "test_stardict_core"
+        sd_tmp = tmp_dir / "stardict"
+        sd_tmp.mkdir(parents=True, exist_ok=True)
+        compile_c(
+            sd_bin,
+            [
+                REPO / "tests/test_stardict_core.c",
+                REPO / "src/engines/K93StarDictCore.c",
+                miniz_obj,
+            ],
+            [REPO / "src/engines", REPO / "third_party/miniz"],
+        )
+        print(run_cmd([str(sd_bin), str(sd_tmp)]).stdout.strip())
+        suites_passed += 1
+
+        # 11g. K93ReadingStats (v6 telemetry, 120s dwell cap, 50-turn ring flush, 90-day streaks & top 8, custom_opds_feeds, paired_audio_book_id)
+        stats_bin = tmp_dir / "test_reading_stats"
+        compile_c(
+            stats_bin,
+            [REPO / "tests/test_reading_stats.c", REPO / "src/engines/K93SQLiteSchema.c"],
+            [REPO / "src/engines", REPO / "tests/include"],
+            extra_libs=[sqlite_lib, "-lm"],
+        )
+        print(run_cmd([str(stats_bin)]).stdout.strip())
+        suites_passed += 1
+
+        # 11h. K93TapZoneConfig (4 profiles x Portrait 768x1024 + Landscape 1024x768 + RTL + clamping)
+        tap_bin = tmp_dir / "test_tap_zones"
+        compile_c(
+            tap_bin,
+            [REPO / "tests/test_tap_zones.c", REPO / "src/core/K93TapZoneConfig.c"],
+            [REPO / "src/core"],
+        )
+        print(run_cmd([str(tap_bin)]).stdout.strip())
+        suites_passed += 1
+
+        # 12. Automated v0.7.0 Static Gates (7/7: Anti-Slop, Zero-Blur, Zero Drop Shadows, CATiledLayer, Static Fonts, Privacy, K93CenterHTML)
         gates_passed = 0
 
         verify_anti_slop_gate(REPO)

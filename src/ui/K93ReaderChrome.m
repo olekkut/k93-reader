@@ -2,6 +2,8 @@
 #import <CoreText/CoreText.h>
 #import <math.h>
 
+NSString *const K93TapProfileDidChangeNotification = @"K93TapProfileDidChangeNotification";
+
 static const CGFloat kK93TopBarHeight     = 68.0;
 static const CGFloat kK93ScrubBarHeight   = 112.0;
 static const CGFloat kK93FooterHeight     = 24.0;
@@ -409,6 +411,7 @@ static UIImage *k93_iconSun(CGFloat size) {
 @property (nonatomic, strong) UIButton *bookmarkButton;
 @property (nonatomic, strong) UIButton *tocButton;
 @property (nonatomic, strong, readwrite, nullable) UIButton *syncButton;
+@property (nonatomic, strong, readwrite, nullable) UIButton *audioButton;
 @property (nonatomic, strong, readwrite, nullable) UIButton *settingsButton;
 
 @property (nonatomic, strong, readwrite) UIView *bottomScrubBar;
@@ -487,6 +490,24 @@ static UIImage *k93_iconSun(CGFloat size) {
 
 @implementation K93ReaderChrome
 
++ (K93TapProfile)savedTapProfile {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    NSString *key = @K93_TAP_PROFILE_DEFAULTS_KEY;
+    if ([ud objectForKey:key] == nil) {
+        return K93TapProfileClassic;
+    }
+    return k93_tap_profile_normalize((int)[ud integerForKey:key]);
+}
+
++ (void)setSavedTapProfile:(K93TapProfile)profile {
+    K93TapProfile norm = k93_tap_profile_normalize((int)profile);
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    [ud setInteger:(NSInteger)norm forKey:@K93_TAP_PROFILE_DEFAULTS_KEY];
+    [[NSNotificationCenter defaultCenter] postNotificationName:K93TapProfileDidChangeNotification
+                                                        object:nil
+                                                      userInfo:@{ @"profile": @((NSInteger)norm) }];
+}
+
 - (instancetype)init {
     self = [super init];
     if (self) {
@@ -494,6 +515,8 @@ static UIImage *k93_iconSun(CGFloat size) {
         _footerDisplayMode = K93FooterDisplayModeFull;
         _showProgressBar = YES;
         _showSyncButton = YES;
+        _showAudioButton = NO;
+        _tapProfile = [K93ReaderChrome savedTapProfile];
         _hudVisible = NO;
         _theme = [K93Theme themeForMode:K93ThemeModeDay];
         _timeFormatter = [[NSDateFormatter alloc] init];
@@ -554,6 +577,11 @@ static UIImage *k93_iconSun(CGFloat size) {
                                              selector:@selector(handleReduceTransparencyChanged)
                                                  name:UIAccessibilityReduceTransparencyStatusDidChangeNotification
                                                object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(handleTapProfileDidChange:)
+                                                 name:K93TapProfileDidChangeNotification
+                                               object:nil];
+    self.tapProfile = [K93ReaderChrome savedTapProfile];
 
     /* Top HUD Bar (calibrated 95%-alpha elevated surface + exact 1px hairline) */
     self.topBar = [[UIView alloc] initWithFrame:CGRectZero];
@@ -587,6 +615,15 @@ static UIImage *k93_iconSun(CGFloat size) {
     self.bookmarkButton = [self makeIconButtonWithImage:k93_iconBookmark(NO) action:@selector(handleBookmark) accessibilityLabel:@"Bookmark"];
     self.syncButton = [self makeIconButtonWithImage:k93_iconSync() action:@selector(handleSync) accessibilityLabel:@"Sync"];
 
+    self.audioButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.audioButton setTitle:@"Audio" forState:UIControlStateNormal];
+    self.audioButton.titleLabel.font = [UIFont boldSystemFontOfSize:12.5];
+    self.audioButton.accessibilityLabel = @"Paired Audiobook";
+    self.audioButton.layer.cornerRadius = 6.0;
+    self.audioButton.layer.borderWidth = k93_onePixel();
+    self.audioButton.contentEdgeInsets = UIEdgeInsetsMake(6.0, 6.0, 6.0, 6.0);
+    [self.audioButton addTarget:self action:@selector(handleAudio) forControlEvents:UIControlEventTouchUpInside];
+
     self.settingsButton = [UIButton buttonWithType:UIButtonTypeSystem];
     [self.settingsButton setTitle:@"Aa" forState:UIControlStateNormal];
     UIFont *aaFont = [UIFont fontWithName:@"Georgia-Bold" size:16.5] ?: [UIFont boldSystemFontOfSize:16.5];
@@ -599,6 +636,7 @@ static UIImage *k93_iconSun(CGFloat size) {
     [self.topBar addSubview:self.titleLabel];
     [self.topBar addSubview:self.subtitleLabel];
     [self.topBar addSubview:self.highlightButton];
+    [self.topBar addSubview:self.audioButton];
     [self.topBar addSubview:self.dictionaryButton];
     [self.topBar addSubview:self.searchButton];
     [self.topBar addSubview:self.tocButton];
@@ -879,6 +917,15 @@ static UIImage *k93_iconSun(CGFloat size) {
     [self applySurfacePaletteForTheme:self.theme];
 }
 
+- (void)handleTapProfileDidChange:(NSNotification *)note {
+    NSNumber *num = note.userInfo[@"profile"];
+    if (num != nil) {
+        self.tapProfile = k93_tap_profile_normalize((int)num.integerValue);
+    } else {
+        self.tapProfile = [K93ReaderChrome savedTapProfile];
+    }
+}
+
 - (void)updateFooterModeVisibility {
     BOOL showTrack = self.showProgressBar && (self.footerDisplayMode != K93FooterDisplayModeHidden);
     BOOL showLabels = (self.footerDisplayMode == K93FooterDisplayModeFull);
@@ -993,6 +1040,14 @@ static UIImage *k93_iconSun(CGFloat size) {
     }
 }
 
+- (void)setShowAudioButton:(BOOL)showAudioButton {
+    _showAudioButton = showAudioButton;
+    self.audioButton.hidden = !showAudioButton;
+    if (self.hostView) {
+        [self layoutInBounds:self.hostView.bounds];
+    }
+}
+
 - (void)setCurrentPageBookmarked:(BOOL)currentPageBookmarked {
     _currentPageBookmarked = currentPageBookmarked;
     [self.bookmarkButton setImage:k93_iconBookmark(currentPageBookmarked) forState:UIControlStateNormal];
@@ -1056,6 +1111,13 @@ static UIImage *k93_iconSun(CGFloat size) {
     if (self.showHighlightButton) {
         rightX -= (iconW + gap);
         self.highlightButton.frame = CGRectMake(rightX, btnY, iconW, btnH);
+    }
+
+    self.audioButton.hidden = !self.showAudioButton;
+    if (self.showAudioButton) {
+        CGFloat audioW = 52.0;
+        rightX -= (audioW + gap + 2.0);
+        self.audioButton.frame = CGRectMake(rightX, btnY, audioW, btnH);
     }
 
     /* Centered book title + subtle chapter subtitle */
@@ -1336,6 +1398,11 @@ static UIImage *k93_iconSun(CGFloat size) {
 
     self.settingsButton.tintColor = theme.inkColor;
     [self.settingsButton setTitleColor:theme.inkColor forState:UIControlStateNormal];
+
+    self.audioButton.tintColor = theme.accentColor;
+    [self.audioButton setTitleColor:theme.accentColor forState:UIControlStateNormal];
+    self.audioButton.backgroundColor = theme.canvasColor;
+    self.audioButton.layer.borderColor = theme.hairlineColor.CGColor;
 
     NSArray<UIButton *> *iconButtons = @[
         self.highlightButton, self.dictionaryButton, self.searchButton, self.tocButton, self.syncButton
@@ -1836,21 +1903,25 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         return;
     }
 
-    CGFloat frac = pt.x / w;
-    if (frac < 0.25) {
-        if (self.rightToLeft) {
-            [self.delegate readerChromeDidRequestNextPage:self];
-        } else {
+    K93TapAction action = k93_tap_zone_resolve(self.tapProfile,
+                                               (double)pt.x,
+                                               (double)pt.y,
+                                               (double)w,
+                                               (double)h,
+                                               self.rightToLeft ? 1 : 0);
+    switch (action) {
+        case K93TapActionPrev:
             [self.delegate readerChromeDidRequestPreviousPage:self];
-        }
-    } else if (frac > 0.75) {
-        if (self.rightToLeft) {
-            [self.delegate readerChromeDidRequestPreviousPage:self];
-        } else {
+            break;
+        case K93TapActionNext:
             [self.delegate readerChromeDidRequestNextPage:self];
-        }
-    } else {
-        [self toggleHUDAnimated:YES];
+            break;
+        case K93TapActionToggleHUD:
+            [self toggleHUDAnimated:YES];
+            break;
+        case K93TapActionNone:
+        default:
+            break;
     }
 }
 
@@ -1930,6 +2001,12 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 
 - (void)handleSync {
     [self.delegate readerChromeDidTapSync:self];
+}
+
+- (void)handleAudio {
+    if ([self.delegate respondsToSelector:@selector(readerChromeDidTapAudio:)]) {
+        [self.delegate readerChromeDidTapAudio:self];
+    }
 }
 
 - (void)handleGoToPage {

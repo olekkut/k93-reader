@@ -1,6 +1,7 @@
 #import "K93MemoryCoordinator.h"
 #import "K93LibraryManager.h"
 #import "K93Database.h"
+#import "K93ReadingStatsTracker.h"
 #import "K93FontManager.h"
 #import "K93ScanEnhancer.h"
 
@@ -223,7 +224,8 @@ static const double kK93MemoryEscalationWindowSec = 30.0;
     }
     [_lock unlock];
 
-    /* Tier 1: Bookshelf cover LRU, NSURLCache, SQLite page/lookaside release. */
+    /* Tier 1: Flush pending reading stats, Bookshelf cover LRU, NSURLCache, SQLite page/lookaside release. */
+    [K93ReadingStatsTracker flushSharedTrackerIfInitialized];
     [[K93LibraryManager sharedManager] clearMemoryCache];
     [[NSURLCache sharedURLCache] removeAllCachedResponses];
     [[K93Database sharedDatabase] releaseMemory];

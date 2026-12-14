@@ -14,6 +14,7 @@
 #import "K93BookCoverGenerator.h"
 #import "K93FontManager.h"
 #import "K93SFNTValidator.h"
+#import "K93StarDictManager.h"
 
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
@@ -42,6 +43,7 @@
 #define K93_HTTP_MAX_JSON_BODY     262144
 #define K93_HTTP_MAX_RESTORE_BYTES (64LL * 1024LL * 1024LL)
 #define K93_HTTP_MAX_FONT_BYTES    (32LL * 1024LL * 1024LL)
+#define K93_HTTP_MAX_DICT_BYTES    (256LL * 1024LL * 1024LL)
 #define K93_HTTP_MAX_COVER_BYTES   (2LL * 1024LL * 1024LL)
 #define K93_HTTP_IO_CHUNK_SIZE     65536
 #define K93_MAX_RECENT_UPLOADS     50
@@ -267,7 +269,7 @@ static NSString *k93_app_version(void) {
     if ([ver isKindOfClass:[NSString class]] && ver.length > 0) {
         return ver;
     }
-    return @"0.6.0";
+    return @"0.7.0";
 }
 
 static BOOL k93_is_supported_book_filename(NSString *name) {
@@ -339,6 +341,21 @@ typedef struct {
     NSMutableArray<NSDictionary *> *__unsafe_unretained files;
 } k93_upload_ctx_t;
 
+static int k93_on_dict_file_begin(const char *field_name,
+                                  const char *sanitized_filename,
+                                  const char *content_type,
+                                  void *user_data) {
+    (void)field_name;
+    (void)content_type;
+    (void)user_data;
+    if (!sanitized_filename || !sanitized_filename[0]) return -1;
+    NSString *name = [NSString stringWithUTF8String:sanitized_filename];
+    if (![K93WiFiServer sanitizeDictionaryFilename:name]) {
+        return -1;
+    }
+    return 0;
+}
+
 static int k93_on_upload_file_end(const char *sanitized_filename,
                                   const char *saved_path,
                                   uint64_t total_bytes,
@@ -371,6 +388,8 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
     k93_rate_limiter_t _authRateLimiter;
     NSMutableArray<NSString *> *_sessionTokens;
     NSUInteger _activeConnections;
+    BOOL _isBackgrounded;
+    BOOL _acceptPausedForBackground;
     UIBackgroundTaskIdentifier _bgTaskId;
     dispatch_source_t _bgCutoffTimer;
 }
@@ -475,6 +494,8 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
         k93_rate_limiter_init(&_authRateLimiter);
         _sessionTokens = [NSMutableArray array];
         _activeConnections = 0;
+        _isBackgrounded = NO;
+        _acceptPausedForBackground = NO;
         _bgTaskId = UIBackgroundTaskInvalid;
         _bgCutoffTimer = nil;
 
@@ -549,18 +570,50 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
 }
 
 - (void)handleBackgroundTaskExpired {
-    /* Stop accepting new connections immediately on background expiry while letting
-     * the OS cleanly suspend without dangling listen sockets. */
+    /* Cleanly close listening socket on expiration before iOS 8's 180s hard kill. */
+    dispatch_sync(_statsQueue, ^{
+        self->_acceptPausedForBackground = NO;
+    });
     [self stop];
     [self endBackgroundTaskSafely];
 }
 
+- (void)finishBackgroundDrainIfNeeded {
+    __block BOOL shouldStop = NO;
+    dispatch_sync(_statsQueue, ^{
+        if (self->_isBackgrounded &&
+            self->_bgTaskId != UIBackgroundTaskInvalid &&
+            self->_activeConnections == 0) {
+            self->_acceptPausedForBackground = NO;
+            shouldStop = YES;
+        }
+    });
+    if (shouldStop) {
+        [self stop];
+        [self endBackgroundTaskSafely];
+    }
+}
+
 - (void)handleAppDidEnterBackground:(NSNotification *)note {
     (void)note;
-    if (!self.running) return;
+    __block BOOL hasInFlight = NO;
+    dispatch_sync(_statsQueue, ^{
+        self->_isBackgrounded = YES;
+        hasInFlight = (self->_activeConnections > 0);
+        if (hasInFlight) {
+            self->_acceptPausedForBackground = YES;
+        }
+    });
+
+    if (!self.running || !hasInFlight) {
+        return;
+    }
 
     UIApplication *app = [UIApplication sharedApplication];
-    if (!app) return;
+    if (!app) {
+        [self stop];
+        return;
+    }
 
     __weak typeof(self) weakSelf = self;
     UIBackgroundTaskIdentifier tid = [app beginBackgroundTaskWithExpirationHandler:^{
@@ -572,32 +625,46 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
     }
 
     __block UIBackgroundTaskIdentifier prevTid = UIBackgroundTaskInvalid;
+    __block BOOL alreadyDrained = NO;
     dispatch_sync(_statsQueue, ^{
         prevTid = self->_bgTaskId;
         self->_bgTaskId = tid;
         [self cancelBackgroundCutoffTimerLocked];
 
-        dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
-        if (timer) {
-            dispatch_source_set_timer(timer,
-                                      dispatch_time(DISPATCH_TIME_NOW, (int64_t)(K93_BG_TASK_CUTOFF_SEC * NSEC_PER_SEC)),
-                                      DISPATCH_TIME_FOREVER,
-                                      (uint64_t)(1 * NSEC_PER_SEC));
-            dispatch_source_set_event_handler(timer, ^{
-                [weakSelf handleBackgroundTaskExpired];
-            });
-            self->_bgCutoffTimer = timer;
-            dispatch_resume(timer);
+        if (self->_activeConnections == 0) {
+            alreadyDrained = YES;
+            self->_acceptPausedForBackground = NO;
+        } else {
+            dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+            if (timer) {
+                dispatch_source_set_timer(timer,
+                                          dispatch_time(DISPATCH_TIME_NOW, (int64_t)(K93_BG_TASK_CUTOFF_SEC * NSEC_PER_SEC)),
+                                          DISPATCH_TIME_FOREVER,
+                                          (uint64_t)(1 * NSEC_PER_SEC));
+                dispatch_source_set_event_handler(timer, ^{
+                    [weakSelf handleBackgroundTaskExpired];
+                });
+                self->_bgCutoffTimer = timer;
+                dispatch_resume(timer);
+            }
         }
     });
 
     if (prevTid != UIBackgroundTaskInvalid) {
         [app endBackgroundTask:prevTid];
     }
+    if (alreadyDrained) {
+        [self stop];
+        [self endBackgroundTaskSafely];
+    }
 }
 
 - (void)handleAppWillEnterForeground:(NSNotification *)note {
     (void)note;
+    dispatch_sync(_statsQueue, ^{
+        self->_isBackgrounded = NO;
+        self->_acceptPausedForBackground = NO;
+    });
     [self endBackgroundTaskSafely];
 }
 
@@ -874,6 +941,7 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
     }
     self.boundPort = 0;
     dispatch_sync(_statsQueue, ^{
+        self->_acceptPausedForBackground = NO;
         [self->_sessionTokens removeAllObjects];
         k93_rate_limiter_reset(&self->_authRateLimiter);
     });
@@ -893,6 +961,19 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
         if (clientFD < 0) {
             if (errno == EINTR && self.running) continue;
             break;
+        }
+
+        __block BOOL acceptPaused = NO;
+        dispatch_sync(_statsQueue, ^{
+            acceptPaused = self->_acceptPausedForBackground;
+        });
+        if (acceptPaused) {
+            static const char kDrainBody[] = "{\"ok\":false,\"error\":\"Server draining for background\"}";
+            k93_send_response(clientFD, 503, "Service Unavailable",
+                              "application/json; charset=utf-8",
+                              kDrainBody, sizeof(kDrainBody) - 1);
+            close(clientFD);
+            continue;
         }
 
         int one = 1;
@@ -1065,11 +1146,23 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
         self->_activeConnections++;
     });
     [self processClientFD:fd];
+    __block BOOL triggerDrainFinish = NO;
     dispatch_sync(_statsQueue, ^{
         if (self->_activeConnections > 0) {
             self->_activeConnections--;
         }
+        if (self->_activeConnections == 0 &&
+            self->_isBackgrounded &&
+            self->_bgTaskId != UIBackgroundTaskInvalid) {
+            triggerDrainFinish = YES;
+        }
     });
+    if (triggerDrainFinish) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf finishBackgroundDrainIfNeeded];
+        });
+    }
 }
 
 - (void)processClientFD:(int)fd {
@@ -1187,6 +1280,15 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
         return;
     }
 
+    if ([method isEqualToString:@"GET"] && [path isEqualToString:@"/k93center.js"] &&
+        mode != K93ServerModeSimpleUpload) {
+        size_t jsLen = 0;
+        const char *js = k93_center_js(&jsLen);
+        k93_send_response(fd, 200, "OK", "application/javascript; charset=utf-8", js, jsLen);
+        close(fd);
+        return;
+    }
+
     if ([method isEqualToString:@"GET"] && [path isEqualToString:@"/health"]) {
         BOOL pinReq = (mode == K93ServerModeFullControl && self.pinEnabled && self.pinCode.length > 0);
         k93_send_json_obj(fd, 200, "OK", @{
@@ -1271,6 +1373,8 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
         [self handleDownloadBookFD:fd encodedName:mid];
     } else if ([method isEqualToString:@"POST"] && ([path isEqualToString:@"/upload"] || [path isEqualToString:@"/api/upload"])) {
         [self handleUploadFD:fd headers:headers initialBody:initialBody initialBodyLen:initialBodyLen];
+    } else if ([method isEqualToString:@"POST"] && [path isEqualToString:@"/api/books/batch"]) {
+        [self handleBatchUpdateBooksFD:fd headers:headers initialBody:initialBody initialBodyLen:initialBodyLen];
     } else if ([method isEqualToString:@"POST"] && [path hasPrefix:@"/api/books/"] && [path hasSuffix:@"/reset-progress"]) {
         NSString *mid = [path substringWithRange:NSMakeRange(11, path.length - 11 - 15)];
         [self handleResetProgressFD:fd encodedName:mid];
@@ -1294,6 +1398,15 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
     } else if ([method isEqualToString:@"DELETE"] && ([path isEqualToString:@"/api/fonts"] || [path hasPrefix:@"/api/fonts/"])) {
         NSString *ident = (path.length > 11) ? [path substringFromIndex:11] : nil;
         [self handleDeleteFontFD:fd identifier:ident queryParams:queryParams];
+    } else if ([method isEqualToString:@"GET"] && [path isEqualToString:@"/api/dicts"]) {
+        [self handleGetDictsFD:fd];
+    } else if ([method isEqualToString:@"POST"] && [path isEqualToString:@"/api/dicts"]) {
+        [self handleUploadDictsFD:fd headers:headers initialBody:initialBody initialBodyLen:initialBodyLen];
+    } else if ([method isEqualToString:@"DELETE"] && ([path isEqualToString:@"/api/dicts"] || [path hasPrefix:@"/api/dicts/"])) {
+        NSString *ident = (path.length > 11) ? [path substringFromIndex:11] : nil;
+        [self handleDeleteDictFD:fd basename:ident queryParams:queryParams];
+    } else if ([method isEqualToString:@"GET"] && [path isEqualToString:@"/api/stats"]) {
+        [self handleGetStatsFD:fd queryParams:queryParams];
     } else if ([method isEqualToString:@"GET"] && [path isEqualToString:@"/api/bookmarks"]) {
         [self handleGetBookmarksFD:fd query:queryParams[@"q"]];
     } else if ([method isEqualToString:@"GET"] && [path isEqualToString:@"/api/bookmarks/export"]) {
@@ -1821,7 +1934,7 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
 
     NSMutableDictionary<NSString *, K93Book *> *dbByPath = [NSMutableDictionary dictionary];
     NSMutableDictionary<NSString *, K93Book *> *dbByName = [NSMutableDictionary dictionary];
-    NSArray<K93Book *> *dbBooks = [[K93Database sharedDatabase] allBooksSortedBy:K93SortOrderTitle searchQuery:nil];
+    NSArray<K93Book *> *dbBooks = [[self activeDatabase] allBooksSortedBy:K93SortOrderTitle searchQuery:nil];
     for (K93Book *b in dbBooks) {
         if (b.filePath.length > 0) dbByPath[b.filePath] = b;
         NSString *fn = b.fileName.length > 0 ? b.fileName : b.filePath.lastPathComponent;
@@ -1850,6 +1963,7 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
             @"fileName": leafName,
             @"folderRelPath": (meta && meta.folderRelPath.length > 0) ? meta.folderRelPath : (dirRel ?: @""),
             @"seriesName": (meta && meta.seriesName.length > 0) ? meta.seriesName : @"",
+            @"readingStatus": @(meta ? meta.readingStatus : K93ReadingStatusUnread),
             @"title": (meta && meta.title.length > 0) ? meta.title : [leafName stringByDeletingPathExtension],
             @"author": (meta && meta.author.length > 0) ? meta.author : @"",
             @"format": fmtBadge,
@@ -2255,6 +2369,357 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
     dispatch_async(dispatch_get_main_queue(), ^{
         [[NSNotificationCenter defaultCenter] postNotificationName:K93LibraryDidChangeNotification object:nil];
     });
+}
+
+- (K93Database *)activeDatabase {
+    return self.database ?: [K93Database sharedDatabase];
+}
+
+- (K93StarDictManager *)activeStarDictManager {
+    return self.starDictManager ?: [K93StarDictManager sharedManager];
+}
+
+#pragma mark - Batch Book Updates (POST /api/books/batch)
+
+- (void)handleBatchUpdateBooksFD:(int)fd
+                         headers:(NSDictionary<NSString *, NSString *> *)headers
+                     initialBody:(const uint8_t *)initialBody
+                  initialBodyLen:(size_t)initialBodyLen {
+    NSDictionary *body = [self readJSONDictionaryFromFD:fd headers:headers initialBody:initialBody initialBodyLen:initialBodyLen];
+    if (!body) return;
+
+    id rawIds = body[@"ids"];
+    if (![rawIds isKindOfClass:[NSArray class]] || [(NSArray *)rawIds count] == 0) {
+        k93_send_error(fd, 400, "Bad Request", @"ids must be a non-empty array of book IDs");
+        return;
+    }
+    NSArray *rawIdArray = (NSArray *)rawIds;
+    if (rawIdArray.count > 5000) {
+        k93_send_error(fd, 400, "Bad Request", @"Too many book IDs in batch request");
+        return;
+    }
+
+    NSMutableArray<NSNumber *> *bookIds = [NSMutableArray arrayWithCapacity:rawIdArray.count];
+    for (id item in rawIdArray) {
+        int64_t bid = 0;
+        if ([item isKindOfClass:[NSNumber class]]) {
+            bid = [(NSNumber *)item longLongValue];
+        } else if ([item isKindOfClass:[NSString class]]) {
+            bid = [(NSString *)item longLongValue];
+        }
+        if (bid <= 0) {
+            k93_send_error(fd, 400, "Bad Request", @"All book IDs must be positive integers");
+            return;
+        }
+        [bookIds addObject:@(bid)];
+    }
+
+    NSString *seriesName = nil;
+    id rawSeries = body[@"series_name"];
+    if (rawSeries != nil && rawSeries != [NSNull null]) {
+        if (![rawSeries isKindOfClass:[NSString class]]) {
+            k93_send_error(fd, 400, "Bad Request", @"series_name must be a string");
+            return;
+        }
+        seriesName = [(NSString *)rawSeries stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    }
+
+    NSNumber *readingStatus = nil;
+    id rawStatus = body[@"reading_status"];
+    if (rawStatus != nil && rawStatus != [NSNull null]) {
+        if ([rawStatus isKindOfClass:[NSNumber class]]) {
+            NSInteger st = [(NSNumber *)rawStatus integerValue];
+            if (st < K93ReadingStatusUnread || st > K93ReadingStatusFinished) {
+                k93_send_error(fd, 400, "Bad Request", @"reading_status must be 0, 1, or 2");
+                return;
+            }
+            readingStatus = @(st);
+        } else if ([rawStatus isKindOfClass:[NSString class]]) {
+            NSString *s = [[(NSString *)rawStatus stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
+            if ([s isEqualToString:@"0"] || [s isEqualToString:@"unread"]) {
+                readingStatus = @(K93ReadingStatusUnread);
+            } else if ([s isEqualToString:@"1"] || [s isEqualToString:@"reading"]) {
+                readingStatus = @(K93ReadingStatusReading);
+            } else if ([s isEqualToString:@"2"] || [s isEqualToString:@"finished"]) {
+                readingStatus = @(K93ReadingStatusFinished);
+            } else {
+                k93_send_error(fd, 400, "Bad Request", @"Invalid reading_status value");
+                return;
+            }
+        } else {
+            k93_send_error(fd, 400, "Bad Request", @"reading_status must be integer or status name");
+            return;
+        }
+    }
+
+    NSString *collectionName = nil;
+    id rawCol = body[@"collection"];
+    if (rawCol != nil && rawCol != [NSNull null]) {
+        if (![rawCol isKindOfClass:[NSString class]]) {
+            k93_send_error(fd, 400, "Bad Request", @"collection must be a string");
+            return;
+        }
+        NSString *trimmedCol = [(NSString *)rawCol stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (trimmedCol.length > 0) {
+            collectionName = trimmedCol;
+        }
+    }
+
+    if (seriesName == nil && readingStatus == nil && collectionName == nil) {
+        k93_send_error(fd, 400, "Bad Request", @"Provide series_name, reading_status, or collection");
+        return;
+    }
+
+    NSInteger updated = [[self activeDatabase] batchUpdateBookIds:bookIds
+                                                       seriesName:seriesName
+                                                    readingStatus:readingStatus
+                                                   collectionName:collectionName];
+    if (updated < 0) {
+        k93_send_error(fd, 500, "Internal Server Error", @"Batch update transaction failed");
+        return;
+    }
+
+    k93_send_json_obj(fd, 200, "OK", @{
+        @"ok": @YES,
+        @"updatedCount": @(updated)
+    });
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[NSNotificationCenter defaultCenter] postNotificationName:K93LibraryDidChangeNotification object:nil];
+    });
+}
+
+#pragma mark - Offline StarDict Dictionary Endpoints (/api/dicts)
+
+- (void)handleGetDictsFD:(int)fd {
+    K93StarDictManager *mgr = [self activeStarDictManager];
+    NSArray<NSDictionary<NSString *, id> *> *dicts = [mgr dictionariesJSONArray] ?: @[];
+    k93_send_json_obj(fd, 200, "OK", @{
+        @"ok": @YES,
+        @"dictsDir": mgr.dictionariesDirectory ?: @"",
+        @"totalResidentBytes": @([mgr totalResidentBytes]),
+        @"dictionaries": dicts
+    });
+}
+
+- (void)handleUploadDictsFD:(int)fd
+                    headers:(NSDictionary<NSString *, NSString *> *)headers
+                initialBody:(const uint8_t *)initialBody
+             initialBodyLen:(size_t)initialBodyLen {
+    NSString *expect = headers[@"expect"];
+    if (expect && [expect.lowercaseString rangeOfString:@"100-continue"].location != NSNotFound) {
+        const char *cont = "HTTP/1.1 100 Continue\r\n\r\n";
+        k93_send_all(fd, cont, strlen(cont));
+    }
+
+    NSString *clStr = headers[@"content-length"];
+    if (!clStr) {
+        k93_send_error(fd, 411, "Length Required", @"Content-Length required");
+        return;
+    }
+    long long contentLength = [clStr longLongValue];
+    if (contentLength <= 0 || contentLength > K93_HTTP_MAX_DICT_BYTES) {
+        k93_send_error(fd, 400, "Bad Request", @"Invalid dictionary upload size (max 256 MB)");
+        return;
+    }
+
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *tmpDir = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                        [NSString stringWithFormat:@"k93_dict_%d_%u", getpid(), arc4random()]];
+    if (![fm createDirectoryAtPath:tmpDir withIntermediateDirectories:YES attributes:nil error:nil]) {
+        k93_send_error(fd, 500, "Internal Server Error", @"Failed to create dictionary staging directory");
+        return;
+    }
+
+    NSMutableArray<NSDictionary *> *stagedFiles = [NSMutableArray array];
+    NSString *ct = headers[@"content-type"] ?: @"";
+    char boundary[K93_MULTIPART_MAX_BOUNDARY];
+
+    if (k93_multipart_extract_boundary(ct.UTF8String, boundary, sizeof(boundary)) == K93_MP_OK) {
+        k93_upload_ctx_t uploadCtx = { .files = stagedFiles };
+        k93_mp_callbacks_t cbs;
+        memset(&cbs, 0, sizeof(cbs));
+        cbs.on_file_begin = k93_on_dict_file_begin;
+        cbs.on_file_end = k93_on_upload_file_end;
+        cbs.user_data = &uploadCtx;
+
+        k93_multipart_parser_t *parser = k93_multipart_create(boundary, tmpDir.UTF8String, &cbs);
+        if (!parser) {
+            [fm removeItemAtPath:tmpDir error:nil];
+            k93_send_error(fd, 500, "Internal Server Error", @"Dictionary multipart parser init failed");
+            return;
+        }
+        k93_mp_status_t status = K93_MP_OK;
+        long long remaining = contentLength;
+        if (initialBodyLen > 0) {
+            size_t take = (size_t)MIN((long long)initialBodyLen, remaining);
+            status = k93_multipart_feed(parser, initialBody, take);
+            remaining -= (long long)take;
+        }
+        uint8_t *ioBuf = (uint8_t *)malloc(K93_HTTP_IO_CHUNK_SIZE);
+        while (ioBuf && remaining > 0 && status == K93_MP_OK) {
+            size_t want = (size_t)MIN((long long)K93_HTTP_IO_CHUNK_SIZE, remaining);
+            ssize_t n = recv(fd, ioBuf, want, 0);
+            if (n < 0) { if (errno == EINTR) continue; status = K93_MP_ERR_IO; break; }
+            if (n == 0) break;
+            remaining -= n;
+            status = k93_multipart_feed(parser, ioBuf, (size_t)n);
+        }
+        free(ioBuf);
+        if (status == K93_MP_OK) status = k93_multipart_finish(parser);
+        BOOL mpOK = (status == K93_MP_DONE && k93_multipart_files_completed(parser) > 0);
+        k93_multipart_destroy(parser);
+
+        if (!mpOK || stagedFiles.count == 0) {
+            [fm removeItemAtPath:tmpDir error:nil];
+            k93_send_error(fd, 400, "Bad Request",
+                           @"Invalid or unsupported dictionary file (.ifo, .idx, .idx.gz, .dict, .dict.dz, .syn required)");
+            return;
+        }
+    } else {
+        NSString *rawName = headers[@"x-k93-filename"];
+        NSString *safeName = [K93WiFiServer sanitizeDictionaryFilename:rawName];
+        if (!safeName) {
+            [fm removeItemAtPath:tmpDir error:nil];
+            k93_send_error(fd, 400, "Bad Request",
+                           @"Invalid or unsafe X-K93-Filename (.ifo, .idx, .idx.gz, .dict, .dict.dz, .syn required)");
+            return;
+        }
+
+        NSString *stagedPath = [tmpDir stringByAppendingPathComponent:safeName];
+        int outFD = open(stagedPath.UTF8String, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (outFD < 0) {
+            [fm removeItemAtPath:tmpDir error:nil];
+            k93_send_error(fd, 500, "Internal Server Error", @"Could not write staged dictionary file");
+            return;
+        }
+        long long remaining = contentLength;
+        BOOL writeOK = YES;
+        if (initialBodyLen > 0) {
+            size_t take = (size_t)MIN((long long)initialBodyLen, remaining);
+            if (write(outFD, initialBody, take) != (ssize_t)take) writeOK = NO;
+            remaining -= (long long)take;
+        }
+        uint8_t *ioBuf = (uint8_t *)malloc(K93_HTTP_IO_CHUNK_SIZE);
+        while (ioBuf && writeOK && remaining > 0) {
+            size_t want = (size_t)MIN((long long)K93_HTTP_IO_CHUNK_SIZE, remaining);
+            ssize_t n = recv(fd, ioBuf, want, 0);
+            if (n < 0) { if (errno == EINTR) continue; writeOK = NO; break; }
+            if (n == 0) break;
+            if (write(outFD, ioBuf, (size_t)n) != n) { writeOK = NO; break; }
+            remaining -= n;
+        }
+        free(ioBuf);
+        close(outFD);
+
+        if (!writeOK || remaining != 0) {
+            [fm removeItemAtPath:tmpDir error:nil];
+            k93_send_error(fd, 400, "Bad Request", @"Dictionary file upload incomplete");
+            return;
+        }
+        [stagedFiles addObject:@{
+            @"filename": safeName,
+            @"path": stagedPath,
+            @"bytes": @(contentLength)
+        }];
+    }
+
+    K93StarDictManager *mgr = [self activeStarDictManager];
+    NSString *dictsDir = mgr.dictionariesDirectory;
+    if (dictsDir.length == 0) {
+        dictsDir = [K93StarDictManager defaultDictionariesDirectory];
+    }
+    NSError *dirErr = nil;
+    if (![fm createDirectoryAtPath:dictsDir withIntermediateDirectories:YES attributes:nil error:&dirErr]) {
+        [fm removeItemAtPath:tmpDir error:nil];
+        k93_send_error(fd, 500, "Internal Server Error", @"Failed to create dictionaries directory");
+        return;
+    }
+
+    NSString *stdDictsDir = [dictsDir stringByStandardizingPath];
+    NSString *dictsPrefix = [stdDictsDir hasSuffix:@"/"] ? stdDictsDir : [stdDictsDir stringByAppendingString:@"/"];
+    NSMutableArray<NSString *> *uploadedNames = [NSMutableArray arrayWithCapacity:stagedFiles.count];
+
+    for (NSDictionary *entry in stagedFiles) {
+        NSString *safeName = [K93WiFiServer sanitizeDictionaryFilename:entry[@"filename"]];
+        NSString *srcPath = entry[@"path"];
+        if (!safeName || srcPath.length == 0 || ![fm fileExistsAtPath:srcPath]) {
+            [fm removeItemAtPath:tmpDir error:nil];
+            k93_send_error(fd, 400, "Bad Request", @"Unsafe or unsupported dictionary filename");
+            return;
+        }
+        NSString *destPath = [[dictsDir stringByAppendingPathComponent:safeName] stringByStandardizingPath];
+        if (![destPath hasPrefix:dictsPrefix]) {
+            [fm removeItemAtPath:tmpDir error:nil];
+            k93_send_error(fd, 400, "Bad Request", @"Path traversal rejected");
+            return;
+        }
+        [fm removeItemAtPath:destPath error:nil];
+        NSError *mvErr = nil;
+        if (![fm moveItemAtPath:srcPath toPath:destPath error:&mvErr]) {
+            [fm removeItemAtPath:tmpDir error:nil];
+            k93_send_error(fd, 500, "Internal Server Error", @"Failed to save dictionary file");
+            return;
+        }
+        [uploadedNames addObject:safeName];
+    }
+
+    [fm removeItemAtPath:tmpDir error:nil];
+    [mgr reloadDictionariesSync];
+
+    k93_send_json_obj(fd, 200, "OK", @{
+        @"ok": @YES,
+        @"uploaded": uploadedNames,
+        @"dictsDir": dictsDir,
+        @"totalResidentBytes": @([mgr totalResidentBytes]),
+        @"dictionaries": [mgr dictionariesJSONArray] ?: @[]
+    });
+}
+
+- (void)handleDeleteDictFD:(int)fd
+                  basename:(nullable NSString *)basename
+               queryParams:(NSDictionary<NSString *, NSString *> *)queryParams {
+    NSString *target = basename.length > 0 ? basename : queryParams[@"basename"];
+    NSString *safeBase = [K93WiFiServer sanitizeDictionaryBasename:target];
+    if (!safeBase) {
+        k93_send_error(fd, 400, "Bad Request", @"Invalid or unsafe dictionary basename");
+        return;
+    }
+
+    K93StarDictManager *mgr = [self activeStarDictManager];
+    NSError *err = nil;
+    if (![mgr deleteDictionaryWithBasename:safeBase error:&err]) {
+        k93_send_error(fd, 404, "Not Found", err.localizedDescription ?: @"Dictionary not found");
+        return;
+    }
+
+    k93_send_json_obj(fd, 200, "OK", @{
+        @"ok": @YES,
+        @"deleted": safeBase,
+        @"totalResidentBytes": @([mgr totalResidentBytes]),
+        @"dictionaries": [mgr dictionariesJSONArray] ?: @[]
+    });
+}
+
+#pragma mark - Reading Stats Endpoint (GET /api/stats)
+
+- (void)handleGetStatsFD:(int)fd queryParams:(NSDictionary<NSString *, NSString *> *)queryParams {
+    (void)queryParams;
+    K93ReadingStatsSummary *summary = [[self activeDatabase] readingStatsSummary];
+    NSMutableDictionary *payload = summary
+        ? [[summary toJSONDictionary] mutableCopy]
+        : [@{
+            @"todayMinutes": @(0),
+            @"last7DaysMinutes": @(0),
+            @"totalMinutes": @(0),
+            @"currentStreakDays": @(0),
+            @"longestStreakDays": @(0),
+            @"booksFinished": @(0),
+            @"daily": @[],
+            @"topBooks": @[]
+        } mutableCopy];
+    payload[@"ok"] = @YES;
+    k93_send_json_obj(fd, 200, "OK", payload);
 }
 
 #pragma mark - Custom Fonts Endpoints (/api/fonts)
@@ -3121,6 +3586,78 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
         *outSeriesName = cleanDirs.lastObject ?: @"";
     }
     return [cleanDirs componentsJoinedByString:@"/"];
+}
+
++ (nullable NSString *)sanitizeDictionaryFilename:(nullable NSString *)rawFilename {
+    if (!rawFilename || rawFilename.length == 0 || rawFilename.length > 200) {
+        return nil;
+    }
+    NSString *decoded = [rawFilename stringByRemovingPercentEncoding];
+    if (!decoded || decoded.length == 0 || decoded.length > 200) {
+        return nil;
+    }
+    if ([rawFilename hasPrefix:@"."] || [decoded hasPrefix:@"."] ||
+        [rawFilename rangeOfString:@"/"].location != NSNotFound ||
+        [rawFilename rangeOfString:@"\\"].location != NSNotFound ||
+        [rawFilename rangeOfString:@".."].location != NSNotFound ||
+        [decoded rangeOfString:@"/"].location != NSNotFound ||
+        [decoded rangeOfString:@"\\"].location != NSNotFound ||
+        [decoded rangeOfString:@".."].location != NSNotFound ||
+        [decoded rangeOfString:@":"].location != NSNotFound) {
+        return nil;
+    }
+    for (NSUInteger i = 0; i < decoded.length; i++) {
+        unichar c = [decoded characterAtIndex:i];
+        if (c < 0x20 || c == 0x7F) {
+            return nil;
+        }
+    }
+
+    char san[K93_MULTIPART_MAX_FILENAME];
+    if (k93_multipart_sanitize_filename(decoded.UTF8String, san, sizeof(san)) != K93_MP_OK) {
+        return nil;
+    }
+    NSString *safeName = [NSString stringWithUTF8String:san];
+    if (safeName.length == 0 || ![safeName isEqualToString:decoded] || [safeName hasPrefix:@"."]) {
+        return nil;
+    }
+    if (![K93StarDictManager isAllowedDictionaryFilename:safeName]) {
+        return nil;
+    }
+    return safeName;
+}
+
++ (nullable NSString *)sanitizeDictionaryBasename:(nullable NSString *)rawBasename {
+    if (!rawBasename || rawBasename.length == 0 || rawBasename.length > 180) {
+        return nil;
+    }
+    NSString *decoded = [rawBasename stringByRemovingPercentEncoding];
+    if (!decoded || decoded.length == 0 || decoded.length > 180) {
+        return nil;
+    }
+    if ([decoded hasPrefix:@"."] ||
+        [decoded rangeOfString:@"/"].location != NSNotFound ||
+        [decoded rangeOfString:@"\\"].location != NSNotFound ||
+        [decoded rangeOfString:@".."].location != NSNotFound ||
+        [decoded rangeOfString:@":"].location != NSNotFound) {
+        return nil;
+    }
+    for (NSUInteger i = 0; i < decoded.length; i++) {
+        unichar c = [decoded characterAtIndex:i];
+        if (c < 0x20 || c == 0x7F) {
+            return nil;
+        }
+    }
+
+    char san[K93_MULTIPART_MAX_FILENAME];
+    if (k93_multipart_sanitize_filename(decoded.UTF8String, san, sizeof(san)) != K93_MP_OK) {
+        return nil;
+    }
+    NSString *safeBase = [NSString stringWithUTF8String:san];
+    if (safeBase.length == 0 || ![safeBase isEqualToString:decoded] || [safeBase hasPrefix:@"."]) {
+        return nil;
+    }
+    return safeBase;
 }
 
 @end

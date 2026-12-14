@@ -1,5 +1,6 @@
 #import "K93DictionaryViewController.h"
 #import "../net/K93DictionaryService.h"
+#import "../engines/K93StarDictManager.h"
 #import "K93Theme.h"
 
 @interface K93DictionaryViewController () <UISearchBarDelegate, UITableViewDataSource, UITableViewDelegate>
@@ -146,6 +147,7 @@
     self.statusBadgeLabel.font = [UIFont boldSystemFontOfSize:10.5];
     self.statusBadgeLabel.textColor = [UIColor whiteColor];
     self.statusBadgeLabel.textAlignment = NSTextAlignmentCenter;
+    self.statusBadgeLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     self.statusBadgeLabel.layer.cornerRadius = 5.0;
     self.statusBadgeLabel.clipsToBounds = YES;
     [self.headerCard addSubview:self.statusBadgeLabel];
@@ -205,9 +207,12 @@
     if (!self.tableView.tableHeaderView) return;
     CGFloat w = CGRectGetWidth(self.tableView.bounds);
     CGFloat pad = 16.0;
-    CGFloat badgeW = 104.0;
+    CGFloat maxBadgeW = floor(MAX(104.0, w * 0.52));
+    NSString *badgeText = self.statusBadgeLabel.text ?: @"";
+    CGSize badgeFit = [badgeText sizeWithAttributes:@{NSFontAttributeName: self.statusBadgeLabel.font}];
+    CGFloat badgeW = MIN(maxBadgeW, MAX(104.0, ceil(badgeFit.width) + 16.0));
     self.headerCard.frame = CGRectMake(0.0, 0.0, w, 92.0);
-    self.wordLabel.frame = CGRectMake(pad, 14.0, MAX(100.0, w - pad * 2.0 - badgeW - 8.0), 30.0);
+    self.wordLabel.frame = CGRectMake(pad, 14.0, MAX(96.0, w - pad * 2.0 - badgeW - 8.0), 30.0);
     self.statusBadgeLabel.frame = CGRectMake(w - pad - badgeW, 18.0, badgeW, 22.0);
     self.phoneticLabel.frame = CGRectMake(pad, 46.0, w - pad * 2.0, 20.0);
     self.metaLabel.frame = CGRectMake(pad, 68.0, w - pad * 2.0, 16.0);
@@ -371,7 +376,13 @@
         self.stateView.hidden = YES;
         self.wordLabel.text = self.currentEntry.word;
         self.phoneticLabel.text = self.currentEntry.phonetic.length > 0 ? self.currentEntry.phonetic : @" ";
-        if (self.currentEntry.fromCache) {
+        if (self.currentEntry.fromOfflineDict) {
+            NSString *bookName = self.currentEntry.offlineBookName.length > 0
+                ? self.currentEntry.offlineBookName
+                : (self.currentEntry.source.length > 0 ? self.currentEntry.source : @"StarDict");
+            self.statusBadgeLabel.text = [NSString stringWithFormat:@"Offline: %@", bookName];
+            self.statusBadgeLabel.backgroundColor = [UIColor colorWithRed:0.12 green:0.50 blue:0.42 alpha:1.0];
+        } else if (self.currentEntry.fromCache) {
             self.statusBadgeLabel.text = @"OFFLINE CACHE";
             self.statusBadgeLabel.backgroundColor = [UIColor colorWithRed:0.13 green:0.56 blue:0.40 alpha:1.0];
         } else {
@@ -396,10 +407,17 @@
         self.retryButton.hidden = NO;
     } else {
         NSInteger cachedCount = [[K93DictionaryService sharedService] cachedEntryCount];
+        NSUInteger starDictCount = [[K93StarDictManager sharedManager] readyDictionaryCount];
         self.stateTitleLabel.text = @"Dictionary Lookup";
-        self.stateDetailLabel.text = [NSString stringWithFormat:
-            @"Search English, Polish, or Russian words. Cached offline words: %ld.",
-            (long)cachedCount];
+        if (starDictCount > 0) {
+            self.stateDetailLabel.text = [NSString stringWithFormat:
+                @"Search English, Polish, or Russian words. Offline StarDicts: %lu / Cached words: %ld.",
+                (unsigned long)starDictCount, (long)cachedCount];
+        } else {
+            self.stateDetailLabel.text = [NSString stringWithFormat:
+                @"Search English, Polish, or Russian words. Cached offline words: %ld.",
+                (long)cachedCount];
+        }
         self.retryButton.hidden = YES;
     }
     [self.tableView reloadData];

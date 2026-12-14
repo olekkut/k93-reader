@@ -2,6 +2,7 @@
 #import "K93ModulesViewController.h"
 #import "K93LibraryManager.h"
 #import "K93Database.h"
+#import "K93StarDictManager.h"
 #import "K93HTTPClient.h"
 #import "K93BookCoverGenerator.h"
 
@@ -41,9 +42,21 @@ static void k93_diagQueryRSS(uint64_t *outCurrent, uint64_t *outPeak) {
     if (outPeak) *outPeak = peak;
 }
 
+static NSString *k93_diagFormatReadingMinutes(double minutes, int64_t seconds) {
+    if (seconds <= 0) return @"0 min";
+    if (seconds < 60) return @"< 1 min";
+    if (minutes < 60.0) {
+        return [NSString stringWithFormat:@"%.0f min", minutes];
+    }
+    return [NSString stringWithFormat:@"%.1f hr", minutes / 60.0];
+}
+
 @interface K93DiagnosticsViewController ()
 @property (nonatomic, strong) K93Theme *theme;
 @property (nonatomic, strong) K93CacheStats *stats;
+@property (nonatomic, strong) K93ReadingStatsSummary *readingStats;
+@property (nonatomic, assign) NSUInteger starDictCount;
+@property (nonatomic, assign) NSUInteger starDictResidentBytes;
 @property (nonatomic, assign) uint64_t currentRSS;
 @property (nonatomic, assign) uint64_t peakRSS;
 @property (nonatomic, copy) NSString *tlsStatus;
@@ -94,7 +107,7 @@ static void k93_diagQueryRSS(uint64_t *outCurrent, uint64_t *outPeak) {
 - (void)buildHeaderView {
     NSString *version = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
     if (![version isKindOfClass:[NSString class]] || version.length == 0) {
-        version = @"0.4.0";
+        version = @"0.7.0";
     }
 
     UIView *header = [[UIView alloc] initWithFrame:CGRectMake(0.0, 0.0, 500.0, 96.0)];
@@ -139,7 +152,12 @@ static void k93_diagQueryRSS(uint64_t *outCurrent, uint64_t *outPeak) {
 - (void)refreshMetrics {
     K93LibraryManager *mgr = [K93LibraryManager sharedManager];
     self.stats = [mgr cacheStats];
+    self.readingStats = [mgr.database readingStatsSummary];
     self.schemaVersion = mgr.database.schemaVersion;
+
+    K93StarDictManager *sdMgr = [K93StarDictManager sharedManager];
+    self.starDictCount = [sdMgr dictionaryCount];
+    self.starDictResidentBytes = [sdMgr totalResidentBytes];
 
     uint64_t cur = 0, peak = 0;
     k93_diagQueryRSS(&cur, &peak);
@@ -220,34 +238,39 @@ static void k93_diagQueryRSS(uint64_t *outCurrent, uint64_t *outPeak) {
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
     (void)tableView;
-    return 4;
+    return 5;
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     (void)tableView;
-    if (section == 0) return 4;
-    if (section == 1) return 4;
-    if (section == 2) return 3;
-    return 3;
+    if (section == 0) return 4; /* Reading Stats */
+    if (section == 1) return 4; /* Library & Caches */
+    if (section == 2) return 5; /* Memory & Native Engines (+ StarDict) */
+    if (section == 3) return 3; /* Maintenance */
+    return 3;                   /* Author */
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     (void)tableView;
-    if (section == 0) return @"Library & Caches";
-    if (section == 1) return @"Memory & Native Engines";
-    if (section == 2) return @"Maintenance";
+    if (section == 0) return @"Reading Stats";
+    if (section == 1) return @"Library & Caches";
+    if (section == 2) return @"Memory & Native Engines";
+    if (section == 3) return @"Maintenance";
     return @"Author";
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     (void)tableView;
-    if (section == 2 && self.statusBannerText.length > 0) {
+    if (section == 0) {
+        return @"Stored locally on device. Single-page dwell capped at 120s.";
+    }
+    if (section == 2) {
+        return @"RSS measured live via mach_task_basic_info & getrusage. Target ceiling: < 25 MB on 512 MB iPad 2.";
+    }
+    if (section == 3 && self.statusBannerText.length > 0) {
         return self.statusBannerText;
     }
-    if (section == 1) {
-        return @"RSS measured live via mach_task_basic_info & getrusage. Target ceiling: < 28 MB on 512 MB iPad 2.";
-    }
-    if (section == 3) {
+    if (section == 4) {
         return @"Tap a link above to open in Safari or copy the URL.";
     }
     return nil;
@@ -270,7 +293,7 @@ static void k93_diagQueryRSS(uint64_t *outCurrent, uint64_t *outPeak) {
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (indexPath.section < 2) {
+    if (indexPath.section < 3) {
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"DiagKVCell"];
         if (!cell) {
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"DiagKVCell"];
@@ -283,6 +306,40 @@ static void k93_diagQueryRSS(uint64_t *outCurrent, uint64_t *outPeak) {
         cell.detailTextLabel.textColor = self.theme.secondaryTextColor;
 
         if (indexPath.section == 0) {
+            K93ReadingStatsSummary *rs = self.readingStats;
+            switch (indexPath.row) {
+                case 0:
+                    cell.textLabel.text = @"Today";
+                    cell.detailTextLabel.text = k93_diagFormatReadingMinutes(rs.todayMinutes, rs.todaySeconds);
+                    break;
+                case 1:
+                    cell.textLabel.text = @"Last 7 Days";
+                    cell.detailTextLabel.text = k93_diagFormatReadingMinutes(rs.last7DaysMinutes, rs.last7DaysSeconds);
+                    break;
+                case 2:
+                    cell.textLabel.text = @"Reading Streak";
+                    if (rs.longestStreakDays > rs.currentStreakDays) {
+                        cell.detailTextLabel.text = [NSString stringWithFormat:@"%ld d (best %ld d)",
+                                                     (long)rs.currentStreakDays,
+                                                     (long)rs.longestStreakDays];
+                    } else {
+                        cell.detailTextLabel.text = [NSString stringWithFormat:@"%ld %@",
+                                                     (long)rs.currentStreakDays,
+                                                     (rs.currentStreakDays == 1) ? @"day" : @"days"];
+                    }
+                    break;
+                default:
+                    cell.textLabel.text = @"Total Hours";
+                    if (rs.booksFinished > 0) {
+                        cell.detailTextLabel.text = [NSString stringWithFormat:@"%.1f hr (%ld finished)",
+                                                     rs.totalMinutes / 60.0,
+                                                     (long)rs.booksFinished];
+                    } else {
+                        cell.detailTextLabel.text = [NSString stringWithFormat:@"%.1f hr", rs.totalMinutes / 60.0];
+                    }
+                    break;
+            }
+        } else if (indexPath.section == 1) {
             switch (indexPath.row) {
                 case 0:
                     cell.textLabel.text = @"Books in Library";
@@ -318,16 +375,23 @@ static void k93_diagQueryRSS(uint64_t *outCurrent, uint64_t *outPeak) {
                     cell.textLabel.text = @"TLS / HTTPS Backend";
                     cell.detailTextLabel.text = self.tlsStatus ?: @"-";
                     break;
-                default:
+                case 3:
                     cell.textLabel.text = @"DjVu Rendering Engine";
                     cell.detailTextLabel.text = self.djvuStatus ?: @"-";
+                    break;
+                default:
+                    cell.textLabel.text = @"Offline StarDict";
+                    cell.detailTextLabel.text = [NSString stringWithFormat:@"%lu %@ (%@ RAM)",
+                                                 (unsigned long)self.starDictCount,
+                                                 (self.starDictCount == 1) ? @"dict" : @"dicts",
+                                                 k93_diagFormatBytes((int64_t)self.starDictResidentBytes)];
                     break;
             }
         }
         return cell;
     }
 
-    if (indexPath.section == 3) {
+    if (indexPath.section == 4) {
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"DiagAuthorCell"];
         if (!cell) {
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"DiagAuthorCell"];
@@ -383,7 +447,7 @@ static void k93_diagQueryRSS(uint64_t *outCurrent, uint64_t *outPeak) {
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    if (indexPath.section == 2) {
+    if (indexPath.section == 3) {
         if (indexPath.row == 0) {
             if (self.onOpenModules) {
                 self.onOpenModules();
@@ -403,7 +467,7 @@ static void k93_diagQueryRSS(uint64_t *outCurrent, uint64_t *outPeak) {
             self.statusBannerText = @"Metrics refreshed.";
             [self refreshMetrics];
         }
-    } else if (indexPath.section == 3) {
+    } else if (indexPath.section == 4) {
         UITableViewCell *cell = [tableView cellForRowAtIndexPath:indexPath];
         CGRect rect = cell ? cell.bounds : CGRectMake(tableView.bounds.size.width * 0.5, 22.0, 1.0, 1.0);
         if (indexPath.row == 1) {

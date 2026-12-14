@@ -104,12 +104,9 @@ static void k93_diagQueryRSS(uint64_t *outCurrent, uint64_t *outPeak) {
     /* Minimal book emblem */
     UIView *badge = [[UIView alloc] initWithFrame:CGRectMake(20.0, 20.0, 52.0, 56.0)];
     badge.backgroundColor = self.theme.accentColor;
-    badge.layer.cornerRadius = 10.0;
-    badge.layer.shadowColor = [UIColor blackColor].CGColor;
-    badge.layer.shadowOpacity = self.theme.isDark ? 0.35f : 0.16f;
-    badge.layer.shadowOffset = CGSizeMake(0.0, 2.0);
-    badge.layer.shadowRadius = 4.0;
-    badge.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:badge.bounds cornerRadius:10.0].CGPath;
+    badge.layer.cornerRadius = 4.0;
+    badge.layer.borderWidth = 1.0 / [UIScreen mainScreen].scale;
+    badge.layer.borderColor = self.theme.borderColor.CGColor;
     [header addSubview:badge];
 
     UILabel *monogram = [[UILabel alloc] initWithFrame:badge.bounds];

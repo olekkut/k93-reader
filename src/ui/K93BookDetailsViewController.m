@@ -218,18 +218,14 @@ static NSString *k93_detailsDateString(double ts) {
     header.backgroundColor = [UIColor clearColor];
 
     UIView *coverWrap = [[UIView alloc] initWithFrame:CGRectMake(20.0, 20.0, 72.0, 108.0)];
-    coverWrap.backgroundColor = [UIColor clearColor];
-    coverWrap.layer.shadowColor = [UIColor blackColor].CGColor;
-    coverWrap.layer.shadowOpacity = self.theme.isDark ? 0.45f : 0.18f;
-    coverWrap.layer.shadowOffset = CGSizeMake(0.0, 3.0);
-    coverWrap.layer.shadowRadius = 6.0;
-    coverWrap.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:coverWrap.bounds cornerRadius:6.0].CGPath;
+    coverWrap.opaque = YES;
+    coverWrap.backgroundColor = self.theme.libraryCardColor;
     [header addSubview:coverWrap];
 
     UIImageView *coverImgView = [[UIImageView alloc] initWithFrame:coverWrap.bounds];
     coverImgView.contentMode = UIViewContentModeScaleAspectFill;
     coverImgView.clipsToBounds = YES;
-    coverImgView.layer.cornerRadius = 6.0;
+    coverImgView.opaque = YES;
     coverImgView.layer.borderWidth = 1.0 / [UIScreen mainScreen].scale;
     coverImgView.layer.borderColor = self.theme.borderColor.CGColor;
     UIImage *displayImg = self.coverImage ?: [[K93BookCoverGenerator sharedGenerator] coverImageForBook:b size:CGSizeMake(144.0, 216.0)];

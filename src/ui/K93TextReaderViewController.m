@@ -1,5 +1,6 @@
 #import "K93TextReaderViewController.h"
 #import "K93CoreTextPaginator.h"
+#import "K93FontManager.h"
 #import "K93LibraryManager.h"
 #import "K93Database.h"
 #import "K93Theme.h"
@@ -11,7 +12,16 @@
 #import "K93DictionaryViewController.h"
 #import <CoreText/CoreText.h>
 
-static NSString * const kK93TextShowProgressBarKey = @"K93PrefShowProgressBar";
+static NSString * const kK93TextShowProgressBarKey   = @"K93PrefShowProgressBar";
+static NSString * const kK93TextFooterDisplayModeKey = @"K93PrefFooterDisplayMode";
+static NSString * const kK93GlobalFontFamilyKey      = @"K93GlobalTextFontFamily";
+static NSString * const kK93GlobalFontSizeKey        = @"K93GlobalTextFontSize";
+static NSString * const kK93GlobalLineHeightKey      = @"K93GlobalTextLineHeight";
+static NSString * const kK93GlobalMarginHKey         = @"K93GlobalTextMarginH";
+static NSString * const kK93GlobalMarginVKey         = @"K93GlobalTextMarginV";
+static NSString * const kK93GlobalAlignmentKey       = @"K93GlobalTextAlignment";
+static NSString * const kK93GlobalColumnModeKey      = @"K93GlobalTextColumnMode";
+static NSString * const kK93GlobalShowFooterKey      = @"K93GlobalTextShowFooter";
 
 #pragma mark - Native CoreText Page Canvas
 
@@ -80,12 +90,8 @@ static NSString * const kK93TextShowProgressBarKey = @"K93PrefShowProgressBar";
         self.userInteractionEnabled = NO;
 
         _cardView = [[UIView alloc] initWithFrame:CGRectZero];
-        _cardView.layer.cornerRadius = 14.0;
-        _cardView.layer.borderWidth = 0.75;
-        _cardView.layer.shadowColor = [UIColor blackColor].CGColor;
-        _cardView.layer.shadowOpacity = 0.14;
-        _cardView.layer.shadowRadius = 16.0;
-        _cardView.layer.shadowOffset = CGSizeMake(0.0, 6.0);
+        _cardView.layer.cornerRadius = 4.0;
+        _cardView.layer.borderWidth = 1.0;
         [self addSubview:_cardView];
 
         _coverImageView = [[UIImageView alloc] initWithFrame:CGRectZero];
@@ -186,8 +192,6 @@ static NSString * const kK93TextShowProgressBarKey = @"K93PrefShowProgressBar";
     CGFloat cardW = MIN(348.0, MAX(240.0, w - 48.0));
     CGFloat cardH = 120.0;
     self.cardView.frame = CGRectMake(floor((w - cardW) * 0.5), floor((h - cardH) * 0.48), cardW, cardH);
-    self.cardView.layer.shadowPath =
-        [UIBezierPath bezierPathWithRoundedRect:self.cardView.bounds cornerRadius:14.0].CGPath;
 
     CGFloat coverW = 58.0;
     CGFloat coverH = 88.0;
@@ -244,13 +248,111 @@ static NSString * const kK93TextShowProgressBarKey = @"K93PrefShowProgressBar";
     return self;
 }
 
+- (K93BookSettings *)loadEffectiveSettingsForBookId:(int64_t)bookId {
+    K93Database *db = [K93Database sharedDatabase];
+    if (bookId > 0 && [db hasSavedSettingsForBookId:bookId]) {
+        K93BookSettings *perBook = [db settingsForBookId:bookId];
+        if (perBook) {
+            perBook.rememberPerBook = YES;
+            return perBook;
+        }
+    }
+
+    K93BookSettings *s = [K93BookSettings defaultSettingsForBookId:bookId];
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    s.themeMode = [K93Theme savedGlobalThemeMode];
+    NSString *savedFont = [ud stringForKey:kK93GlobalFontFamilyKey];
+    if (savedFont.length > 0) {
+        s.fontFamily = [K93FontManager normalizedFontFamily:savedFont];
+    } else {
+        s.fontFamily = [K93FontManager defaultFontFamily];
+    }
+    if ([ud objectForKey:kK93GlobalFontSizeKey]) {
+        CGFloat fs = (CGFloat)[ud doubleForKey:kK93GlobalFontSizeKey];
+        if (fs >= 12.0 && fs <= 34.0) s.fontSize = fs;
+    }
+    if ([ud objectForKey:kK93GlobalLineHeightKey]) {
+        CGFloat lh = (CGFloat)[ud doubleForKey:kK93GlobalLineHeightKey];
+        if (lh >= 1.1 && lh <= 1.8) s.lineHeight = lh;
+    }
+    if ([ud objectForKey:kK93GlobalMarginHKey]) {
+        CGFloat mh = (CGFloat)[ud doubleForKey:kK93GlobalMarginHKey];
+        if (mh >= 16.0 && mh <= 120.0) s.marginHorizontal = mh;
+    }
+    if ([ud objectForKey:kK93GlobalMarginVKey]) {
+        CGFloat mv = (CGFloat)[ud doubleForKey:kK93GlobalMarginVKey];
+        if (mv >= 16.0 && mv <= 100.0) s.marginVertical = mv;
+    }
+    if ([ud objectForKey:kK93GlobalAlignmentKey]) {
+        NSInteger al = [ud integerForKey:kK93GlobalAlignmentKey];
+        s.textAlignment = (al == K93TextAlignmentJustified) ? K93TextAlignmentJustified : K93TextAlignmentLeft;
+    }
+    if ([ud objectForKey:kK93GlobalColumnModeKey]) {
+        NSInteger cm = [ud integerForKey:kK93GlobalColumnModeKey];
+        if (cm >= K93ColumnModeAuto && cm <= K93ColumnModeTwo) {
+            s.columnMode = (K93ColumnMode)cm;
+        }
+    }
+    if ([ud objectForKey:kK93GlobalShowFooterKey]) {
+        s.showFooter = [ud boolForKey:kK93GlobalShowFooterKey];
+    }
+    s.rememberPerBook = NO;
+    return s;
+}
+
+- (void)saveGlobalTextSettings:(K93BookSettings *)settings {
+    if (!settings) return;
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    [K93Theme setSavedGlobalThemeMode:settings.themeMode];
+    [ud setObject:([K93FontManager normalizedFontFamily:settings.fontFamily]) forKey:kK93GlobalFontFamilyKey];
+    [ud setDouble:(double)settings.fontSize forKey:kK93GlobalFontSizeKey];
+    [ud setDouble:(double)settings.lineHeight forKey:kK93GlobalLineHeightKey];
+    [ud setDouble:(double)settings.marginHorizontal forKey:kK93GlobalMarginHKey];
+    [ud setDouble:(double)settings.marginVertical forKey:kK93GlobalMarginVKey];
+    [ud setInteger:(NSInteger)settings.textAlignment forKey:kK93GlobalAlignmentKey];
+    [ud setInteger:(NSInteger)settings.columnMode forKey:kK93GlobalColumnModeKey];
+    [ud setBool:settings.showFooter forKey:kK93GlobalShowFooterKey];
+}
+
+- (void)persistCurrentSettings:(K93BookSettings *)settings {
+    if (!settings) return;
+    K93Database *db = [K93Database sharedDatabase];
+    if (settings.rememberPerBook) {
+        [db saveSettings:settings];
+    } else {
+        [self saveGlobalTextSettings:settings];
+        if (self.book.bookId > 0) {
+            [db deleteSettingsForBookId:self.book.bookId];
+        }
+    }
+}
+
+- (void)updateChromeColumnGeometryAndTicks {
+    CGRect pageBounds = self.pageView.bounds;
+    if (pageBounds.size.width >= 40.0 && pageBounds.size.height >= 40.0) {
+        CGFloat colInset = 0.0;
+        CGFloat colWidth = 0.0;
+        if (self.paginator) {
+            [self.paginator textColumnHorizontalSpanForBounds:pageBounds outInset:&colInset outWidth:&colWidth];
+            [self.chrome setFooterColumnHorizontalInset:colInset width:colWidth];
+            [self.chrome setChapterTickPositions:[self.paginator levelOneChapterTickFractions]];
+        } else {
+            K93TextLayoutConfig *cfg = [self buildLayoutConfigForViewport:pageBounds.size];
+            if ([cfg resolvedColumnCount] == 2 && pageBounds.size.width > pageBounds.size.height) {
+                [self.chrome setFooterColumnHorizontalInset:56.0 width:MAX(120.0, pageBounds.size.width - 112.0)];
+            } else {
+                CGFloat w = MAX(120.0, floor(pageBounds.size.width - cfg.marginHorizontal * 2.0));
+                CGFloat inset = floor((pageBounds.size.width - w) * 0.5);
+                [self.chrome setFooterColumnHorizontalInset:inset width:w];
+            }
+        }
+    }
+}
+
 - (void)viewDidLoad {
     [super viewDidLoad];
 
-    self.settings = [[K93Database sharedDatabase] settingsForBookId:self.book.bookId];
-    if (!self.settings) {
-        self.settings = [K93BookSettings defaultSettingsForBookId:self.book.bookId];
-    }
+    self.settings = [self loadEffectiveSettingsForBookId:self.book.bookId];
     self.bookHighlights = [[K93Database sharedDatabase] highlightsForBookId:self.book.bookId] ?: @[];
 
     self.pageView = [[K93TextPageView alloc] initWithFrame:self.view.bounds];
@@ -274,6 +376,13 @@ static NSString * const kK93TextShowProgressBarKey = @"K93PrefShowProgressBar";
     self.chrome = [[K93ReaderChrome alloc] init];
     self.chrome.delegate = self;
     self.chrome.footerVisible = self.settings.showFooter;
+    NSNumber *fmPref = [[NSUserDefaults standardUserDefaults] objectForKey:kK93TextFooterDisplayModeKey];
+    if (fmPref != nil) {
+        NSInteger rawMode = [fmPref integerValue];
+        if (rawMode >= K93FooterDisplayModeFull && rawMode <= K93FooterDisplayModeHidden) {
+            self.chrome.footerDisplayMode = (K93FooterDisplayMode)rawMode;
+        }
+    }
     NSNumber *pbPref = [[NSUserDefaults standardUserDefaults] objectForKey:kK93TextShowProgressBarKey];
     self.chrome.showProgressBar = pbPref ? [pbPref boolValue] : YES;
     self.chrome.showHighlightButton = YES;
@@ -359,6 +468,7 @@ static NSString * const kK93TextShowProgressBarKey = @"K93PrefShowProgressBar";
     CGRect pageFrame = [self pageFrameForBounds:bounds];
     self.pageView.frame = pageFrame;
     self.loadingCard.frame = pageFrame;
+    [self updateChromeColumnGeometryAndTicks];
     [self.chrome layoutInBounds:bounds];
 
     if (!self.openStarted && pageFrame.size.width >= 40.0 && pageFrame.size.height >= 40.0) {
@@ -485,6 +595,7 @@ static NSString * const kK93TextShowProgressBarKey = @"K93PrefShowProgressBar";
     }
 
     K93PageSlice *slice = [self.paginator pageSliceAtIndex:self.currentPageIndex];
+    [self updateChromeColumnGeometryAndTicks];
     [self.chrome updatePageIndex:self.currentPageIndex
                       totalPages:MAX(1, totalPageCount)
                    isApproximate:!finished
@@ -503,8 +614,15 @@ static NSString * const kK93TextShowProgressBarKey = @"K93PrefShowProgressBar";
     if (self.paginator.totalPageCount > 0) {
         K93PageSlice *curSlice = [self.paginator pageSliceAtIndex:self.currentPageIndex];
         if (curSlice) {
-            self.currentChapterIndex = MAX(0, curSlice.chapterIndex);
-            self.anchorChapterCharOffset = (NSInteger)curSlice.attributedRange.location;
+            NSInteger sStart = (NSInteger)curSlice.attributedRange.location;
+            NSInteger sEnd = sStart + (NSInteger)curSlice.attributedRange.length;
+            BOOL anchorInsideSlice = (curSlice.chapterIndex == self.currentChapterIndex &&
+                                      self.anchorChapterCharOffset >= sStart &&
+                                      self.anchorChapterCharOffset < sEnd);
+            if (!anchorInsideSlice) {
+                self.currentChapterIndex = MAX(0, curSlice.chapterIndex);
+                self.anchorChapterCharOffset = sStart;
+            }
         }
         self.anchorCharOffset = [self.paginator globalCharOffsetForPageIndex:self.currentPageIndex];
     }
@@ -537,13 +655,13 @@ static NSString * const kK93TextShowProgressBarKey = @"K93PrefShowProgressBar";
         restored = self.paginator.totalPageCount - 1;
     }
     self.currentPageIndex = restored;
-    [self refreshCurrentPageDisplay];
+    [self refreshCurrentPageDisplayPreservingAnchor:YES];
 }
 
 - (void)applyInstantThemeSwitch:(K93ThemeMode)themeMode {
     self.settings.themeMode = themeMode;
     [K93Theme setSavedGlobalThemeMode:themeMode];
-    [[K93Database sharedDatabase] saveSettings:self.settings];
+    [self persistCurrentSettings:self.settings];
     [self applyThemeColors];
 
     if (self.paginator && self.documentLoaded) {
@@ -557,20 +675,33 @@ static NSString * const kK93TextShowProgressBarKey = @"K93PrefShowProgressBar";
 }
 
 - (void)refreshCurrentPageDisplay {
+    [self refreshCurrentPageDisplayPreservingAnchor:NO];
+}
+
+- (void)refreshCurrentPageDisplayPreservingAnchor:(BOOL)preserveAnchor {
     if (!self.paginator || self.paginator.totalPageCount <= 0) return;
     self.currentPageIndex = MAX(0, MIN(self.currentPageIndex, self.paginator.totalPageCount - 1));
     self.anchorCharOffset = [self.paginator globalCharOffsetForPageIndex:self.currentPageIndex];
 
     K93PageSlice *slice = [self.paginator pageSliceAtIndex:self.currentPageIndex];
     if (slice) {
-        self.currentChapterIndex = MAX(0, slice.chapterIndex);
-        self.anchorChapterCharOffset = (NSInteger)slice.attributedRange.location;
+        NSInteger sStart = (NSInteger)slice.attributedRange.location;
+        NSInteger sEnd = sStart + (NSInteger)slice.attributedRange.length;
+        BOOL keepExisting = (preserveAnchor &&
+                             slice.chapterIndex == self.currentChapterIndex &&
+                             self.anchorChapterCharOffset >= sStart &&
+                             self.anchorChapterCharOffset < sEnd);
+        if (!keepExisting) {
+            self.currentChapterIndex = MAX(0, slice.chapterIndex);
+            self.anchorChapterCharOffset = sStart;
+        }
     }
 
     self.pageView.pageIndex = self.currentPageIndex;
     self.pageView.highlights = self.bookHighlights;
     [self.pageView setNeedsDisplay];
 
+    [self updateChromeColumnGeometryAndTicks];
     [self.chrome updatePageIndex:self.currentPageIndex
                       totalPages:self.paginator.totalPageCount
                    isApproximate:!self.paginator.isPaginationComplete
@@ -722,6 +853,11 @@ static NSString * const kK93TextShowProgressBarKey = @"K93PrefShowProgressBar";
     [self setNeedsStatusBarAppearanceUpdate];
 }
 
+- (void)readerChrome:(K93ReaderChrome *)chrome didChangeFooterDisplayMode:(K93FooterDisplayMode)mode {
+    (void)chrome;
+    [[NSUserDefaults standardUserDefaults] setInteger:(NSInteger)mode forKey:kK93TextFooterDisplayModeKey];
+}
+
 - (void)readerChromeDidTapBack:(K93ReaderChrome *)chrome {
     (void)chrome;
     self.openGeneration++;
@@ -788,7 +924,8 @@ static NSString * const kK93TextShowProgressBarKey = @"K93PrefShowProgressBar";
         hl.pageIndex = s.currentPageIndex;
         hl.selectedText = excerpt;
         hl.note = alert.textFields[0].text ?: @"";
-        hl.colorHex = @"#FFE58F";
+        K93Theme *activeTheme = [K93Theme themeForMode:s.settings.themeMode];
+        hl.colorHex = activeTheme.highlightColorHexes.firstObject ?: @"#F5E18C";
         [[K93Database sharedDatabase] addHighlight:hl];
         s.bookHighlights = [[K93Database sharedDatabase] highlightsForBookId:s.book.bookId] ?: @[];
         [s refreshCurrentPageDisplay];
@@ -809,111 +946,9 @@ static NSString * const kK93TextShowProgressBarKey = @"K93PrefShowProgressBar";
 
 - (nullable NSString *)wordAtPageViewPoint:(CGPoint)point {
     if (!self.paginator || self.paginator.totalPageCount <= 0) return nil;
-    K93TextLayoutConfig *cfg = self.paginator.layoutConfig;
-    K93PageSlice *slice = [self.paginator pageSliceAtIndex:self.currentPageIndex];
-    if (!cfg || !slice) return nil;
-
-    NSAttributedString *chapterAttr = [self.paginator attributedStringForChapter:slice.chapterIndex];
-    if (!chapterAttr || slice.attributedRange.location >= chapterAttr.length) return nil;
-
-    NSUInteger clampedLen = MIN(slice.attributedRange.length, chapterAttr.length - slice.attributedRange.location);
-    if (clampedLen == 0) return nil;
-    NSAttributedString *pageAttr = [chapterAttr attributedSubstringFromRange:NSMakeRange(slice.attributedRange.location, clampedLen)];
-
-    CGRect bounds = self.pageView.bounds;
-    CGFloat cw = fmax(120.0, bounds.size.width - cfg.marginHorizontal * 2.0);
-    CGFloat ch = fmax(120.0, bounds.size.height - cfg.marginVertical * 2.0);
-    CGFloat cx = (bounds.size.width - cw) * 0.5;
-    CGFloat cy = (bounds.size.height - ch) * 0.5;
-    CGRect contentRect = CGRectMake(cx, cy, cw, ch);
-
-    CGRect ctRect = CGRectMake(contentRect.origin.x,
-                               bounds.size.height - CGRectGetMaxY(contentRect),
-                               contentRect.size.width,
-                               contentRect.size.height);
-
-    CGPathRef path = CGPathCreateWithRect(ctRect, NULL);
-    CTFramesetterRef framesetter = CTFramesetterCreateWithAttributedString((__bridge CFAttributedStringRef)pageAttr);
-    CTFrameRef frame = CTFramesetterCreateFrame(framesetter, CFRangeMake(0, 0), path, NULL);
-
-    CFArrayRef lines = CTFrameGetLines(frame);
-    CFIndex lineCount = CFArrayGetCount(lines);
-    CGPoint *origins = (lineCount > 0) ? (CGPoint *)malloc((size_t)lineCount * sizeof(CGPoint)) : NULL;
-    NSString *matchedWord = nil;
-
-    if (origins != NULL) {
-        CTFrameGetLineOrigins(frame, CFRangeMake(0, 0), origins);
-        CGFloat ctTapY = bounds.size.height - point.y;
-        CGFloat relX = point.x - ctRect.origin.x;
-        CGFloat relY = ctTapY - ctRect.origin.y;
-
-        CFIndex bestLine = -1;
-        CGFloat bestDist = 28.0;
-        for (CFIndex i = 0; i < lineCount; i++) {
-            CTLineRef line = (CTLineRef)CFArrayGetValueAtIndex(lines, i);
-            CGFloat ascent = 0.0, descent = 0.0, leading = 0.0;
-            CTLineGetTypographicBounds(line, &ascent, &descent, &leading);
-            CGFloat lineY = origins[i].y;
-            if (relY >= lineY - descent - 6.0 && relY <= lineY + ascent + 6.0) {
-                bestLine = i;
-                break;
-            }
-            CGFloat mid = lineY + (ascent - descent) * 0.5;
-            CGFloat dist = fabs(relY - mid);
-            if (dist < bestDist) {
-                bestDist = dist;
-                bestLine = i;
-            }
-        }
-
-        if (bestLine >= 0) {
-            CTLineRef line = (CTLineRef)CFArrayGetValueAtIndex(lines, bestLine);
-            CGPoint localPt = CGPointMake(relX - origins[bestLine].x, 0.0);
-            CFIndex charIdx = CTLineGetStringIndexForPosition(line, localPt);
-            NSString *raw = pageAttr.string;
-            if (charIdx != kCFNotFound && raw.length > 0) {
-                NSUInteger idx = (NSUInteger)MAX(0, MIN((NSInteger)raw.length - 1, (NSInteger)charIdx));
-                NSCharacterSet *letters = [NSCharacterSet letterCharacterSet];
-                if (![letters characterIsMember:[raw characterAtIndex:idx]] && idx > 0) {
-                    if ([letters characterIsMember:[raw characterAtIndex:idx - 1]]) {
-                        idx--;
-                    }
-                }
-                if ([letters characterIsMember:[raw characterAtIndex:idx]]) {
-                    NSUInteger start = idx;
-                    while (start > 0) {
-                        unichar c = [raw characterAtIndex:start - 1];
-                        if ([letters characterIsMember:c] || c == '\'' || c == '-') {
-                            start--;
-                        } else {
-                            break;
-                        }
-                    }
-                    NSUInteger end = idx + 1;
-                    while (end < raw.length) {
-                        unichar c = [raw characterAtIndex:end];
-                        if ([letters characterIsMember:c] || c == '\'' || c == '-') {
-                            end++;
-                        } else {
-                            break;
-                        }
-                    }
-                    NSString *candidate = [raw substringWithRange:NSMakeRange(start, end - start)];
-                    NSCharacterSet *trim = [NSCharacterSet characterSetWithCharactersInString:@"'-"];
-                    candidate = [candidate stringByTrimmingCharactersInSet:trim];
-                    if (candidate.length >= 2) {
-                        matchedWord = candidate;
-                    }
-                }
-            }
-        }
-        free(origins);
-    }
-
-    CFRelease(frame);
-    CFRelease(framesetter);
-    CGPathRelease(path);
-    return matchedWord;
+    return [self.paginator wordAtPoint:point
+                         inPageAtIndex:self.currentPageIndex
+                                bounds:self.pageView.bounds];
 }
 
 - (void)presentDictionaryLookupForWord:(nullable NSString *)word {
@@ -946,12 +981,19 @@ static NSString * const kK93TextShowProgressBarKey = @"K93PrefShowProgressBar";
     K93SettingsPanel *panel = [[K93SettingsPanel alloc] initWithSettings:self.settings
                                                                     mode:K93SettingsPanelModeText];
     panel.showProgressBar = self.chrome.showProgressBar;
+    panel.rememberPerBook = self.settings.rememberPerBook;
     __weak typeof(self) weakSelf = self;
     panel.onProgressBarChanged = ^(BOOL showProgressBar) {
         __strong typeof(weakSelf) s = weakSelf;
         if (!s) return;
         s.chrome.showProgressBar = showProgressBar;
         [[NSUserDefaults standardUserDefaults] setBool:showProgressBar forKey:kK93TextShowProgressBarKey];
+    };
+    panel.onRememberPerBookChanged = ^(BOOL rememberPerBook) {
+        __strong typeof(weakSelf) s = weakSelf;
+        if (!s) return;
+        s.settings.rememberPerBook = rememberPerBook;
+        [s persistCurrentSettings:s.settings];
     };
     panel.onSettingsChanged = ^(K93BookSettings *updated) {
         __strong typeof(weakSelf) s = weakSelf;
@@ -963,12 +1005,13 @@ static NSString * const kK93TextShowProgressBarKey = @"K93PrefShowProgressBar";
                             fabs(s.settings.marginHorizontal - updated.marginHorizontal) > 0.5 ||
                             fabs(s.settings.marginVertical - updated.marginVertical) > 0.5 ||
                             s.settings.textAlignment != updated.textAlignment ||
+                            s.settings.columnMode != updated.columnMode ||
                             s.settings.showFooter != updated.showFooter);
         BOOL themeChanged = (s.settings.themeMode != updated.themeMode);
 
         s.settings = updated;
         s.chrome.footerVisible = updated.showFooter;
-        [[K93Database sharedDatabase] saveSettings:updated];
+        [s persistCurrentSettings:updated];
 
         if (themeChanged) {
             [s applyThemeColors];
@@ -984,8 +1027,9 @@ static NSString * const kK93TextShowProgressBarKey = @"K93PrefShowProgressBar";
             [s.pageView setNeedsDisplay];
         }
     };
-    [panel presentAsFloatingCardFromViewController:self
-                                        anchorRect:[self.chrome settingsButtonRectInHostView]];
+    [panel presentAsPopoverFromViewController:self
+                                   sourceView:self.view
+                                   sourceRect:[self.chrome settingsButtonRectInHostView]];
 }
 
 - (void)readerChromeDidTapSync:(K93ReaderChrome *)chrome {
@@ -1029,6 +1073,7 @@ static NSString * const kK93TextShowProgressBarKey = @"K93PrefShowProgressBar";
         }];
     }]];
     [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.backgroundColor = [K93Theme themeForMode:self.settings.themeMode].elevatedColor;
     sheet.popoverPresentationController.sourceView = self.chrome.topBar;
     sheet.popoverPresentationController.sourceRect = self.chrome.syncButton
         ? self.chrome.syncButton.frame

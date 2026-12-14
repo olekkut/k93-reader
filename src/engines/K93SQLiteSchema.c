@@ -2,6 +2,8 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
+#include <unistd.h>
 
 static void k93_set_err(char *err_buf, size_t err_cap, const char *msg) {
     if (err_buf != NULL && err_cap > 0) {
@@ -159,6 +161,22 @@ static const char *k93_migration_v3_finalize_sql =
     "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version', '3');"
     "PRAGMA user_version = 3;";
 
+static const char *k93_migration_v4_tables_sql =
+    "CREATE TABLE IF NOT EXISTS audio_notes ("
+    "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+    "  book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,"
+    "  timestamp_sec REAL NOT NULL DEFAULT 0.0,"
+    "  chapter_index INTEGER NOT NULL DEFAULT 0,"
+    "  chapter_title TEXT NOT NULL DEFAULT '',"
+    "  note TEXT NOT NULL DEFAULT '',"
+    "  created_at REAL NOT NULL DEFAULT 0"
+    ");"
+    "CREATE INDEX IF NOT EXISTS idx_audio_notes_book ON audio_notes(book_id, timestamp_sec ASC);";
+
+static const char *k93_migration_v4_finalize_sql =
+    "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version', '4');"
+    "PRAGMA user_version = 4;";
+
 int k93_db_apply_migrations(sqlite3 *db, char *err_buf, size_t err_cap) {
     if (db == NULL) {
         k93_set_err(err_buf, err_cap, "db handle is NULL");
@@ -166,6 +184,10 @@ int k93_db_apply_migrations(sqlite3 *db, char *err_buf, size_t err_cap) {
     }
 
     int rc = k93_exec_sql(db, "PRAGMA foreign_keys = ON;", err_buf, err_cap);
+    if (rc != SQLITE_OK) return rc;
+
+    /* Enforce 1 MB SQLite page cache cap on every connection for 512 MB iPad 2 */
+    rc = k93_exec_sql(db, "PRAGMA cache_size = -1024;", err_buf, err_cap);
     if (rc != SQLITE_OK) return rc;
 
     sqlite3_busy_timeout(db, 5000);
@@ -258,5 +280,257 @@ int k93_db_apply_migrations(sqlite3 *db, char *err_buf, size_t err_cap) {
         }
     }
 
+    if (version < 4) {
+        rc = k93_exec_sql(db, "BEGIN IMMEDIATE;", err_buf, err_cap);
+        if (rc != SQLITE_OK) return rc;
+
+        rc = k93_exec_sql(db, k93_migration_v4_tables_sql, err_buf, err_cap);
+        if (rc != SQLITE_OK) {
+            (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+            return rc;
+        }
+
+        if (!k93_table_has_column(db, "books", "playback_rate")) {
+            rc = k93_exec_sql(db,
+                              "ALTER TABLE books ADD COLUMN playback_rate REAL NOT NULL DEFAULT 1.0;",
+                              err_buf,
+                              err_cap);
+            if (rc != SQLITE_OK) {
+                (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+                return rc;
+            }
+        }
+
+        if (!k93_table_has_column(db, "bookmarks", "timestamp_sec")) {
+            rc = k93_exec_sql(db,
+                              "ALTER TABLE bookmarks ADD COLUMN timestamp_sec REAL NOT NULL DEFAULT -1.0;",
+                              err_buf,
+                              err_cap);
+            if (rc != SQLITE_OK) {
+                (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+                return rc;
+            }
+        }
+
+        if (!k93_table_has_column(db, "book_settings", "column_mode")) {
+            rc = k93_exec_sql(db,
+                              "ALTER TABLE book_settings ADD COLUMN column_mode INTEGER NOT NULL DEFAULT 0;",
+                              err_buf,
+                              err_cap);
+            if (rc != SQLITE_OK) {
+                (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+                return rc;
+            }
+        }
+
+        rc = k93_exec_sql(db, k93_migration_v4_finalize_sql, err_buf, err_cap);
+        if (rc != SQLITE_OK) {
+            (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+            return rc;
+        }
+
+        rc = k93_exec_sql(db, "COMMIT;", err_buf, err_cap);
+        if (rc != SQLITE_OK) {
+            (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+            return rc;
+        }
+    }
+
+    return SQLITE_OK;
+}
+
+int k93_db_backup_file(sqlite3 *src_db, const char *dest_path, char *err_buf, size_t err_cap) {
+    if (src_db == NULL || dest_path == NULL || dest_path[0] == '\0') {
+        k93_set_err(err_buf, err_cap, "invalid arguments to k93_db_backup_file");
+        return SQLITE_MISUSE;
+    }
+
+    /* Remove any stale destination file or WAL/SHM sidecars before writing snapshot */
+    (void)unlink(dest_path);
+    size_t dlen = strlen(dest_path);
+    if (dlen < 960) {
+        char sidecar[1024];
+        snprintf(sidecar, sizeof(sidecar), "%s-wal", dest_path);
+        (void)unlink(sidecar);
+        snprintf(sidecar, sizeof(sidecar), "%s-shm", dest_path);
+        (void)unlink(sidecar);
+    }
+
+    sqlite3 *dst_db = NULL;
+    int rc = sqlite3_open_v2(dest_path, &dst_db,
+                             SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL);
+    if (rc != SQLITE_OK || dst_db == NULL) {
+        k93_set_err(err_buf, err_cap, dst_db ? sqlite3_errmsg(dst_db) : "failed to open backup destination");
+        if (dst_db != NULL) {
+            sqlite3_close(dst_db);
+        }
+        return (rc != SQLITE_OK) ? rc : SQLITE_CANTOPEN;
+    }
+
+    (void)sqlite3_exec(dst_db, "PRAGMA cache_size = -1024;", NULL, NULL, NULL);
+    sqlite3_busy_timeout(dst_db, 5000);
+
+    sqlite3_backup *bk = sqlite3_backup_init(dst_db, "main", src_db, "main");
+    if (bk == NULL) {
+        int err_code = sqlite3_errcode(dst_db);
+        k93_set_err(err_buf, err_cap, sqlite3_errmsg(dst_db));
+        sqlite3_close(dst_db);
+        (void)unlink(dest_path);
+        return (err_code != SQLITE_OK) ? err_code : SQLITE_ERROR;
+    }
+
+    int busy_retries = 0;
+    do {
+        rc = sqlite3_backup_step(bk, 64);
+        if (rc == SQLITE_BUSY || rc == SQLITE_LOCKED) {
+            if (++busy_retries > 200) {
+                break;
+            }
+            sqlite3_sleep(5);
+        } else {
+            busy_retries = 0;
+        }
+    } while (rc == SQLITE_OK || rc == SQLITE_BUSY || rc == SQLITE_LOCKED);
+
+    int finish_rc = sqlite3_backup_finish(bk);
+    if (rc != SQLITE_DONE) {
+        k93_set_err(err_buf, err_cap, sqlite3_errmsg(dst_db));
+        sqlite3_close(dst_db);
+        (void)unlink(dest_path);
+        return (rc != SQLITE_OK) ? rc : SQLITE_ERROR;
+    }
+    if (finish_rc != SQLITE_OK) {
+        k93_set_err(err_buf, err_cap, sqlite3_errmsg(dst_db));
+        sqlite3_close(dst_db);
+        (void)unlink(dest_path);
+        return finish_rc;
+    }
+
+    /*
+     * Switch snapshot journal_mode to DELETE before closing so WAL header bytes
+     * copied from a live WAL source DB do not leave a standalone snapshot requiring
+     * -shm creation when opened SQLITE_OPEN_READONLY on SQLite 3.8.5.
+     */
+    (void)sqlite3_exec(dst_db, "PRAGMA journal_mode = DELETE;", NULL, NULL, NULL);
+    sqlite3_close(dst_db);
+
+    if (dlen < 960) {
+        char sidecar[1024];
+        snprintf(sidecar, sizeof(sidecar), "%s-wal", dest_path);
+        (void)unlink(sidecar);
+        snprintf(sidecar, sizeof(sidecar), "%s-shm", dest_path);
+        (void)unlink(sidecar);
+    }
+    return SQLITE_OK;
+}
+
+int k93_db_verify_integrity(const char *sqlite_path, char *err_buf, size_t err_cap) {
+    if (sqlite_path == NULL || sqlite_path[0] == '\0') {
+        k93_set_err(err_buf, err_cap, "sqlite_path is empty");
+        return SQLITE_MISUSE;
+    }
+
+    sqlite3 *db = NULL;
+    int used_rw_fallback = 0;
+    int rc = sqlite3_open_v2(sqlite_path, &db, SQLITE_OPEN_READONLY, NULL);
+    if (rc != SQLITE_OK || db == NULL) {
+        if (db != NULL) {
+            sqlite3_close(db);
+            db = NULL;
+        }
+        rc = sqlite3_open_v2(sqlite_path, &db, SQLITE_OPEN_READWRITE, NULL);
+        if (rc != SQLITE_OK || db == NULL) {
+            k93_set_err(err_buf, err_cap, db ? sqlite3_errmsg(db) : "failed to open sqlite file");
+            if (db != NULL) {
+                sqlite3_close(db);
+            }
+            return (rc != SQLITE_OK) ? rc : SQLITE_CANTOPEN;
+        }
+        used_rw_fallback = 1;
+    }
+
+    (void)sqlite3_exec(db, "PRAGMA cache_size = -1024;", NULL, NULL, NULL);
+
+    sqlite3_stmt *stmt = NULL;
+    rc = sqlite3_prepare_v2(db, "PRAGMA integrity_check;", -1, &stmt, NULL);
+    if (rc != SQLITE_OK && !used_rw_fallback &&
+        (rc == SQLITE_CANTOPEN || rc == 8 /* SQLITE_READONLY */ || rc == 10 /* SQLITE_IOERR */)) {
+        /*
+         * SQLite 3.8.5 returns SQLITE_CANTOPEN when reading a WAL-header DB opened
+         * SQLITE_OPEN_READONLY without an existing -shm file. Retry read-write
+         * without creating new files so external WAL backups still validate cleanly.
+         */
+        sqlite3_close(db);
+        db = NULL;
+        rc = sqlite3_open_v2(sqlite_path, &db, SQLITE_OPEN_READWRITE, NULL);
+        if (rc != SQLITE_OK || db == NULL) {
+            k93_set_err(err_buf, err_cap, db ? sqlite3_errmsg(db) : "failed to reopen sqlite file");
+            if (db != NULL) {
+                sqlite3_close(db);
+            }
+            return (rc != SQLITE_OK) ? rc : SQLITE_CANTOPEN;
+        }
+        used_rw_fallback = 1;
+        (void)sqlite3_exec(db, "PRAGMA cache_size = -1024;", NULL, NULL, NULL);
+        rc = sqlite3_prepare_v2(db, "PRAGMA integrity_check;", -1, &stmt, NULL);
+    }
+
+    if (rc != SQLITE_OK) {
+        k93_set_err(err_buf, err_cap, sqlite3_errmsg(db));
+        sqlite3_close(db);
+        return rc;
+    }
+
+    int integrity_ok = 0;
+    int row_count = 0;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        const unsigned char *txt = sqlite3_column_text(stmt, 0);
+        row_count++;
+        if (row_count == 1 && txt != NULL && strcasecmp((const char *)txt, "ok") == 0) {
+            integrity_ok = 1;
+        } else {
+            integrity_ok = 0;
+            k93_set_err(err_buf, err_cap, txt ? (const char *)txt : "integrity_check failed");
+            break;
+        }
+    }
+    sqlite3_finalize(stmt);
+
+    if (!integrity_ok || row_count != 1) {
+        if (err_buf && err_cap > 0 && err_buf[0] == '\0') {
+            k93_set_err(err_buf, err_cap, "PRAGMA integrity_check did not return ok");
+        }
+        sqlite3_close(db);
+        return SQLITE_CORRUPT;
+    }
+
+    int has_books = 0;
+    rc = sqlite3_prepare_v2(db,
+                            "SELECT name FROM sqlite_master WHERE type='table' AND name='books';",
+                            -1, &stmt, NULL);
+    if (rc == SQLITE_OK) {
+        if (sqlite3_step(stmt) == SQLITE_ROW) {
+            has_books = 1;
+        }
+        sqlite3_finalize(stmt);
+    }
+
+    if (used_rw_fallback) {
+        (void)sqlite3_exec(db, "PRAGMA journal_mode = DELETE;", NULL, NULL, NULL);
+    }
+    sqlite3_close(db);
+
+    if (used_rw_fallback && strlen(sqlite_path) < 960) {
+        char sidecar[1024];
+        snprintf(sidecar, sizeof(sidecar), "%s-wal", sqlite_path);
+        (void)unlink(sidecar);
+        snprintf(sidecar, sizeof(sidecar), "%s-shm", sqlite_path);
+        (void)unlink(sidecar);
+    }
+
+    if (!has_books) {
+        k93_set_err(err_buf, err_cap, "database missing core books table");
+        return SQLITE_ERROR;
+    }
     return SQLITE_OK;
 }

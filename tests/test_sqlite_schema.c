@@ -189,11 +189,102 @@ static void test_audiobook_columns_and_dictionary_cache_crud(sqlite3 *db) {
           "dictionary_cache clear failed");
 }
 
-static void test_fresh_v0_to_v3(const char *db_path) {
+static void test_v4_audio_notes_playback_rate_and_backup(sqlite3 *db, const char *backup_path, const char *corrupt_path) {
+    /* 1. Verify PRAGMA cache_size == -1024 */
+    CHECK(query_int(db, "PRAGMA cache_size;") == -1024,
+          "PRAGMA cache_size must be -1024 (1 MB cap)");
+
+    /* 2. Verify books.playback_rate, bookmarks.timestamp_sec, book_settings.column_mode, audio_notes CRUD + CASCADE */
+    exec_ok(db,
+            "INSERT OR REPLACE INTO books("
+            "id, path, filename, title, author, format, file_size, file_mtime, duration_sec, last_position_sec, playback_rate) "
+            "VALUES(300, '/var/mobile/Documents/K93Reader/v4-audio.m4b', 'v4-audio.m4b', "
+            "'V4 Audio Book', 'Voice Actor', 12, 50000000, 1735000000.0, 18000.0, 420.5, 1.35);");
+    CHECK(fabs(query_double(db, "SELECT playback_rate FROM books WHERE id=300;") - 1.35) < 0.001,
+          "books.playback_rate readback mismatch");
+
+    exec_ok(db,
+            "INSERT OR REPLACE INTO books(id, path, filename, title, author, format) "
+            "VALUES(301, '/var/mobile/Documents/K93Reader/v4-default.epub', 'v4-default.epub', "
+            "'V4 Default Book', 'Author', 1);");
+    CHECK(fabs(query_double(db, "SELECT playback_rate FROM books WHERE id=301;") - 1.0) < 0.001,
+          "books.playback_rate default must be 1.0");
+
+    exec_ok(db,
+            "INSERT INTO bookmarks(book_id, page_index, chapter_index, label, excerpt, timestamp_sec) "
+            "VALUES(300, 0, 2, 'Sleep timer start', 'Chapter 3', 420.5);");
+    CHECK(fabs(query_double(db, "SELECT timestamp_sec FROM bookmarks WHERE book_id=300;") - 420.5) < 0.001,
+          "bookmarks.timestamp_sec readback mismatch");
+
+    exec_ok(db,
+            "INSERT INTO bookmarks(book_id, page_index, label) VALUES(301, 5, 'Text BM');");
+    CHECK(fabs(query_double(db, "SELECT timestamp_sec FROM bookmarks WHERE book_id=301;") - (-1.0)) < 0.001,
+          "bookmarks.timestamp_sec default must be -1.0");
+
+    exec_ok(db,
+            "INSERT OR REPLACE INTO book_settings(book_id, theme_mode, font_family, font_size, column_mode) "
+            "VALUES(301, 4, 'Literata', 19.0, 2);");
+    CHECK(query_int(db, "SELECT column_mode FROM book_settings WHERE book_id=301;") == 2,
+          "book_settings.column_mode readback mismatch");
+
+    exec_ok(db,
+            "INSERT INTO audio_notes(book_id, timestamp_sec, chapter_index, chapter_title, note, created_at) "
+            "VALUES(300, 425.0, 2, 'Chapter 3', 'Great quote at 07:05', 1735000100.0);");
+    CHECK(query_int(db, "SELECT COUNT(*) FROM audio_notes WHERE book_id=300;") == 1,
+          "audio_notes insert failed");
+    char anote[128] = {0};
+    query_text(db, "SELECT note FROM audio_notes WHERE book_id=300;", anote, sizeof(anote));
+    CHECK(strcmp(anote, "Great quote at 07:05") == 0, "audio_notes text mismatch");
+
+    /* 3. Verify atomic sqlite3_backup hot snapshot & integrity check while DB is open in WAL mode */
+    if (backup_path != NULL && backup_path[0] != '\0') {
+        char berr[256] = {0};
+        int brc = k93_db_backup_file(db, backup_path, berr, sizeof(berr));
+        if (brc != SQLITE_OK) {
+            fprintf(stderr, "k93_db_backup_file error (%d): %s\n", brc, berr);
+        }
+        CHECK(brc == SQLITE_OK, "k93_db_backup_file failed");
+
+        berr[0] = '\0';
+        int vrc = k93_db_verify_integrity(backup_path, berr, sizeof(berr));
+        if (vrc != SQLITE_OK) {
+            fprintf(stderr, "k93_db_verify_integrity error (%d): %s\n", vrc, berr);
+        }
+        CHECK(vrc == SQLITE_OK, "k93_db_verify_integrity failed on valid hot snapshot");
+
+        sqlite3 *snap = NULL;
+        CHECK(sqlite3_open(backup_path, &snap) == SQLITE_OK && snap != NULL, "failed to open hot snapshot");
+        CHECK(query_int(snap, "SELECT COUNT(*) FROM audio_notes WHERE book_id=300;") == 1,
+              "hot snapshot missing audio_notes row");
+        CHECK(fabs(query_double(snap, "SELECT playback_rate FROM books WHERE id=300;") - 1.35) < 0.001,
+              "hot snapshot missing playback_rate");
+        sqlite3_close(snap);
+    }
+
+    /* 4. Verify k93_db_verify_integrity rejects a corrupt file */
+    if (corrupt_path != NULL && corrupt_path[0] != '\0') {
+        FILE *fp = fopen(corrupt_path, "wb");
+        CHECK(fp != NULL, "failed to create corrupt test file");
+        const char *garbage = "NOT A VALID SQLITE DATABASE FILE 1234567890";
+        fwrite(garbage, 1, strlen(garbage), fp);
+        fclose(fp);
+
+        char cerr[256] = {0};
+        int crc = k93_db_verify_integrity(corrupt_path, cerr, sizeof(cerr));
+        CHECK(crc != SQLITE_OK, "k93_db_verify_integrity MUST reject corrupt file");
+    }
+
+    /* 5. Verify ON DELETE CASCADE cleans audio_notes */
+    exec_ok(db, "DELETE FROM books WHERE id IN (300, 301);");
+    CHECK(query_int(db, "SELECT COUNT(*) FROM audio_notes WHERE book_id=300;") == 0,
+          "ON DELETE CASCADE failed for audio_notes");
+}
+
+static void test_fresh_v0_to_v4(const char *db_path, const char *backup_path, const char *corrupt_path) {
     sqlite3 *db = NULL;
     CHECK(sqlite3_open(db_path, &db) == SQLITE_OK && db != NULL, "sqlite3_open failed");
 
-    CHECK(K93_DB_SCHEMA_VERSION == 3, "K93_DB_SCHEMA_VERSION must be 3 in v0.4.0");
+    CHECK(K93_DB_SCHEMA_VERSION == 4, "K93_DB_SCHEMA_VERSION must be 4 in v0.5.0");
     CHECK(k93_db_get_schema_version(db) == 0, "fresh DB schema version must be 0");
 
     char err[512] = {0};
@@ -201,21 +292,22 @@ static void test_fresh_v0_to_v3(const char *db_path) {
     if (rc != SQLITE_OK) {
         fprintf(stderr, "Migration error (%d): %s\n", rc, err);
     }
-    CHECK(rc == SQLITE_OK, "first v0 -> v3 migration failed");
-    CHECK(k93_db_get_schema_version(db) == 3, "schema version after fresh migration must be 3");
+    CHECK(rc == SQLITE_OK, "first v0 -> v4 migration failed");
+    CHECK(k93_db_get_schema_version(db) == 4, "schema version after fresh migration must be 4");
 
     /* Idempotency */
     err[0] = '\0';
     rc = k93_db_apply_migrations(db, err, sizeof(err));
-    CHECK(rc == SQLITE_OK, "idempotent v3 migration failed");
-    CHECK(k93_db_get_schema_version(db) == 3, "schema version changed on idempotent migration");
+    CHECK(rc == SQLITE_OK, "idempotent v4 migration failed");
+    CHECK(k93_db_get_schema_version(db) == 4, "schema version changed on idempotent migration");
 
     char meta_ver[32] = {0};
     query_text(db, "SELECT value FROM schema_meta WHERE key='schema_version';", meta_ver, sizeof(meta_ver));
-    CHECK(strcmp(meta_ver, "3") == 0, "schema_meta schema_version must be '3'");
+    CHECK(strcmp(meta_ver, "4") == 0, "schema_meta schema_version must be '4'");
 
     test_chapter_cache_crud_and_cascade(db);
     test_audiobook_columns_and_dictionary_cache_crud(db);
+    test_v4_audio_notes_playback_rate_and_backup(db, backup_path, corrupt_path);
 
     sqlite3_close(db);
 }
@@ -303,8 +395,8 @@ static void test_upgrade_v1_to_v3(const char *db_path) {
     if (rc != SQLITE_OK) {
         fprintf(stderr, "v1 -> v3 migration error (%d): %s\n", rc, err);
     }
-    CHECK(rc == SQLITE_OK, "v1 -> v3 migration failed");
-    CHECK(k93_db_get_schema_version(db) == 3, "upgraded DB must be schema v3");
+    CHECK(rc == SQLITE_OK, "v1 -> v4 migration failed");
+    CHECK(k93_db_get_schema_version(db) == 4, "upgraded DB must be schema v4");
 
     /* Verify all pre-existing v1 rows survived intact */
     char title[128] = {0};
@@ -328,6 +420,7 @@ static void test_upgrade_v1_to_v3(const char *db_path) {
 
     test_chapter_cache_crud_and_cascade(db);
     test_audiobook_columns_and_dictionary_cache_crud(db);
+    test_v4_audio_notes_playback_rate_and_backup(db, NULL, NULL);
 
     sqlite3_close(db);
 }
@@ -429,14 +522,14 @@ static void test_upgrade_v2_to_v3(const char *db_path) {
     if (rc != SQLITE_OK) {
         fprintf(stderr, "v2 -> v3 migration error (%d): %s\n", rc, err);
     }
-    CHECK(rc == SQLITE_OK, "v2 -> v3 migration failed");
-    CHECK(k93_db_get_schema_version(db) == 3, "upgraded v2 DB must be schema v3");
+    CHECK(rc == SQLITE_OK, "v2 -> v4 migration failed");
+    CHECK(k93_db_get_schema_version(db) == 4, "upgraded v2 DB must be schema v4");
 
     /* Re-run migration to confirm safe ALTER TABLE idempotency */
     err[0] = '\0';
     rc = k93_db_apply_migrations(db, err, sizeof(err));
-    CHECK(rc == SQLITE_OK, "idempotent v2 -> v3 re-migration failed");
-    CHECK(k93_db_get_schema_version(db) == 3, "schema version changed on idempotent re-migration");
+    CHECK(rc == SQLITE_OK, "idempotent v2 -> v4 re-migration failed");
+    CHECK(k93_db_get_schema_version(db) == 4, "schema version changed on idempotent re-migration");
 
     char meta_ver[32] = {0};
     char title[128] = {0};
@@ -447,7 +540,7 @@ static void test_upgrade_v2_to_v3(const char *db_path) {
     query_text(db, "SELECT label FROM bookmarks WHERE book_id=1;", bm_label, sizeof(bm_label));
     query_text(db, "SELECT note FROM highlights WHERE book_id=1;", hl_note, sizeof(hl_note));
 
-    CHECK(strcmp(meta_ver, "3") == 0, "schema_meta must be '3' after v2->v3");
+    CHECK(strcmp(meta_ver, "4") == 0, "schema_meta must be '4' after v2->v4");
     CHECK(strcmp(title, "V2 Classic") == 0, "v2 book title lost during v2->v3 migration");
     CHECK(query_int(db, "SELECT current_page FROM books WHERE id=1;") == 88, "v2 book progress lost");
     CHECK(strcmp(bm_label, "V2 Bookmark") == 0, "v2 bookmark lost during v2->v3 migration");
@@ -468,7 +561,135 @@ static void test_upgrade_v2_to_v3(const char *db_path) {
 
     test_chapter_cache_crud_and_cascade(db);
     test_audiobook_columns_and_dictionary_cache_crud(db);
+    test_v4_audio_notes_playback_rate_and_backup(db, NULL, NULL);
 
+    sqlite3_close(db);
+}
+
+static void test_upgrade_v3_to_v4(const char *db_path) {
+    sqlite3 *db = NULL;
+    CHECK(sqlite3_open(db_path, &db) == SQLITE_OK && db != NULL, "sqlite3_open (v3->v4) failed");
+
+    /* Construct an authentic v0.4.0 schema v3 database with user books, bookmarks, highlights, dict cache */
+    exec_ok(db,
+            "PRAGMA foreign_keys = ON;"
+            "CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+            "CREATE TABLE books ("
+            "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            "  path TEXT NOT NULL UNIQUE,"
+            "  filename TEXT NOT NULL,"
+            "  title TEXT NOT NULL,"
+            "  author TEXT NOT NULL DEFAULT '',"
+            "  language TEXT NOT NULL DEFAULT '',"
+            "  format INTEGER NOT NULL DEFAULT 0,"
+            "  file_size INTEGER NOT NULL DEFAULT 0,"
+            "  file_mtime REAL NOT NULL DEFAULT 0,"
+            "  partial_md5 TEXT NOT NULL DEFAULT '',"
+            "  cover_path TEXT NOT NULL DEFAULT '',"
+            "  total_pages INTEGER NOT NULL DEFAULT 0,"
+            "  current_page INTEGER NOT NULL DEFAULT 0,"
+            "  current_chapter INTEGER NOT NULL DEFAULT 0,"
+            "  char_offset INTEGER NOT NULL DEFAULT 0,"
+            "  progress REAL NOT NULL DEFAULT 0.0,"
+            "  last_opened REAL NOT NULL DEFAULT 0,"
+            "  added_at REAL NOT NULL DEFAULT 0,"
+            "  duration_sec REAL NOT NULL DEFAULT 0.0,"
+            "  last_position_sec REAL NOT NULL DEFAULT 0.0"
+            ");"
+            "CREATE TABLE bookmarks ("
+            "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            "  book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,"
+            "  page_index INTEGER NOT NULL DEFAULT 0,"
+            "  chapter_index INTEGER NOT NULL DEFAULT 0,"
+            "  char_offset INTEGER NOT NULL DEFAULT 0,"
+            "  label TEXT NOT NULL DEFAULT '',"
+            "  excerpt TEXT NOT NULL DEFAULT '',"
+            "  created_at REAL NOT NULL DEFAULT 0"
+            ");"
+            "CREATE TABLE highlights ("
+            "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            "  book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,"
+            "  chapter_index INTEGER NOT NULL DEFAULT 0,"
+            "  char_offset INTEGER NOT NULL DEFAULT 0,"
+            "  char_length INTEGER NOT NULL DEFAULT 0,"
+            "  page_index INTEGER NOT NULL DEFAULT 0,"
+            "  selected_text TEXT NOT NULL DEFAULT '',"
+            "  note TEXT NOT NULL DEFAULT '',"
+            "  color_hex TEXT NOT NULL DEFAULT '#FFE58F',"
+            "  created_at REAL NOT NULL DEFAULT 0"
+            ");"
+            "CREATE TABLE book_settings ("
+            "  book_id INTEGER PRIMARY KEY REFERENCES books(id) ON DELETE CASCADE,"
+            "  theme_mode INTEGER NOT NULL DEFAULT 0,"
+            "  font_family TEXT NOT NULL DEFAULT 'Georgia',"
+            "  font_size REAL NOT NULL DEFAULT 19.0,"
+            "  line_height REAL NOT NULL DEFAULT 1.45,"
+            "  margin_h REAL NOT NULL DEFAULT 44.0,"
+            "  margin_v REAL NOT NULL DEFAULT 36.0,"
+            "  text_alignment INTEGER NOT NULL DEFAULT 1,"
+            "  pdf_crop_mode INTEGER NOT NULL DEFAULT 3,"
+            "  reading_direction INTEGER NOT NULL DEFAULT 0,"
+            "  two_page_spread INTEGER NOT NULL DEFAULT 0,"
+            "  show_footer INTEGER NOT NULL DEFAULT 1,"
+            "  updated_at REAL NOT NULL DEFAULT 0"
+            ");"
+            "CREATE TABLE chapter_cache ("
+            "  book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,"
+            "  file_mtime REAL NOT NULL,"
+            "  file_size INTEGER NOT NULL,"
+            "  font_key TEXT NOT NULL,"
+            "  viewport_key TEXT NOT NULL,"
+            "  chapter_page_counts_json TEXT NOT NULL DEFAULT '[]',"
+            "  total_pages INTEGER NOT NULL DEFAULT 0,"
+            "  toc_json TEXT NOT NULL DEFAULT '[]',"
+            "  updated_at REAL NOT NULL DEFAULT 0,"
+            "  PRIMARY KEY (book_id, file_mtime, file_size, font_key, viewport_key)"
+            ");"
+            "CREATE TABLE dictionary_cache ("
+            "  word TEXT NOT NULL,"
+            "  lang TEXT NOT NULL,"
+            "  phonetic TEXT NOT NULL DEFAULT '',"
+            "  definitions_json TEXT NOT NULL DEFAULT '[]',"
+            "  source TEXT NOT NULL DEFAULT '',"
+            "  updated_at REAL NOT NULL DEFAULT 0,"
+            "  PRIMARY KEY (word, lang)"
+            ");"
+            "INSERT INTO schema_meta(key, value) VALUES('schema_version', '3');"
+            "INSERT INTO books(id, path, filename, title, author, format, duration_sec, last_position_sec, progress) "
+            "  VALUES(1, '/var/mobile/Documents/K93Reader/v3-audio.m4b', 'v3-audio.m4b', 'V3 Audiobook', 'Narrator', 12, 23886.0, 912.5, 0.038);"
+            "INSERT INTO bookmarks(book_id, page_index, chapter_index, label, excerpt) "
+            "  VALUES(1, 0, 2, 'V3 Spot', 'Preserved across v3->v4');"
+            "INSERT INTO dictionary_cache(word, lang, phonetic, definitions_json, source, updated_at) "
+            "  VALUES('book', 'en', '/bvk/', '[]', 'dictionaryapi.dev', 1734200000.0);"
+            "PRAGMA user_version = 3;");
+
+    CHECK(k93_db_get_schema_version(db) == 3, "pre-upgrade DB must be schema v3");
+
+    char err[512] = {0};
+    int rc = k93_db_apply_migrations(db, err, sizeof(err));
+    if (rc != SQLITE_OK) {
+        fprintf(stderr, "v3 -> v4 migration error (%d): %s\n", rc, err);
+    }
+    CHECK(rc == SQLITE_OK, "v3 -> v4 migration failed");
+    CHECK(k93_db_get_schema_version(db) == 4, "upgraded v3 DB must be schema v4");
+
+    /* Confirm idempotency */
+    err[0] = '\0';
+    rc = k93_db_apply_migrations(db, err, sizeof(err));
+    CHECK(rc == SQLITE_OK, "idempotent v3 -> v4 re-migration failed");
+    CHECK(k93_db_get_schema_version(db) == 4, "schema version changed on v3->v4 re-migration");
+
+    /* Confirm v3 data survived intact and v4 defaults populated */
+    char title[128] = {0};
+    query_text(db, "SELECT title FROM books WHERE id=1;", title, sizeof(title));
+    CHECK(strcmp(title, "V3 Audiobook") == 0, "v3 book title lost");
+    CHECK(fabs(query_double(db, "SELECT duration_sec FROM books WHERE id=1;") - 23886.0) < 0.01, "v3 duration lost");
+    CHECK(fabs(query_double(db, "SELECT last_position_sec FROM books WHERE id=1;") - 912.5) < 0.01, "v3 position lost");
+    CHECK(fabs(query_double(db, "SELECT playback_rate FROM books WHERE id=1;") - 1.0) < 0.001, "v4 default playback_rate must be 1.0");
+    CHECK(fabs(query_double(db, "SELECT timestamp_sec FROM bookmarks WHERE book_id=1;") - (-1.0)) < 0.001, "v4 default timestamp_sec must be -1.0");
+    CHECK(query_int(db, "SELECT COUNT(*) FROM dictionary_cache WHERE word='book';") == 1, "v3 dictionary_cache lost");
+
+    test_v4_audio_notes_playback_rate_and_backup(db, NULL, NULL);
     sqlite3_close(db);
 }
 
@@ -476,11 +697,15 @@ int main(int argc, char **argv) {
     const char *fresh_db = (argc >= 2) ? argv[1] : ":memory:";
     const char *upgrade_v1_db = (argc >= 3) ? argv[2] : ":memory:";
     const char *upgrade_v2_db = (argc >= 4) ? argv[3] : ":memory:";
+    const char *upgrade_v3_db = (argc >= 5) ? argv[4] : ":memory:";
+    const char *backup_db = (argc >= 6) ? argv[5] : NULL;
+    const char *corrupt_db = (argc >= 7) ? argv[6] : NULL;
 
-    test_fresh_v0_to_v3(fresh_db);
+    test_fresh_v0_to_v4(fresh_db, backup_db, corrupt_db);
     test_upgrade_v1_to_v3(upgrade_v1_db);
     test_upgrade_v2_to_v3(upgrade_v2_db);
+    test_upgrade_v3_to_v4(upgrade_v3_db);
 
-    printf("PASS: test_sqlite_schema (v0->v3 + v1->v3 + v2->v3 preservation + chapter_cache + dictionary_cache CRUD + audiobook columns + idempotency)\n");
+    printf("PASS: test_sqlite_schema (v0/v1/v2/v3->v4 preservation + cache_size=-1024 + playback_rate + audio_notes + sqlite3_backup hot snapshot + integrity rejection)\n");
     return 0;
 }

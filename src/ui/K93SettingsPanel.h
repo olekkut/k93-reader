@@ -11,21 +11,36 @@ typedef NS_ENUM(NSInteger, K93SettingsPanelMode) {
 
 typedef void (^K93SettingsChangedBlock)(K93BookSettings *settings);
 
-@interface K93SettingsPanel : UIViewController
+/*
+ * Refined 320 x 396pt Aa Popover (UIPopoverPresentationController with theme-matched
+ * arrow backgroundColor, calibrated elevated surface, 1px hairline divider, ZERO blur).
+ * Tab 1 "Type": Brightness, 5 Theme swatches, Font picker (K93FontManager), A-/pt/A+, Line Height.
+ * Tab 2 "Page": Margins (48/72/96pt), Columns (Auto/1/2), Alignment, Remember Per-Book, Footer.
+ * All interactive controls enforce >= 44 x 44pt touch targets.
+ */
+@interface K93SettingsPanel : UIViewController <UIPopoverPresentationControllerDelegate>
 
 @property (nonatomic, copy, nullable) K93SettingsChangedBlock onSettingsChanged;
 
-/* Optional v0.3.0 callback & state for the slim reading progress bar toggle (Text/PDF/CBZ). */
+/* Reading progress bar toggle state & callback (Text/PDF/CBZ). */
 @property (nonatomic, assign) BOOL showProgressBar;
 @property (nonatomic, copy, nullable) void (^onProgressBarChanged)(BOOL showProgressBar);
+
+/* v0.5.0 Remember Per-Book toggle state & callback (synchronized with settings.rememberPerBook). */
+@property (nonatomic, assign) BOOL rememberPerBook;
+@property (nonatomic, copy, nullable) void (^onRememberPerBookChanged)(BOOL rememberPerBook);
 
 - (instancetype)initWithSettings:(K93BookSettings *)settings mode:(K93SettingsPanelMode)mode;
 
 /*
- * Present as an iPad-native compact floating frosted card anchored neatly below the top-right
- * Aa button (in presenter.view coordinates), keeping the live page visible behind it.
- * Tapping outside the card dismisses it smoothly.
+ * Present as a 320 x 396pt iOS 8 UIPopoverPresentationController anchored to sourceRect in
+ * sourceView, with popoverPresentationController.backgroundColor matched to active theme.
  */
+- (void)presentAsPopoverFromViewController:(UIViewController *)presenter
+                                sourceView:(UIView *)sourceView
+                                sourceRect:(CGRect)sourceRect;
+
+/* Backwards-compatible convenience wrapper presenting the 320 x 396pt popover from presenter.view. */
 - (void)presentAsFloatingCardFromViewController:(UIViewController *)presenter
                                      anchorRect:(CGRect)anchorRect;
 

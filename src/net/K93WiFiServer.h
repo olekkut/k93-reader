@@ -60,6 +60,10 @@ typedef void (^K93WiFiServerChangeBlock)(NSString * _Nullable affectedFilePath);
 @property (nonatomic, assign, readonly) uint64_t totalUploadedBytes;
 @property (nonatomic, copy, readonly) NSArray<NSString *> *recentUploadedFilenames;
 
+/* Background transfer hygiene metrics (v0.5.0). */
+@property (nonatomic, assign, readonly) BOOL hasActiveBackgroundTask;
+@property (nonatomic, assign, readonly) NSUInteger activeConnectionCount;
+
 - (instancetype)initWithRootDirectory:(NSString *)rootDirectory;
 
 /* Start listening on the given port (pass 0 for an ephemeral port, 8080 for default).

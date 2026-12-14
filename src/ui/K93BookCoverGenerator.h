@@ -6,7 +6,8 @@ NS_ASSUME_NONNULL_BEGIN
 /*
  * Generates crisp, lightweight 2:3 typographic clothbound book-spine covers for
  * books without embedded cover art. Color-keyed by format with subtle deterministic
- * tonal variation, bounded NSCache (< 4 MB), and automatic memory-warning eviction.
+ * tonal variation, a deterministic 16-item LRU cache (<= 2.8 MB), and automatic
+ * memory-warning eviction (avoiding the iOS 8 NSCache post-memory-warning bug).
  */
 @interface K93BookCoverGenerator : NSObject
 
@@ -23,6 +24,12 @@ NS_ASSUME_NONNULL_BEGIN
 
 /* Clears in-memory generated cover cache. */
 - (void)clearCache;
+
+/* Deterministic LRU diagnostics (v0.5.0). */
+@property (nonatomic, assign, readonly) NSUInteger cachedItemCount;
+@property (nonatomic, assign, readonly) NSUInteger cachedByteCount;
+@property (nonatomic, assign, readonly) NSUInteger maxCacheItems;
+@property (nonatomic, assign, readonly) NSUInteger maxCacheBytes;
 
 @end
 

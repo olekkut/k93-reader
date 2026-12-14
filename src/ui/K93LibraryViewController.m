@@ -247,7 +247,227 @@ static UIImage *k93_themeModeIcon(BOOL isDark) {
     return [img imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
 }
 
-#pragma mark - Continue Reading Hero Banner View
+static UIImage *k93_miniPlayPauseIcon(BOOL isPlaying) {
+    CGSize sz = CGSizeMake(20.0, 20.0);
+    UIGraphicsBeginImageContextWithOptions(sz, NO, 0.0);
+    [[UIColor blackColor] setFill];
+    if (isPlaying) {
+        [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(4.0, 3.0, 4.0, 14.0) cornerRadius:1.0] fill];
+        [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(12.0, 3.0, 4.0, 14.0) cornerRadius:1.0] fill];
+    } else {
+        UIBezierPath *tri = [UIBezierPath bezierPath];
+        [tri moveToPoint:CGPointMake(5.0, 3.0)];
+        [tri addLineToPoint:CGPointMake(17.0, 10.0)];
+        [tri addLineToPoint:CGPointMake(5.0, 17.0)];
+        [tri closePath];
+        [tri fill];
+    }
+    UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return [img imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+}
+
+static UIImage *k93_miniCloseIcon(void) {
+    CGSize sz = CGSizeMake(18.0, 18.0);
+    UIGraphicsBeginImageContextWithOptions(sz, NO, 0.0);
+    [[UIColor blackColor] setStroke];
+    UIBezierPath *xPath = [UIBezierPath bezierPath];
+    xPath.lineWidth = 1.8;
+    xPath.lineCapStyle = kCGLineCapRound;
+    [xPath moveToPoint:CGPointMake(4.0, 4.0)];
+    [xPath addLineToPoint:CGPointMake(14.0, 14.0)];
+    [xPath moveToPoint:CGPointMake(14.0, 4.0)];
+    [xPath addLineToPoint:CGPointMake(4.0, 14.0)];
+    [xPath stroke];
+    UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return [img imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+}
+
+#pragma mark - 56pt Persistent Bottom Audiobook Mini-Bar (ZERO Blur)
+
+static const CGFloat kK93AudioMiniBarHeight = 56.0;
+
+@interface K93AudioMiniBarView : UIView
+@property (nonatomic, strong) UIView *topHairline;
+@property (nonatomic, strong) UIView *progressTrack;
+@property (nonatomic, strong) UIView *progressFill;
+@property (nonatomic, strong) UIControl *bodyControl;
+@property (nonatomic, strong) UIImageView *coverView;
+@property (nonatomic, strong) UILabel *titleLabel;
+@property (nonatomic, strong) UILabel *metaLabel;
+@property (nonatomic, strong) UIButton *skipBackButton;
+@property (nonatomic, strong) UIButton *playPauseButton;
+@property (nonatomic, strong) UIButton *closeButton;
+@property (nonatomic, assign) double progressValue;
+@property (nonatomic, copy, nullable) void (^onBodyTapped)(void);
+@property (nonatomic, copy, nullable) void (^onSkipBackTapped)(void);
+@property (nonatomic, copy, nullable) void (^onPlayPauseTapped)(void);
+@property (nonatomic, copy, nullable) void (^onCloseTapped)(void);
+- (void)applyTheme:(K93Theme *)theme;
+- (void)configureWithSession:(K93AudiobookSession *)session;
+@end
+
+@implementation K93AudioMiniBarView
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.clipsToBounds = YES;
+
+        _topHairline = [[UIView alloc] initWithFrame:CGRectZero];
+        [self addSubview:_topHairline];
+
+        _progressTrack = [[UIView alloc] initWithFrame:CGRectZero];
+        [self addSubview:_progressTrack];
+
+        _progressFill = [[UIView alloc] initWithFrame:CGRectZero];
+        [_progressTrack addSubview:_progressFill];
+
+        _bodyControl = [[UIControl alloc] initWithFrame:CGRectZero];
+        [_bodyControl addTarget:self action:@selector(handleBodyTap) forControlEvents:UIControlEventTouchUpInside];
+        _bodyControl.accessibilityLabel = @"Open Audiobook Player";
+        [self addSubview:_bodyControl];
+
+        _coverView = [[UIImageView alloc] initWithFrame:CGRectZero];
+        _coverView.contentMode = UIViewContentModeScaleAspectFill;
+        _coverView.clipsToBounds = YES;
+        _coverView.opaque = YES;
+        _coverView.layer.borderWidth = 1.0 / [UIScreen mainScreen].scale;
+        _coverView.userInteractionEnabled = NO;
+        [_bodyControl addSubview:_coverView];
+
+        _titleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+        _titleLabel.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightSemibold];
+        _titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+        _titleLabel.userInteractionEnabled = NO;
+        [_bodyControl addSubview:_titleLabel];
+
+        _metaLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+        _metaLabel.font = [UIFont fontWithName:@"Menlo-Regular" size:11.5] ?: [UIFont systemFontOfSize:11.5];
+        _metaLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+        _metaLabel.userInteractionEnabled = NO;
+        [_bodyControl addSubview:_metaLabel];
+
+        _skipBackButton = [UIButton buttonWithType:UIButtonTypeSystem];
+        [_skipBackButton setTitle:@"-15s" forState:UIControlStateNormal];
+        _skipBackButton.titleLabel.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightSemibold];
+        _skipBackButton.accessibilityLabel = @"Skip back 15 seconds";
+        [_skipBackButton addTarget:self action:@selector(handleSkipBackTap) forControlEvents:UIControlEventTouchUpInside];
+        [self addSubview:_skipBackButton];
+
+        _playPauseButton = [UIButton buttonWithType:UIButtonTypeSystem];
+        _playPauseButton.accessibilityLabel = @"Play or Pause";
+        [_playPauseButton addTarget:self action:@selector(handlePlayPauseTap) forControlEvents:UIControlEventTouchUpInside];
+        [self addSubview:_playPauseButton];
+
+        _closeButton = [UIButton buttonWithType:UIButtonTypeSystem];
+        [_closeButton setImage:k93_miniCloseIcon() forState:UIControlStateNormal];
+        _closeButton.accessibilityLabel = @"Close Audiobook Player";
+        [_closeButton addTarget:self action:@selector(handleCloseTap) forControlEvents:UIControlEventTouchUpInside];
+        [self addSubview:_closeButton];
+    }
+    return self;
+}
+
+- (void)handleBodyTap {
+    if (self.onBodyTapped) self.onBodyTapped();
+}
+
+- (void)handleSkipBackTap {
+    if (self.onSkipBackTapped) self.onSkipBackTapped();
+}
+
+- (void)handlePlayPauseTap {
+    if (self.onPlayPauseTapped) self.onPlayPauseTapped();
+}
+
+- (void)handleCloseTap {
+    if (self.onCloseTapped) self.onCloseTapped();
+}
+
+- (void)applyTheme:(K93Theme *)theme {
+    self.backgroundColor = theme.elevatedSurface95Color;
+    self.topHairline.backgroundColor = theme.hairlineColor;
+    self.progressTrack.backgroundColor = theme.progressTrackColor;
+    self.progressFill.backgroundColor = theme.accentColor;
+    self.coverView.layer.borderColor = theme.hairlineColor.CGColor;
+    self.coverView.backgroundColor = theme.canvasColor;
+    self.titleLabel.textColor = theme.inkColor;
+    self.metaLabel.textColor = theme.mutedColor;
+    [self.skipBackButton setTitleColor:theme.inkColor forState:UIControlStateNormal];
+    self.playPauseButton.tintColor = theme.accentColor;
+    self.closeButton.tintColor = theme.mutedColor;
+}
+
+- (void)configureWithSession:(K93AudiobookSession *)session {
+    if (!session || !session.hasActiveBook) return;
+    K93Book *book = session.book;
+    self.coverView.image = session.coverImage;
+    self.titleLabel.text = book.title.length > 0 ? book.title : (book.fileName ?: @"Audiobook");
+
+    double remChap = [session currentChapterRemainingSeconds];
+    NSString *remStr = K93FormatDurationSeconds(remChap);
+    NSString *speedStr = [NSString stringWithFormat:@"%.2gx", session.playbackRate];
+    if (session.isSleepFading) {
+        self.metaLabel.text = [NSString stringWithFormat:@"-%@ left   %@   Fading", remStr, speedStr];
+    } else {
+        self.metaLabel.text = [NSString stringWithFormat:@"-%@ left   %@", remStr, speedStr];
+    }
+
+    [self.playPauseButton setImage:k93_miniPlayPauseIcon(session.isPlaying) forState:UIControlStateNormal];
+    self.playPauseButton.accessibilityLabel = session.isPlaying ? @"Pause" : @"Play";
+
+    double dur = session.durationSeconds;
+    self.progressValue = (dur > 0.0) ? fmax(0.0, fmin(1.0, session.currentSeconds / dur)) : 0.0;
+    [self setNeedsLayout];
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat w = CGRectGetWidth(self.bounds);
+    CGFloat h = CGRectGetHeight(self.bounds);
+    if (w < 40.0 || h < 20.0) return;
+
+    CGFloat hairline = 1.0 / [UIScreen mainScreen].scale;
+    self.topHairline.frame = CGRectMake(0.0, 0.0, w, hairline);
+
+    CGFloat progH = 2.0;
+    self.progressTrack.frame = CGRectMake(0.0, h - progH, w, progH);
+    self.progressFill.frame = CGRectMake(0.0, 0.0, floor(w * (CGFloat)self.progressValue), progH);
+
+    /* Right action buttons: >= 44x44pt touch targets */
+    CGFloat btnY = floor((h - 44.0) * 0.5);
+    CGFloat closeW = 44.0;
+    CGFloat playW  = 44.0;
+    CGFloat skipW  = 48.0;
+    CGFloat rightPad = 8.0;
+    CGFloat gap = 4.0;
+
+    CGFloat closeX = w - rightPad - closeW;
+    CGFloat playX  = closeX - gap - playW;
+    CGFloat skipX  = playX - gap - skipW;
+
+    self.closeButton.frame     = CGRectMake(closeX, btnY, closeW, 44.0);
+    self.playPauseButton.frame = CGRectMake(playX, btnY, playW, 44.0);
+    self.skipBackButton.frame  = CGRectMake(skipX, btnY, skipW, 44.0);
+
+    /* Tappable body: 36x36pt cover + title + chapter remaining & speed */
+    CGFloat bodyW = MAX(80.0, skipX - 8.0);
+    self.bodyControl.frame = CGRectMake(0.0, hairline, bodyW, h - hairline - progH);
+
+    CGFloat coverSize = 36.0;
+    CGFloat coverX = 12.0;
+    CGFloat coverY = floor((CGRectGetHeight(self.bodyControl.bounds) - coverSize) * 0.5);
+    self.coverView.frame = CGRectMake(coverX, coverY, coverSize, coverSize);
+
+    CGFloat textX = coverX + coverSize + 10.0;
+    CGFloat textW = MAX(40.0, bodyW - textX - 6.0);
+    self.titleLabel.frame = CGRectMake(textX, 9.0, textW, 19.0);
+    self.metaLabel.frame  = CGRectMake(textX, 29.0, textW, 16.0);
+}
+
+@end
 
 @interface K93ContinueReadingView : UIView
 @property (nonatomic, strong) UIView *cardView;
@@ -272,76 +492,72 @@ static UIImage *k93_themeModeIcon(BOOL isDark) {
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
     if (self) {
-        self.backgroundColor = [UIColor clearColor];
+        self.opaque = YES;
 
+        /* Flat 1px architectural card (zero drop shadow, zero offscreen FBO mask) */
         _cardView = [[UIView alloc] initWithFrame:CGRectZero];
-        _cardView.layer.cornerRadius = 12.0;
+        _cardView.opaque = YES;
         _cardView.layer.borderWidth = 1.0 / [UIScreen mainScreen].scale;
-        _cardView.layer.shadowColor = [UIColor blackColor].CGColor;
-        _cardView.layer.shadowOffset = CGSizeMake(0.0, 3.0);
-        _cardView.layer.shadowRadius = 8.0;
         [self addSubview:_cardView];
 
         UITapGestureRecognizer *cardTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleResumeTap)];
         [_cardView addGestureRecognizer:cardTap];
 
         _coverShadowView = [[UIView alloc] initWithFrame:CGRectZero];
-        _coverShadowView.backgroundColor = [UIColor clearColor];
-        _coverShadowView.layer.shadowColor = [UIColor blackColor].CGColor;
-        _coverShadowView.layer.shadowOffset = CGSizeMake(0.0, 3.0);
-        _coverShadowView.layer.shadowRadius = 6.0;
+        _coverShadowView.opaque = YES;
         [_cardView addSubview:_coverShadowView];
 
         _coverImageView = [[UIImageView alloc] initWithFrame:CGRectZero];
         _coverImageView.contentMode = UIViewContentModeScaleAspectFill;
-        _coverImageView.clipsToBounds = YES;
-        _coverImageView.layer.cornerRadius = 6.0;
+        _coverImageView.clipsToBounds = YES; /* 0px cornerRadius = hardware scissor, zero FBO pass */
+        _coverImageView.opaque = YES;
         _coverImageView.layer.borderWidth = 1.0 / [UIScreen mainScreen].scale;
         [_coverShadowView addSubview:_coverImageView];
 
         _eyebrowLabel = [[UILabel alloc] initWithFrame:CGRectZero];
         _eyebrowLabel.font = [UIFont fontWithName:@"HelveticaNeue-Medium" size:10.5] ?: [UIFont boldSystemFontOfSize:10.5];
         _eyebrowLabel.text = @"CONTINUE READING";
+        _eyebrowLabel.opaque = YES;
         [_cardView addSubview:_eyebrowLabel];
 
         _formatPill = [[UILabel alloc] initWithFrame:CGRectZero];
         _formatPill.font = [UIFont boldSystemFontOfSize:9.5];
         _formatPill.textColor = [UIColor whiteColor];
         _formatPill.textAlignment = NSTextAlignmentCenter;
-        _formatPill.layer.cornerRadius = 4.0;
-        _formatPill.clipsToBounds = YES;
+        _formatPill.opaque = YES;
         [_cardView addSubview:_formatPill];
 
         _titleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
         _titleLabel.font = [UIFont fontWithName:@"Georgia-Bold" size:18.0] ?: [UIFont boldSystemFontOfSize:18.0];
         _titleLabel.numberOfLines = 2;
         _titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+        _titleLabel.opaque = YES;
         [_cardView addSubview:_titleLabel];
 
         _authorLabel = [[UILabel alloc] initWithFrame:CGRectZero];
         _authorLabel.font = [UIFont systemFontOfSize:13.5];
         _authorLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+        _authorLabel.opaque = YES;
         [_cardView addSubview:_authorLabel];
 
         _progressTrack = [[UIView alloc] initWithFrame:CGRectZero];
-        _progressTrack.layer.cornerRadius = 2.5;
-        _progressTrack.clipsToBounds = YES;
+        _progressTrack.opaque = YES;
         [_cardView addSubview:_progressTrack];
 
         _progressFill = [[UIView alloc] initWithFrame:CGRectZero];
-        _progressFill.layer.cornerRadius = 2.5;
+        _progressFill.opaque = YES;
         [_progressTrack addSubview:_progressFill];
 
         _progressInfoLabel = [[UILabel alloc] initWithFrame:CGRectZero];
         _progressInfoLabel.font = [UIFont systemFontOfSize:12.0];
         _progressInfoLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+        _progressInfoLabel.opaque = YES;
         [_cardView addSubview:_progressInfoLabel];
 
         _resumeButton = [UIButton buttonWithType:UIButtonTypeSystem];
         _resumeButton.titleLabel.font = [UIFont boldSystemFontOfSize:14.0];
         [_resumeButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-        _resumeButton.layer.cornerRadius = 18.0;
-        _resumeButton.clipsToBounds = YES;
+        _resumeButton.layer.cornerRadius = 4.0; /* clipsToBounds=NO => no offscreen pass */
         [_resumeButton addTarget:self action:@selector(handleResumeTap) forControlEvents:UIControlEventTouchUpInside];
         [_cardView addSubview:_resumeButton];
     }
@@ -359,13 +575,17 @@ static UIImage *k93_themeModeIcon(BOOL isDark) {
     self.representedPath = book.filePath;
     self.progressValue = MAX(0.0, MIN(1.0, book.progress));
 
+    self.backgroundColor = theme.libraryBackgroundColor;
     self.cardView.backgroundColor = theme.libraryCardColor;
     self.cardView.layer.borderColor = theme.borderColor.CGColor;
-    self.cardView.layer.shadowOpacity = theme.isDark ? 0.34f : 0.08f;
 
-    self.coverShadowView.layer.shadowOpacity = theme.isDark ? 0.45f : 0.20f;
+    self.coverShadowView.backgroundColor = theme.libraryCardColor;
     self.coverImageView.layer.borderColor = theme.borderColor.CGColor;
     self.coverImageView.backgroundColor = theme.libraryChipBackgroundColor;
+    self.eyebrowLabel.backgroundColor = theme.libraryCardColor;
+    self.titleLabel.backgroundColor = theme.libraryCardColor;
+    self.authorLabel.backgroundColor = theme.libraryCardColor;
+    self.progressInfoLabel.backgroundColor = theme.libraryCardColor;
 
     BOOL isAudio = K93BookFormatIsAudiobook(book.format);
     BOOL hasStarted = (book.lastOpened > 0.0 || book.progress > 0.0 || book.lastPositionSeconds > 0.5);
@@ -409,7 +629,6 @@ static UIImage *k93_themeModeIcon(BOOL isDark) {
     CGFloat sideInset = 16.0;
     CGRect cardRect = CGRectMake(sideInset, 12.0, w - sideInset * 2.0, h - 18.0);
     self.cardView.frame = cardRect;
-    self.cardView.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:self.cardView.bounds cornerRadius:12.0].CGPath;
 
     CGFloat cw = CGRectGetWidth(cardRect);
     CGFloat ch = CGRectGetHeight(cardRect);
@@ -419,8 +638,6 @@ static UIImage *k93_themeModeIcon(BOOL isDark) {
     CGFloat coverW = floor(coverH * (2.0 / 3.0));
     self.coverShadowView.frame = CGRectMake(16.0, floor((ch - coverH) * 0.5), coverW, coverH);
     self.coverImageView.frame = self.coverShadowView.bounds;
-    self.coverShadowView.layer.shadowPath =
-        [UIBezierPath bezierPathWithRoundedRect:self.coverShadowView.bounds cornerRadius:6.0].CGPath;
 
     CGFloat textX = CGRectGetMaxX(self.coverShadowView.frame) + 18.0;
     BOOL wide = (cw >= 520.0);
@@ -490,22 +707,18 @@ static UIImage *k93_themeModeIcon(BOOL isDark) {
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
     if (self) {
-        self.backgroundColor = [UIColor clearColor];
-        self.contentView.backgroundColor = [UIColor clearColor];
-        self.contentView.clipsToBounds = NO;
+        self.opaque = YES;
+        self.contentView.opaque = YES;
 
-        /* Rasterized shadow wrapper around exact 2:3 book cover */
+        /* Flat 1px architectural cover frame (zero drop shadow, zero offscreen FBO mask) */
         _coverShadowView = [[UIView alloc] initWithFrame:CGRectZero];
-        _coverShadowView.backgroundColor = [UIColor clearColor];
-        _coverShadowView.layer.shadowColor = [UIColor blackColor].CGColor;
-        _coverShadowView.layer.shadowOffset = CGSizeMake(0.0, 3.0);
-        _coverShadowView.layer.shadowRadius = 6.0;
+        _coverShadowView.opaque = YES;
         [self.contentView addSubview:_coverShadowView];
 
         _coverView = [[UIImageView alloc] initWithFrame:CGRectZero];
         _coverView.contentMode = UIViewContentModeScaleAspectFill;
-        _coverView.clipsToBounds = YES;
-        _coverView.layer.cornerRadius = 6.0;
+        _coverView.clipsToBounds = YES; /* 0px cornerRadius = hardware scissor, zero FBO pass */
+        _coverView.opaque = YES;
         _coverView.layer.borderWidth = 1.0 / [UIScreen mainScreen].scale;
         [_coverShadowView addSubview:_coverView];
 
@@ -513,53 +726,59 @@ static UIImage *k93_themeModeIcon(BOOL isDark) {
         _formatPill.font = [UIFont boldSystemFontOfSize:9.5];
         _formatPill.textColor = [UIColor whiteColor];
         _formatPill.textAlignment = NSTextAlignmentCenter;
-        _formatPill.layer.cornerRadius = 4.0;
-        _formatPill.clipsToBounds = YES;
-        [_coverView addSubview:_formatPill];
+        _formatPill.opaque = YES;
+        [self.contentView addSubview:_formatPill];
 
         _titleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
         _titleLabel.font = [UIFont fontWithName:@"HelveticaNeue-Medium" size:13.0] ?: [UIFont boldSystemFontOfSize:13.0];
         _titleLabel.numberOfLines = 2;
         _titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+        _titleLabel.opaque = YES;
         [self.contentView addSubview:_titleLabel];
 
         _authorLabel = [[UILabel alloc] initWithFrame:CGRectZero];
         _authorLabel.font = [UIFont systemFontOfSize:11.5];
         _authorLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+        _authorLabel.opaque = YES;
         [self.contentView addSubview:_authorLabel];
 
         _progressTrack = [[UIView alloc] initWithFrame:CGRectZero];
-        _progressTrack.layer.cornerRadius = 1.75;
-        _progressTrack.clipsToBounds = YES;
+        _progressTrack.opaque = YES;
         [self.contentView addSubview:_progressTrack];
 
         _progressFill = [[UIView alloc] initWithFrame:CGRectZero];
-        _progressFill.layer.cornerRadius = 1.75;
+        _progressFill.opaque = YES;
         [_progressTrack addSubview:_progressFill];
 
         _percentLabel = [[UILabel alloc] initWithFrame:CGRectZero];
         _percentLabel.font = [UIFont systemFontOfSize:10.0];
         _percentLabel.textAlignment = NSTextAlignmentRight;
+        _percentLabel.opaque = YES;
         [self.contentView addSubview:_percentLabel];
     }
     return self;
 }
 
 - (void)applyTheme:(K93Theme *)theme {
-    self.coverShadowView.layer.shadowOpacity = theme.isDark ? 0.45f : 0.16f;
+    UIColor *bg = theme.libraryBackgroundColor;
+    self.backgroundColor = bg;
+    self.contentView.backgroundColor = bg;
+    self.coverShadowView.backgroundColor = bg;
     self.coverView.layer.borderColor = theme.borderColor.CGColor;
     self.coverView.backgroundColor = theme.libraryCardColor;
+    self.titleLabel.backgroundColor = bg;
     self.titleLabel.textColor = theme.textColor;
+    self.authorLabel.backgroundColor = bg;
     self.authorLabel.textColor = theme.secondaryTextColor;
     self.progressTrack.backgroundColor = theme.progressTrackColor;
     self.progressFill.backgroundColor = theme.accentColor;
+    self.percentLabel.backgroundColor = bg;
     self.percentLabel.textColor = theme.secondaryTextColor;
 }
 
 - (void)prepareForReuse {
     [super prepareForReuse];
     self.representedPath = @"";
-    self.coverView.image = nil;
     self.progressValue = 0.0;
 }
 
@@ -574,26 +793,24 @@ static UIImage *k93_themeModeIcon(BOOL isDark) {
 
     self.coverShadowView.frame = CGRectMake(0.0, 0.0, w, coverH);
     self.coverView.frame = self.coverShadowView.bounds;
-    self.coverShadowView.layer.shadowPath =
-        [UIBezierPath bezierPathWithRoundedRect:self.coverShadowView.bounds cornerRadius:6.0].CGPath;
 
-    self.formatPill.frame = CGRectMake(w - 46.0, coverH - 24.0, 40.0, 17.0);
+    self.formatPill.frame = CGRectMake(w - 46.0, 6.0, 40.0, 17.0);
 
     CGFloat metaY = coverH + 7.0;
-    self.titleLabel.frame = CGRectMake(1.0, metaY, w - 2.0, 32.0);
-    self.authorLabel.frame = CGRectMake(1.0, metaY + 33.0, w - 2.0, 15.0);
+    self.titleLabel.frame = CGRectMake(0.0, metaY, w, 32.0);
+    self.authorLabel.frame = CGRectMake(0.0, metaY + 33.0, w, 15.0);
 
-    CGFloat barY = h - 9.0;
+    CGFloat barY = h - 8.0;
     BOOL showPct = (self.progressValue > 0.005);
     self.percentLabel.hidden = !showPct;
     CGFloat pctW = showPct ? 30.0 : 0.0;
-    CGFloat barW = MAX(20.0, w - pctW - (showPct ? 6.0 : 2.0));
-    self.progressTrack.frame = CGRectMake(1.0, barY, barW, 3.5);
+    CGFloat barW = MAX(20.0, w - pctW - (showPct ? 6.0 : 0.0));
+    self.progressTrack.frame = CGRectMake(0.0, barY, barW, 2.0);
     CGFloat clamped = (CGFloat)MAX(0.0, MIN(1.0, self.progressValue));
-    CGFloat fillW = (clamped > 0.0) ? MAX(3.5, barW * clamped) : 0.0;
-    self.progressFill.frame = CGRectMake(0.0, 0.0, MIN(barW, fillW), 3.5);
+    CGFloat fillW = (clamped > 0.0) ? MAX(2.0, floor(barW * clamped)) : 0.0;
+    self.progressFill.frame = CGRectMake(0.0, 0.0, MIN(barW, fillW), 2.0);
     if (showPct) {
-        self.percentLabel.frame = CGRectMake(w - pctW, barY - 4.5, pctW, 12.0);
+        self.percentLabel.frame = CGRectMake(w - pctW, barY - 5.0, pctW, 12.0);
     }
 }
 
@@ -620,76 +837,78 @@ static UIImage *k93_themeModeIcon(BOOL isDark) {
 - (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)reuseIdentifier {
     self = [super initWithStyle:style reuseIdentifier:reuseIdentifier];
     if (self) {
+        self.opaque = YES;
+        self.contentView.opaque = YES;
+        self.selectedBackgroundView = [[UIView alloc] initWithFrame:CGRectZero];
+
         _thumbShadowView = [[UIView alloc] initWithFrame:CGRectZero];
-        _thumbShadowView.backgroundColor = [UIColor clearColor];
-        _thumbShadowView.layer.shadowColor = [UIColor blackColor].CGColor;
-        _thumbShadowView.layer.shadowOffset = CGSizeMake(0.0, 2.0);
-        _thumbShadowView.layer.shadowRadius = 3.5;
+        _thumbShadowView.opaque = YES;
         [self.contentView addSubview:_thumbShadowView];
 
         _thumbView = [[UIImageView alloc] initWithFrame:CGRectZero];
         _thumbView.contentMode = UIViewContentModeScaleAspectFill;
-        _thumbView.clipsToBounds = YES;
-        _thumbView.layer.cornerRadius = 4.5;
+        _thumbView.clipsToBounds = YES; /* 0px cornerRadius = hardware scissor, zero FBO pass */
+        _thumbView.opaque = YES;
         _thumbView.layer.borderWidth = 1.0 / [UIScreen mainScreen].scale;
         [_thumbShadowView addSubview:_thumbView];
 
         _titleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
         _titleLabel.font = [UIFont fontWithName:@"HelveticaNeue-Medium" size:15.5] ?: [UIFont boldSystemFontOfSize:15.5];
         _titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+        _titleLabel.opaque = YES;
         [self.contentView addSubview:_titleLabel];
 
         _subtitleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
         _subtitleLabel.font = [UIFont systemFontOfSize:13.0];
         _subtitleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+        _subtitleLabel.opaque = YES;
         [self.contentView addSubview:_subtitleLabel];
 
         _formatPill = [[UILabel alloc] initWithFrame:CGRectZero];
         _formatPill.font = [UIFont boldSystemFontOfSize:10.0];
         _formatPill.textColor = [UIColor whiteColor];
         _formatPill.textAlignment = NSTextAlignmentCenter;
-        _formatPill.layer.cornerRadius = 4.0;
-        _formatPill.clipsToBounds = YES;
+        _formatPill.opaque = YES;
         [self.contentView addSubview:_formatPill];
 
         _progressTrack = [[UIView alloc] initWithFrame:CGRectZero];
-        _progressTrack.layer.cornerRadius = 1.75;
-        _progressTrack.clipsToBounds = YES;
+        _progressTrack.opaque = YES;
         [self.contentView addSubview:_progressTrack];
 
         _progressFill = [[UIView alloc] initWithFrame:CGRectZero];
-        _progressFill.layer.cornerRadius = 1.75;
+        _progressFill.opaque = YES;
         [_progressTrack addSubview:_progressFill];
 
         _progressLabel = [[UILabel alloc] initWithFrame:CGRectZero];
         _progressLabel.font = [UIFont systemFontOfSize:11.5];
         _progressLabel.textAlignment = NSTextAlignmentRight;
+        _progressLabel.opaque = YES;
         [self.contentView addSubview:_progressLabel];
     }
     return self;
 }
 
 - (void)applyTheme:(K93Theme *)theme {
-    self.backgroundColor = theme.libraryCardColor;
-    self.contentView.backgroundColor = theme.libraryCardColor;
-    self.thumbShadowView.layer.shadowOpacity = theme.isDark ? 0.42f : 0.16f;
+    UIColor *bg = theme.libraryCardColor;
+    self.backgroundColor = bg;
+    self.contentView.backgroundColor = bg;
+    self.thumbShadowView.backgroundColor = bg;
     self.thumbView.layer.borderColor = theme.borderColor.CGColor;
     self.thumbView.backgroundColor = theme.libraryBackgroundColor;
+    self.titleLabel.backgroundColor = bg;
     self.titleLabel.textColor = theme.textColor;
+    self.subtitleLabel.backgroundColor = bg;
     self.subtitleLabel.textColor = theme.secondaryTextColor;
     self.progressTrack.backgroundColor = theme.progressTrackColor;
     self.progressFill.backgroundColor = theme.accentColor;
+    self.progressLabel.backgroundColor = bg;
     self.progressLabel.textColor = theme.secondaryTextColor;
-
-    UIView *selBg = [[UIView alloc] init];
-    selBg.backgroundColor = theme.libraryChipBackgroundColor;
-    self.selectedBackgroundView = selBg;
+    self.selectedBackgroundView.backgroundColor = theme.libraryChipBackgroundColor;
 }
 
 - (void)prepareForReuse {
     [super prepareForReuse];
     self.representedPath = @"";
-    self.thumbView.image = nil;
     self.progressValue = 0.0;
 }
 
@@ -703,8 +922,6 @@ static UIImage *k93_themeModeIcon(BOOL isDark) {
     CGFloat thumbW = floor(thumbH * (2.0 / 3.0));
     self.thumbShadowView.frame = CGRectMake(16.0, 9.0, thumbW, thumbH);
     self.thumbView.frame = self.thumbShadowView.bounds;
-    self.thumbShadowView.layer.shadowPath =
-        [UIBezierPath bezierPathWithRoundedRect:self.thumbShadowView.bounds cornerRadius:4.5].CGPath;
 
     CGFloat textX = CGRectGetMaxX(self.thumbShadowView.frame) + 14.0;
     CGFloat rightEdge = w - 16.0;
@@ -717,10 +934,10 @@ static UIImage *k93_themeModeIcon(BOOL isDark) {
     self.subtitleLabel.frame = CGRectMake(textX, 35.0, titleW, 18.0);
 
     CGFloat barW = MAX(80.0, rightEdge - textX - 66.0);
-    self.progressTrack.frame = CGRectMake(textX, h - 19.0, barW, 3.5);
+    self.progressTrack.frame = CGRectMake(textX, h - 18.0, barW, 2.0);
     CGFloat clamped = (CGFloat)MAX(0.0, MIN(1.0, self.progressValue));
-    CGFloat fillW = (clamped > 0.0) ? MAX(3.5, barW * clamped) : 0.0;
-    self.progressFill.frame = CGRectMake(0.0, 0.0, MIN(barW, fillW), 3.5);
+    CGFloat fillW = (clamped > 0.0) ? MAX(2.0, floor(barW * clamped)) : 0.0;
+    self.progressFill.frame = CGRectMake(0.0, 0.0, MIN(barW, fillW), 2.0);
 }
 
 @end
@@ -739,6 +956,7 @@ static UIImage *k93_themeModeIcon(BOOL isDark) {
 @property (nonatomic, assign) K93LibraryFilter activeFilter;
 @property (nonatomic, copy) NSString *searchQuery;
 @property (nonatomic, assign) BOOL isGridMode;
+@property (nonatomic, assign) CGFloat lastLayoutWidth;
 @property (nonatomic, strong) K93Theme *currentTheme;
 
 @property (nonatomic, strong) UIView *controlsBar;
@@ -752,6 +970,7 @@ static UIImage *k93_themeModeIcon(BOOL isDark) {
 @property (nonatomic, strong) UITableView *tableView;
 @property (nonatomic, strong) K93ContinueReadingView *tableHeroView;
 @property (nonatomic, strong) UILabel *emptyLabel;
+@property (nonatomic, strong) K93AudioMiniBarView *audioMiniBar;
 
 @property (nonatomic, strong) UIBarButtonItem *layoutToggleItem;
 @property (nonatomic, strong) UIBarButtonItem *rescanItem;
@@ -876,7 +1095,7 @@ static UIImage *k93_themeModeIcon(BOOL isDark) {
     flow.sectionInset = UIEdgeInsetsMake(16.0, 18.0, 26.0, 18.0);
 
     self.collectionView = [[UICollectionView alloc] initWithFrame:CGRectZero collectionViewLayout:flow];
-    self.collectionView.backgroundColor = [UIColor clearColor];
+    self.collectionView.opaque = YES;
     self.collectionView.alwaysBounceVertical = YES;
     self.collectionView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
     self.collectionView.dataSource = self;
@@ -892,7 +1111,7 @@ static UIImage *k93_themeModeIcon(BOOL isDark) {
 
     /* List View (UITableView with Continue Reading tableHeaderView) */
     self.tableView = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
-    self.tableView.backgroundColor = [UIColor clearColor];
+    self.tableView.opaque = YES;
     self.tableView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
     self.tableView.dataSource = self;
     self.tableView.delegate = self;
@@ -919,6 +1138,26 @@ static UIImage *k93_themeModeIcon(BOOL isDark) {
     self.emptyLabel.hidden = YES;
     [self.view addSubview:self.emptyLabel];
 
+    /* 56pt Persistent Bottom Audiobook Mini-Bar */
+    self.audioMiniBar = [[K93AudioMiniBarView alloc] initWithFrame:CGRectZero];
+    self.audioMiniBar.hidden = YES;
+    self.audioMiniBar.onBodyTapped = ^{
+        K93Book *activeBook = [K93AudiobookSession sharedSession].book;
+        if (activeBook) {
+            [weakSelf presentAudiobookSheetForBook:activeBook];
+        }
+    };
+    self.audioMiniBar.onSkipBackTapped = ^{
+        [[K93AudiobookSession sharedSession] skipBackward:15.0];
+    };
+    self.audioMiniBar.onPlayPauseTapped = ^{
+        [[K93AudiobookSession sharedSession] togglePlayPause];
+    };
+    self.audioMiniBar.onCloseTapped = ^{
+        [[K93AudiobookSession sharedSession] closeSession];
+    };
+    [self.view addSubview:self.audioMiniBar];
+
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(handleLibraryChangedNotification:)
                                                  name:K93LibraryDidChangeNotification
@@ -931,8 +1170,17 @@ static UIImage *k93_themeModeIcon(BOOL isDark) {
                                              selector:@selector(handleModuleRegistryChangedNotification:)
                                                  name:K93ModuleRegistryDidChangeNotification
                                                object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(handleAudiobookSessionChanged:)
+                                                 name:K93AudiobookSessionStateDidChangeNotification
+                                               object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(handleAudiobookSessionChanged:)
+                                                 name:K93AudiobookSessionTimeDidChangeNotification
+                                               object:nil];
 
     [self applyTheme:[K93Theme currentGlobalTheme]];
+    [self updateAudioMiniBarVisibilityAndContent];
 
     /* Non-blocking launch: load existing SQLite rows immediately, then scan delta in background */
     [self reloadBooksFromDatabase];
@@ -949,6 +1197,7 @@ static UIImage *k93_themeModeIcon(BOOL isDark) {
     [self rebuildNavigationBarButtons];
     [self rebuildFilterChips];
     [self reloadBooksFromDatabase];
+    [self updateAudioMiniBarVisibilityAndContent];
 }
 
 - (void)viewDidLayoutSubviews {
@@ -982,8 +1231,28 @@ static UIImage *k93_themeModeIcon(BOOL isDark) {
     self.tableView.frame = bodyFrame;
     self.emptyLabel.frame = CGRectInset(bodyFrame, 44.0, 44.0);
 
-    [self updateTableHeroHeaderForWidth:w];
-    [self.collectionView.collectionViewLayout invalidateLayout];
+    BOOL showMiniBar = [K93AudiobookSession sharedSession].hasActiveBook;
+    self.audioMiniBar.hidden = !showMiniBar;
+    self.audioMiniBar.frame = CGRectMake(0.0, h - kK93AudioMiniBarHeight, w, kK93AudioMiniBarHeight);
+    CGFloat bottomInset = showMiniBar ? kK93AudioMiniBarHeight : 0.0;
+    UIEdgeInsets curColInset = self.collectionView.contentInset;
+    if (fabs(curColInset.bottom - bottomInset) > 0.5) {
+        curColInset.bottom = bottomInset;
+        self.collectionView.contentInset = curColInset;
+        self.collectionView.scrollIndicatorInsets = curColInset;
+    }
+    UIEdgeInsets curTblInset = self.tableView.contentInset;
+    if (fabs(curTblInset.bottom - bottomInset) > 0.5) {
+        curTblInset.bottom = bottomInset;
+        self.tableView.contentInset = curTblInset;
+        self.tableView.scrollIndicatorInsets = curTblInset;
+    }
+
+    if (fabs(w - self.lastLayoutWidth) > 0.5) {
+        self.lastLayoutWidth = w;
+        [self updateTableHeroHeaderForWidth:w];
+        [self.collectionView.collectionViewLayout invalidateLayout];
+    }
 }
 
 - (void)rebuildNavigationBarButtons {
@@ -1022,9 +1291,9 @@ static UIImage *k93_themeModeIcon(BOOL isDark) {
         btn.tag = (NSInteger)f;
         [btn setTitle:k93_titleForFilter(f) forState:UIControlStateNormal];
         btn.titleLabel.font = [UIFont fontWithName:@"HelveticaNeue-Medium" size:12.5] ?: [UIFont boldSystemFontOfSize:12.5];
-        btn.layer.cornerRadius = 14.0;
+        btn.layer.cornerRadius = 4.0;
         btn.layer.borderWidth = 1.0 / [UIScreen mainScreen].scale;
-        btn.clipsToBounds = YES;
+        btn.clipsToBounds = NO;
         [btn addTarget:self action:@selector(filterChipTapped:) forControlEvents:UIControlEventTouchUpInside];
         [self.chipsScrollView addSubview:btn];
         [buttons addObject:btn];
@@ -1070,6 +1339,8 @@ static UIImage *k93_themeModeIcon(BOOL isDark) {
     self.view.backgroundColor = self.currentTheme.libraryBackgroundColor;
     self.controlsBar.backgroundColor = self.currentTheme.libraryBackgroundColor;
     self.controlsDivider.backgroundColor = self.currentTheme.borderColor;
+    self.collectionView.backgroundColor = self.currentTheme.libraryBackgroundColor;
+    self.tableView.backgroundColor = self.currentTheme.libraryBackgroundColor;
     self.tableView.separatorColor = self.currentTheme.borderColor;
     self.emptyLabel.textColor = self.currentTheme.secondaryTextColor;
 
@@ -1077,9 +1348,9 @@ static UIImage *k93_themeModeIcon(BOOL isDark) {
     if (self.navigationController) {
         UINavigationBar *bar = self.navigationController.navigationBar;
         bar.barStyle = self.currentTheme.isDark ? UIBarStyleBlack : UIBarStyleDefault;
-        bar.barTintColor = self.currentTheme.libraryCardColor;
+        bar.barTintColor = self.currentTheme.elevatedColor;
         bar.tintColor = self.currentTheme.accentColor;
-        bar.translucent = YES;
+        bar.translucent = NO;
         UIFont *titleFont = [UIFont fontWithName:@"Georgia-Bold" size:18.5] ?: [UIFont boldSystemFontOfSize:18.5];
         bar.titleTextAttributes = @{
             NSForegroundColorAttributeName: self.currentTheme.textColor,
@@ -1095,6 +1366,7 @@ static UIImage *k93_themeModeIcon(BOOL isDark) {
     self.searchBar.keyboardAppearance = self.currentTheme.isDark ? UIKeyboardAppearanceDark : UIKeyboardAppearanceDefault;
     [self styleSearchBarTextField];
 
+    [self.audioMiniBar applyTheme:self.currentTheme];
     [self updateChipAppearance];
     [self updateHeroBannerContent];
     [self.collectionView reloadData];
@@ -1257,6 +1529,31 @@ static UIImage *k93_themeModeIcon(BOOL isDark) {
     });
 }
 
+- (void)handleAudiobookSessionChanged:(NSNotification *)note {
+    (void)note;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self updateAudioMiniBarVisibilityAndContent];
+    });
+}
+
+- (void)updateAudioMiniBarVisibilityAndContent {
+    K93AudiobookSession *session = [K93AudiobookSession sharedSession];
+    BOOL active = session.hasActiveBook;
+    BOOL visibilityChanged = (self.audioMiniBar.hidden == active);
+    if (active) {
+        [self.audioMiniBar configureWithSession:session];
+    }
+    if (visibilityChanged) {
+        [self.view setNeedsLayout];
+    }
+}
+
+- (void)presentAudiobookSheetForBook:(K93Book *)book {
+    if (!book) return;
+    UINavigationController *nav = [K93AudioPlayerViewController modalSheetNavigationControllerForBook:book];
+    [self presentViewController:nav animated:YES completion:nil];
+}
+
 #pragma mark - Async Cover Loading + Typographic Fallback
 
 - (void)loadCoverForBook:(K93Book *)book
@@ -1265,20 +1562,31 @@ static UIImage *k93_themeModeIcon(BOOL isDark) {
            pathValidator:(BOOL (^)(NSString *path))validator {
     if (!book || !imageView) return;
     NSString *targetPath = [book.filePath copy] ?: @"";
-    CGSize genSize = CGSizeMake(round(targetSize.width * 0.5), round(targetSize.height * 0.5));
-    if (genSize.width < 44.0) genSize = targetSize;
+    K93LibraryManager *mgr = [K93LibraryManager sharedManager];
 
-    /* Instant cache hit from typographic cover generator to prevent blank flash */
-    UIImage *cachedGen = [[K93BookCoverGenerator sharedGenerator] cachedCoverImageForBook:book size:genSize];
+    /* Fast path 1: synchronous RAM hit for embedded book cover (zero flash, zero dispatch) */
+    UIImage *cachedEmbedded = [mgr cachedCoverImageForBook:book];
+    if (cachedEmbedded) {
+        imageView.image = cachedEmbedded;
+        return;
+    }
+
+    /* Fast path 2: synchronous RAM hit for exact 1x generated typographic cover */
+    UIImage *cachedGen = [[K93BookCoverGenerator sharedGenerator] cachedCoverImageForBook:book size:targetSize];
     if (cachedGen) {
         imageView.image = cachedGen;
+        if ([mgr isKnownCoverMissForBook:book]) {
+            return;
+        }
+    } else {
+        imageView.image = nil;
     }
 
     __weak typeof(self) weakSelf = self;
     __weak UIImageView *weakImageView = imageView;
-    [[K93LibraryManager sharedManager] coverImageForBook:book
-                                              targetSize:targetSize
-                                              completion:^(UIImage * _Nullable embeddedImg) {
+    [mgr coverImageForBook:book
+                targetSize:targetSize
+                completion:^(UIImage * _Nullable embeddedImg) {
         if (embeddedImg) {
             dispatch_block_t applyEmbedded = ^{
                 UIImageView *iv = weakImageView;
@@ -1294,12 +1602,12 @@ static UIImage *k93_themeModeIcon(BOOL isDark) {
             return;
         }
 
-        /* Coverless book: generate & cache crisp typographic book-spine cover off main thread */
+        /* Coverless book: generate & cache exact-pixel typographic cover off main thread */
         if (cachedGen) return;
         dispatch_queue_t q = weakSelf.coverGenQueue;
         if (!q) return;
         dispatch_async(q, ^{
-            UIImage *generated = [[K93BookCoverGenerator sharedGenerator] coverImageForBook:book size:genSize];
+            UIImage *generated = [[K93BookCoverGenerator sharedGenerator] coverImageForBook:book size:targetSize];
             dispatch_async(dispatch_get_main_queue(), ^{
                 UIImageView *iv = weakImageView;
                 if (iv && validator && validator(targetPath)) {
@@ -1345,7 +1653,8 @@ static UIImage *k93_themeModeIcon(BOOL isDark) {
 
     UIViewController *readerVC = nil;
     if (K93BookFormatIsAudiobook(book.format)) {
-        readerVC = [[K93AudioPlayerViewController alloc] initWithBook:book];
+        [self presentAudiobookSheetForBook:book];
+        return;
     } else if (book.format == K93BookFormatPDF) {
         readerVC = [[K93PDFReaderViewController alloc] initWithBook:book];
     } else if (book.format == K93BookFormatDjVu) {
@@ -1475,6 +1784,10 @@ static UIImage *k93_themeModeIcon(BOOL isDark) {
     [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
     [alert addAction:[UIAlertAction actionWithTitle:@"Reset" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
         (void)a;
+        K93AudiobookSession *session = [K93AudiobookSession sharedSession];
+        if (session.hasActiveBook && [session.book.filePath isEqualToString:book.filePath]) {
+            [session seekToSeconds:0.0 persist:NO];
+        }
         [[K93LibraryManager sharedManager] resetProgressForBook:book];
         [weakSelf reloadBooksFromDatabase];
         if (weakSelf.presentedDetailsVC && weakSelf.presentedDetailsVC.book.bookId == book.bookId) {
@@ -1501,6 +1814,10 @@ static UIImage *k93_themeModeIcon(BOOL isDark) {
     [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
     [alert addAction:[UIAlertAction actionWithTitle:@"Delete" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
         (void)a;
+        K93AudiobookSession *session = [K93AudiobookSession sharedSession];
+        if (session.hasActiveBook && [session.book.filePath isEqualToString:book.filePath]) {
+            [session closeSession];
+        }
         NSError *err = nil;
         [[K93LibraryManager sharedManager] deleteBook:book error:&err];
         [weakSelf reloadBooksFromDatabase];
@@ -1738,15 +2055,14 @@ referenceSizeForHeaderInSection:(NSInteger)section {
     cell.titleLabel.text = book.title.length > 0 ? book.title : book.fileName;
     cell.authorLabel.text = book.author.length > 0 ? book.author : k93_formatFileSize(book.fileSize);
     cell.formatPill.text = K93BookFormatBadgeTitle(book.format);
-    cell.formatPill.backgroundColor = [[K93BookCoverGenerator badgeColorForFormat:book.format] colorWithAlphaComponent:0.94];
+    cell.formatPill.backgroundColor = [K93BookCoverGenerator badgeColorForFormat:book.format];
     cell.progressValue = book.progress;
     cell.percentLabel.text = [NSString stringWithFormat:@"%.0f%%", book.progress * 100.0];
-    cell.coverView.image = nil;
     [cell setNeedsLayout];
 
     __weak K93BookGridCell *weakCell = cell;
     [self loadCoverForBook:book
-                targetSize:CGSizeMake(240.0, 360.0)
+                targetSize:CGSizeMake(168.0, 252.0)
                   intoView:cell.coverView
              pathValidator:^BOOL(NSString *path) {
                  return [weakCell.representedPath isEqualToString:path];
@@ -1803,12 +2119,11 @@ referenceSizeForHeaderInSection:(NSInteger)section {
     cell.formatPill.backgroundColor = [K93BookCoverGenerator badgeColorForFormat:book.format];
     cell.progressValue = book.progress;
     cell.progressLabel.text = [NSString stringWithFormat:@"%.0f%%", book.progress * 100.0];
-    cell.thumbView.image = nil;
     [cell setNeedsLayout];
 
     __weak K93BookListCell *weakCell = cell;
     [self loadCoverForBook:book
-                targetSize:CGSizeMake(96.0, 144.0)
+                targetSize:CGSizeMake(48.0, 72.0)
                   intoView:cell.thumbView
              pathValidator:^BOOL(NSString *path) {
                  return [weakCell.representedPath isEqualToString:path];

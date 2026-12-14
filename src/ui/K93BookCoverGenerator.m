@@ -42,8 +42,15 @@ static NSUInteger k93_stableHash(NSString *str) {
     return h;
 }
 
+static const NSUInteger kK93CoverLRUMaxItems = 16;
+static const NSUInteger kK93CoverLRUMaxBytes = 2800000; /* Strict <= 2.8 MB RAM cap for iPad 2 */
+
 @interface K93BookCoverGenerator ()
-@property (nonatomic, strong) NSCache *cache;
+@property (nonatomic, strong) NSLock *cacheLock;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, UIImage *> *lruImages;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *lruCosts;
+@property (nonatomic, strong) NSMutableArray<NSString *> *lruOrder; /* 0 = LRU, last = MRU */
+@property (nonatomic, assign) NSUInteger currentBytes;
 @property (nonatomic, assign) CGFloat screenScale;
 @end
 
@@ -80,9 +87,11 @@ static NSUInteger k93_stableHash(NSString *str) {
 - (instancetype)init {
     self = [super init];
     if (self) {
-        _cache = [[NSCache alloc] init];
-        _cache.countLimit = 48;
-        _cache.totalCostLimit = 4 * 1024 * 1024; /* Strict 4 MB RAM cap for iPad 2 */
+        _cacheLock = [[NSLock alloc] init];
+        _lruImages = [NSMutableDictionary dictionaryWithCapacity:kK93CoverLRUMaxItems];
+        _lruCosts = [NSMutableDictionary dictionaryWithCapacity:kK93CoverLRUMaxItems];
+        _lruOrder = [NSMutableArray arrayWithCapacity:kK93CoverLRUMaxItems];
+        _currentBytes = 0;
         CGFloat s = [UIScreen mainScreen].scale;
         _screenScale = (s >= 1.0 && s <= 2.0) ? s : 1.0;
         [[NSNotificationCenter defaultCenter] addObserver:self
@@ -97,13 +106,89 @@ static NSUInteger k93_stableHash(NSString *str) {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 
+- (NSUInteger)maxCacheItems {
+    return kK93CoverLRUMaxItems;
+}
+
+- (NSUInteger)maxCacheBytes {
+    return kK93CoverLRUMaxBytes;
+}
+
+- (NSUInteger)cachedItemCount {
+    [self.cacheLock lock];
+    NSUInteger count = self.lruOrder.count;
+    [self.cacheLock unlock];
+    return count;
+}
+
+- (NSUInteger)cachedByteCount {
+    [self.cacheLock lock];
+    NSUInteger bytes = self.currentBytes;
+    [self.cacheLock unlock];
+    return bytes;
+}
+
 - (void)handleMemoryWarning:(NSNotification *)note {
     (void)note;
     [self clearCache];
 }
 
 - (void)clearCache {
-    [self.cache removeAllObjects];
+    [self.cacheLock lock];
+    [self.lruImages removeAllObjects];
+    [self.lruCosts removeAllObjects];
+    [self.lruOrder removeAllObjects];
+    self.currentBytes = 0;
+    [self.cacheLock unlock];
+}
+
+- (nullable UIImage *)lruObjectForKey:(NSString *)key {
+    if (key.length == 0) return nil;
+    [self.cacheLock lock];
+    UIImage *img = self.lruImages[key];
+    if (img) {
+        NSUInteger idx = [self.lruOrder indexOfObject:key];
+        if (idx != NSNotFound && idx + 1 < self.lruOrder.count) {
+            [self.lruOrder removeObjectAtIndex:idx];
+            [self.lruOrder addObject:key];
+        }
+    }
+    [self.cacheLock unlock];
+    return img;
+}
+
+- (void)lruSetObject:(UIImage *)image forKey:(NSString *)key cost:(NSUInteger)cost {
+    if (!image || key.length == 0) return;
+    [self.cacheLock lock];
+
+    NSNumber *existingCost = self.lruCosts[key];
+    if (existingCost) {
+        NSUInteger oldCost = [existingCost unsignedIntegerValue];
+        self.currentBytes = (self.currentBytes >= oldCost) ? (self.currentBytes - oldCost) : 0;
+        [self.lruImages removeObjectForKey:key];
+        [self.lruCosts removeObjectForKey:key];
+        [self.lruOrder removeObject:key];
+    }
+
+    if (cost <= kK93CoverLRUMaxBytes) {
+        while (self.lruOrder.count > 0 &&
+               (self.lruOrder.count >= kK93CoverLRUMaxItems ||
+                self.currentBytes + cost > kK93CoverLRUMaxBytes)) {
+            NSString *evictKey = self.lruOrder[0];
+            NSUInteger evictCost = [self.lruCosts[evictKey] unsignedIntegerValue];
+            self.currentBytes = (self.currentBytes >= evictCost) ? (self.currentBytes - evictCost) : 0;
+            [self.lruImages removeObjectForKey:evictKey];
+            [self.lruCosts removeObjectForKey:evictKey];
+            [self.lruOrder removeObjectAtIndex:0];
+        }
+
+        self.lruImages[key] = image;
+        self.lruCosts[key] = @(cost);
+        [self.lruOrder addObject:key];
+        self.currentBytes += cost;
+    }
+
+    [self.cacheLock unlock];
 }
 
 - (NSString *)cacheKeyForBook:(K93Book *)book size:(CGSize)size {
@@ -118,7 +203,7 @@ static NSUInteger k93_stableHash(NSString *str) {
 - (nullable UIImage *)cachedCoverImageForBook:(K93Book *)book size:(CGSize)size {
     if (!book) return nil;
     NSString *key = [self cacheKeyForBook:book size:size];
-    return [self.cache objectForKey:key];
+    return [self lruObjectForKey:key];
 }
 
 - (UIImage *)coverImageForBook:(K93Book *)book size:(CGSize)size {
@@ -127,7 +212,7 @@ static NSUInteger k93_stableHash(NSString *str) {
     CGSize normSize = CGSizeMake(w, h);
 
     NSString *key = [self cacheKeyForBook:book size:normSize];
-    UIImage *cached = [self.cache objectForKey:key];
+    UIImage *cached = [self lruObjectForKey:key];
     if (cached) {
         return cached;
     }
@@ -358,8 +443,11 @@ static NSUInteger k93_stableHash(NSString *str) {
     UIGraphicsEndImageContext();
 
     if (result) {
-        NSUInteger cost = (NSUInteger)(w * scale * h * scale * 4.0);
-        [self.cache setObject:result forKey:key cost:cost];
+        NSUInteger estCost = (NSUInteger)(ceil(w * scale) * ceil(h * scale) * 4.0);
+        CGImageRef cgImg = result.CGImage;
+        NSUInteger cgCost = cgImg ? (NSUInteger)(CGImageGetBytesPerRow(cgImg) * CGImageGetHeight(cgImg)) : 0;
+        NSUInteger cost = MAX(estCost, cgCost);
+        [self lruSetObject:result forKey:key cost:cost];
     }
     return result ?: [[UIImage alloc] init];
 }

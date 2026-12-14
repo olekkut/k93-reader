@@ -2,8 +2,8 @@
 # Target: Apple iPad 2 (iPad2,4, armv7, iOS 8.4.1)
 
 SDK           ?= $(HOME)/ios-toolchain/sdks/iPhoneOS9.3.sdk
-DARWIN_TOOLS  ?= $(HOME)/ios-toolchain/darwin-tools/linux/iphone
-LEGACY_KIT    ?= $(HOME)/ios-toolchain/ldid
+DARWIN_TOOLS  ?= $(HOME)/ios-toolchain/sdks/darwin-tools/linux/iphone
+LEGACY_KIT    ?= $(HOME)/ios-toolchain/Legacy-iOS-Kit/bin/linux/x86_64
 LDID          ?= LD_LIBRARY_PATH=$(LEGACY_KIT)/lib $(LEGACY_KIT)/ldid
 MBEDTLS_DIR   ?= $(HOME)/ios-toolchain/libs/mbedtls
 DJVU_DIR      ?= $(HOME)/ios-toolchain/libs/djvulibre-armv7
@@ -47,6 +47,7 @@ FRAMEWORKS    := -framework Foundation \
                  -framework QuartzCore \
                  -framework MobileCoreServices \
                  -framework CFNetwork \
+                 -framework Security \
                  -framework AVFoundation \
                  -framework CoreMedia \
                  -framework MediaPlayer
@@ -55,7 +56,7 @@ LIBS          := -lobjc -lsqlite3 -lz
 
 ifeq ($(HAVE_MBEDTLS),1)
   COMMON_CFLAGS += -DHAVE_MBEDTLS=1 -I$(MBEDTLS_DIR)/include
-  LIBS          += -L$(MBEDTLS_DIR)/lib -lmbedtls -lmbedx509 -lmbedcrypto -framework Security
+  LIBS          += -L$(MBEDTLS_DIR)/lib -lmbedtls -lmbedx509 -lmbedcrypto
 else
   COMMON_CFLAGS += -DHAVE_MBEDTLS=0
 endif
@@ -82,8 +83,8 @@ APP_NAME      := K93Reader
 APP_BUNDLE    := $(BUILD_DIR)/$(APP_NAME).app
 APP_BIN       := $(APP_BUNDLE)/$(APP_NAME)
 DEB_STAGE     := $(BUILD_DIR)/deb-stage
-DEB_OUT_DIR   ?= $(CURDIR)/dist
-DEB_VERSION   := 0.4.0
+DEB_OUT_DIR   ?= build/out
+DEB_VERSION   := 0.5.0
 DEB_PKG       := org.olekkut.k93reader
 DEB_OUT       := $(DEB_OUT_DIR)/$(DEB_PKG)_$(DEB_VERSION)_iphoneos-arm.deb
 
@@ -99,6 +100,10 @@ APP_OBJS      := $(APP_M_OBJS) $(APP_C_OBJS) $(MINIZ_OBJ)
 
 APP_ICONS     := $(wildcard resources/Icon-*.png)
 BUNDLE_ICONS  := $(patsubst resources/%,$(APP_BUNDLE)/%,$(APP_ICONS))
+APP_FONTS     := $(wildcard resources/fonts/*.ttf)
+BUNDLE_FONTS  := $(patsubst resources/fonts/%,$(APP_BUNDLE)/fonts/%,$(APP_FONTS))
+APP_FONT_LICS := $(wildcard resources/fonts/OFL-*.txt)
+BUNDLE_FONT_LICS := $(patsubst resources/fonts/%,$(APP_BUNDLE)/fonts/%,$(APP_FONT_LICS))
 BUNDLE_PLIST  := $(APP_BUNDLE)/Info.plist
 
 .PHONY: all smoke app deb clean check-sdk
@@ -138,7 +143,7 @@ $(OBJ_DIR)/%.o: %.c
 	$(FLOCK) $(CC) $(C_CFLAGS) $(INCLUDES) -c -o $@ $<
 
 # --- Gate 1 App Bundle ---
-app: check-sdk $(APP_BIN) $(BUNDLE_PLIST) $(BUNDLE_ICONS)
+app: check-sdk $(APP_BIN) $(BUNDLE_PLIST) $(BUNDLE_ICONS) $(BUNDLE_FONTS) $(BUNDLE_FONT_LICS)
 	@chmod 0755 $(APP_BIN)
 
 $(APP_BIN): $(APP_OBJS)
@@ -156,6 +161,14 @@ $(APP_BUNDLE)/%.png: resources/%.png
 	@mkdir -p $(APP_BUNDLE)
 	cp -f $< $@
 
+$(APP_BUNDLE)/fonts/%.ttf: resources/fonts/%.ttf
+	@mkdir -p $(APP_BUNDLE)/fonts
+	cp -f $< $@
+
+$(APP_BUNDLE)/fonts/%.txt: resources/fonts/%.txt
+	@mkdir -p $(APP_BUNDLE)/fonts
+	cp -f $< $@
+
 # --- Gate 2 Debian Package (.deb for iOS 8.4.1 dpkg) ---
 deb: app
 	@test -f packaging/DEBIAN/control || (echo "ERROR: packaging/DEBIAN/control missing"; exit 1)
@@ -170,6 +183,10 @@ deb: app
 	@cp -a $(APP_BUNDLE) $(DEB_STAGE)/Applications/
 	@chmod 0755 $(DEB_STAGE)/Applications $(DEB_STAGE)/Applications/$(APP_NAME).app
 	@chmod 0644 $(DEB_STAGE)/Applications/$(APP_NAME).app/Info.plist $(DEB_STAGE)/Applications/$(APP_NAME).app/Icon-*.png
+	@if [ -d "$(DEB_STAGE)/Applications/$(APP_NAME).app/fonts" ]; then \
+		chmod 0755 "$(DEB_STAGE)/Applications/$(APP_NAME).app/fonts"; \
+		chmod 0644 "$(DEB_STAGE)/Applications/$(APP_NAME).app/fonts/"*; \
+	fi
 	@chmod 0755 $(DEB_STAGE)/Applications/$(APP_NAME).app/$(APP_NAME)
 	fakeroot dpkg-deb -Zgzip -b $(DEB_STAGE) $(DEB_OUT)
 	@ls -lh $(DEB_OUT)

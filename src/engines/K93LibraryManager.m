@@ -700,6 +700,18 @@ static UIImage *K93DownsampleImageData(NSData *data, CGSize maxSize) {
     return img;
 }
 
+- (UIImage *)cachedCoverImageForBook:(K93Book *)book {
+    if (book == nil || book.filePath.length == 0) return nil;
+    return [self.coverCache objectForKey:book.filePath];
+}
+
+- (BOOL)isKnownCoverMissForBook:(K93Book *)book {
+    if (book == nil || book.filePath.length == 0) return YES;
+    @synchronized(self.coverMissPaths) {
+        return [self.coverMissPaths containsObject:book.filePath];
+    }
+}
+
 - (void)coverImageForBook:(K93Book *)book
                targetSize:(CGSize)targetSize
                completion:(void (^)(UIImage *image))completion {

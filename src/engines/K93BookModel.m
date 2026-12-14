@@ -1,5 +1,6 @@
 #import "K93BookModel.h"
 #import <math.h>
+#import <time.h>
 
 K93BookFormat K93BookFormatFromPath(NSString *path) {
     if (path.length == 0) {
@@ -106,7 +107,42 @@ NSString *K93FormatDurationSeconds(double seconds) {
     return [NSString stringWithFormat:@"%ld:%02ld", (long)mins, (long)secs];
 }
 
+NSString *K93FormatISODate(double epochSeconds) {
+    time_t ts = (epochSeconds > 1.0 && !isnan(epochSeconds) && !isinf(epochSeconds))
+        ? (time_t)llround(epochSeconds)
+        : time(NULL);
+    struct tm utc;
+    memset(&utc, 0, sizeof(utc));
+    gmtime_r(&ts, &utc);
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%04d-%02d-%02d",
+             utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday);
+    return [NSString stringWithUTF8String:buf] ?: @"1970-01-01";
+}
+
+NSString *K93FormatISOTimestamp(double epochSeconds) {
+    time_t ts = (epochSeconds > 1.0 && !isnan(epochSeconds) && !isinf(epochSeconds))
+        ? (time_t)llround(epochSeconds)
+        : time(NULL);
+    struct tm utc;
+    memset(&utc, 0, sizeof(utc));
+    gmtime_r(&ts, &utc);
+    char buf[40];
+    snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02dZ",
+             utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday,
+             utc.tm_hour, utc.tm_min, utc.tm_sec);
+    return [NSString stringWithUTF8String:buf] ?: @"1970-01-01T00:00:00Z";
+}
+
 @implementation K93Book
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _playbackRate = 1.0;
+    }
+    return self;
+}
 
 - (id)copyWithZone:(NSZone *)zone {
     K93Book *c = [[[self class] allocWithZone:zone] init];
@@ -128,6 +164,7 @@ NSString *K93FormatDurationSeconds(double seconds) {
     c.progress = self.progress;
     c.durationSeconds = self.durationSeconds;
     c.lastPositionSeconds = self.lastPositionSeconds;
+    c.playbackRate = self.playbackRate;
     c.lastOpened = self.lastOpened;
     c.addedAt = self.addedAt;
     return c;
@@ -141,6 +178,14 @@ NSString *K93FormatDurationSeconds(double seconds) {
 
 @implementation K93Bookmark
 
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _timestampSeconds = -1.0;
+    }
+    return self;
+}
+
 - (id)copyWithZone:(NSZone *)zone {
     K93Bookmark *c = [[[self class] allocWithZone:zone] init];
     c.bookmarkId = self.bookmarkId;
@@ -148,9 +193,77 @@ NSString *K93FormatDurationSeconds(double seconds) {
     c.pageIndex = self.pageIndex;
     c.chapterIndex = self.chapterIndex;
     c.charOffset = self.charOffset;
+    c.timestampSeconds = self.timestampSeconds;
     c.label = self.label;
     c.excerpt = self.excerpt;
     c.createdAt = self.createdAt;
+    return c;
+}
+
+@end
+
+@implementation K93AudioNote
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _chapterTitle = @"";
+        _note = @"";
+    }
+    return self;
+}
+
+- (id)copyWithZone:(NSZone *)zone {
+    K93AudioNote *c = [[[self class] allocWithZone:zone] init];
+    c.noteId = self.noteId;
+    c.bookId = self.bookId;
+    c.timestampSeconds = self.timestampSeconds;
+    c.chapterIndex = self.chapterIndex;
+    c.chapterTitle = self.chapterTitle;
+    c.note = self.note;
+    c.createdAt = self.createdAt;
+    return c;
+}
+
+@end
+
+@implementation K93ExportableNote
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _bookTitle = @"";
+        _bookAuthor = @"";
+        _bookFormat = @"";
+        _quoteText = @"";
+        _noteText = @"";
+        _location = @"";
+        _colorHex = @"";
+        _timestampSeconds = -1.0;
+        _createdISODate = @"";
+        _createdISOTimestamp = @"";
+    }
+    return self;
+}
+
+- (id)copyWithZone:(NSZone *)zone {
+    K93ExportableNote *c = [[[self class] allocWithZone:zone] init];
+    c.kind = self.kind;
+    c.recordId = self.recordId;
+    c.bookId = self.bookId;
+    c.bookTitle = self.bookTitle;
+    c.bookAuthor = self.bookAuthor;
+    c.bookFormat = self.bookFormat;
+    c.quoteText = self.quoteText;
+    c.noteText = self.noteText;
+    c.location = self.location;
+    c.colorHex = self.colorHex;
+    c.pageIndex = self.pageIndex;
+    c.chapterIndex = self.chapterIndex;
+    c.timestampSeconds = self.timestampSeconds;
+    c.createdAt = self.createdAt;
+    c.createdISODate = self.createdISODate;
+    c.createdISOTimestamp = self.createdISOTimestamp;
     return c;
 }
 
@@ -189,16 +302,18 @@ NSString *K93FormatDurationSeconds(double seconds) {
     K93BookSettings *s = [[K93BookSettings alloc] init];
     s.bookId = bookId;
     s.themeMode = K93ThemeModeDay;
-    s.fontFamily = @"Georgia";
+    s.fontFamily = @"Literata";
     s.fontSize = 19.0;
     s.lineHeight = 1.45;
-    s.marginHorizontal = 44.0;
+    s.marginHorizontal = 72.0;
     s.marginVertical = 36.0;
-    s.textAlignment = K93TextAlignmentJustified;
+    s.textAlignment = K93TextAlignmentLeft;
     s.pdfCropMode = K93PDFCropModeAutoCrop;
     s.readingDirection = K93ReadingDirectionLTR;
+    s.columnMode = K93ColumnModeAuto;
     s.twoPageSpread = NO;
     s.showFooter = YES;
+    s.rememberPerBook = NO;
     return s;
 }
 
@@ -214,8 +329,10 @@ NSString *K93FormatDurationSeconds(double seconds) {
     c.textAlignment = self.textAlignment;
     c.pdfCropMode = self.pdfCropMode;
     c.readingDirection = self.readingDirection;
+    c.columnMode = self.columnMode;
     c.twoPageSpread = self.twoPageSpread;
     c.showFooter = self.showFooter;
+    c.rememberPerBook = self.rememberPerBook;
     return c;
 }
 

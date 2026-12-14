@@ -3,6 +3,12 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+typedef NS_ENUM(NSInteger, K93FooterDisplayMode) {
+    K93FooterDisplayModeFull    = 0, /* 2px chapter-tick track + 11pt tabular metadata row */
+    K93FooterDisplayModeBarOnly = 1, /* 2px chapter-tick track only */
+    K93FooterDisplayModeHidden  = 2  /* hidden (tap bottom 24pt band to restore Full) */
+};
+
 @class K93ReaderChrome;
 
 @protocol K93ReaderChromeDelegate <NSObject>
@@ -27,6 +33,9 @@ NS_ASSUME_NONNULL_BEGIN
 
 /* v0.4.0 optional callbacks */
 - (void)readerChromeDidTapDictionary:(K93ReaderChrome *)chrome;
+
+/* v0.5.0 optional callbacks */
+- (void)readerChrome:(K93ReaderChrome *)chrome didChangeFooterDisplayMode:(K93FooterDisplayMode)mode;
 @end
 
 @interface K93ReaderChrome : NSObject <UIGestureRecognizerDelegate>
@@ -34,6 +43,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, weak, nullable) id<K93ReaderChromeDelegate> delegate;
 @property (nonatomic, assign, readonly, getter=isHUDVisible) BOOL hudVisible;
 @property (nonatomic, assign) BOOL footerVisible;
+@property (nonatomic, assign) K93FooterDisplayMode footerDisplayMode;
 @property (nonatomic, assign) BOOL showProgressBar;
 @property (nonatomic, assign) BOOL rightToLeft;
 @property (nonatomic, assign) BOOL showHighlightButton;
@@ -49,6 +59,11 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, strong, readonly, nullable) UIButton *settingsButton;
 @property (nonatomic, strong, readonly, nullable) UIButton *syncButton;
 @property (nonatomic, strong, readonly, nullable) UIButton *dictionaryButton;
+
+/* v0.5.0 chapter-tick footer state */
+@property (nonatomic, copy, readonly) NSArray<NSNumber *> *chapterTickPositions;
+@property (nonatomic, assign, readonly) CGFloat footerColumnInset;
+@property (nonatomic, assign, readonly) CGFloat footerColumnWidth;
 
 /* Attach chrome subviews and tap/swipe/left-edge-brightness gesture recognizers to hostView. */
 - (void)attachToView:(UIView *)hostView;
@@ -67,10 +82,26 @@ NS_ASSUME_NONNULL_BEGIN
           isApproximate:(BOOL)approximate
            chapterTitle:(nullable NSString *)chapterTitle;
 
+/*
+ * Set Level-1 TOC chapter tick fractions in 0.0..1.0 for the fixed-width 24pt chapter-tick footer.
+ * Passed ticks (tick_x < filled) automatically invert to the active theme canvas color.
+ */
+- (void)setChapterTickPositions:(nullable NSArray<NSNumber *> *)fractions;
+
+/*
+ * Align the footer progress track and tabular metadata strictly to the active text column
+ * (e.g., inset=72, width=624 in Portrait, or inset=56, width=912 in Landscape 2-col).
+ * Pass width <= 0 to restore responsive defaults (624pt Portrait / 912pt Landscape).
+ */
+- (void)setFooterColumnHorizontalInset:(CGFloat)inset width:(CGFloat)width;
+
+/* Cycles footer display mode: Full -> Bar Only -> Hidden -> Full. */
+- (void)cycleFooterDisplayMode;
+
 - (void)setHUDVisible:(BOOL)visible animated:(BOOL)animated;
 - (void)toggleHUDAnimated:(BOOL)animated;
 
-/* Anchor rect of the top-right Aa button in hostView coordinates (for floating K93SettingsPanel). */
+/* Anchor rect of the top-right Aa button in hostView coordinates (for K93SettingsPanel popover). */
 - (CGRect)settingsButtonRectInHostView;
 
 /* Show a brief translucent status toast pill (e.g., "Bookmark added", "Synced 42%"). */

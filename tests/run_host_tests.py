@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """
-Host x86_64 Unit Test Suite for K93Reader v0.4.0 (Gate 2 Verification).
+Host x86_64 Unit Test Suite for K93Reader v0.5.0 (Gate 2 Verification).
 
 Compiles and runs all portable C modules under `-std=c99 -Wall -Wextra -Werror`
 (serialized with `flock /tmp/k93-reader-build.lock`), tests synthetic fixtures for
 every format (FB2, FB2.ZIP, MOBI PalmDOC + HuffCDIC + DRM, RTF Win1251 + 2.5MB \\pict,
-HTML, DOCX, TextEncoding, EPUB, CBZ, partialMD5, multipart, SQLite3 v0/v1/v2->v3,
-Mozilla Root CA bundle integrity), enforces the Anti-Slop Unicode Gate across
-src/{ui,net,app,core}, and automatically exercises any real test books present in
-an optional `K93_REAL_BOOKS_DIR` (read-only, never copied).
+HTML, DOCX, TextEncoding, EPUB, CBZ, partialMD5, multipart, SQLite3 v0/v1/v2/v3->v4,
+Mozilla Root CA bundle integrity, K93CenterHTML size/zero-CDN, Center security/exports),
+enforces all v0.5.0 automated gates (Anti-Slop Unicode, Zero-Blur UIVisualEffectView,
+Static non-fvar OFL Fonts, Privacy, CATiledLayer teardown safety), and automatically
+exercises any real test books present in `$K93_REAL_BOOKS_DIR (optional)`
+(read-only, never copied).
 """
 
 import base64
@@ -17,6 +19,7 @@ import os
 import re
 import shutil
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
@@ -24,9 +27,9 @@ from pathlib import Path
 
 HOME = Path.home()
 REPO = Path(__file__).resolve().parent.parent
-SAMPLES = Path(os.environ.get("K93_SAMPLES_DIR", str(REPO / "build" / "sample-books")))
-REAL_BOOKS = Path(os.environ.get("K93_REAL_BOOKS_DIR", "/nonexistent-optional-real-books"))
-DJVU_HOST = Path(os.environ.get("K93_DJVU_HOST_DIR", str(HOME / "ios-toolchain" / "libs" / "djvulibre-host")))
+SAMPLES = Path(os.environ.get("K93_SAMPLES_DIR", str(ROOT / "build/sample-books")))
+REAL_BOOKS = Path(os.environ.get("K93_REAL_BOOKS_DIR", str(ROOT / "build/corpus")))
+DJVU_HOST = Path(os.environ.get("K93_DJVU_HOST_DIR", str(HOME / "local-private/tools/djvulibre-host")))
 BUILD_LOCK = "/tmp/k93-reader-build.lock"
 
 ANTI_SLOP_DIRS = ("src/ui", "src/net", "src/app", "src/core")
@@ -142,7 +145,7 @@ def verify_sqlite_schema_py(db_path: Path, label: str = "fresh"):
     conn = sqlite3.connect(str(db_path))
     cur = conn.cursor()
     user_ver = cur.execute("PRAGMA user_version").fetchone()[0]
-    assert user_ver == 3, f"Expected PRAGMA user_version == 3, got {user_ver}"
+    assert user_ver == 4, f"Expected PRAGMA user_version == 4, got {user_ver}"
 
     tables = {
         row[0]
@@ -152,6 +155,7 @@ def verify_sqlite_schema_py(db_path: Path, label: str = "fresh"):
     }
     print(f"SQLite schema v{user_ver} ({label}) tables: {sorted(tables)}")
     expected_tables = {
+        "audio_notes",
         "book_settings",
         "bookmarks",
         "books",
@@ -163,8 +167,14 @@ def verify_sqlite_schema_py(db_path: Path, label: str = "fresh"):
     assert expected_tables.issubset(tables), f"Missing tables: {expected_tables - tables}"
 
     book_cols = {row[1] for row in cur.execute("PRAGMA table_info(books)").fetchall()}
-    for required_col in ("duration_sec", "last_position_sec"):
+    for required_col in ("duration_sec", "last_position_sec", "playback_rate"):
         assert required_col in book_cols, f"Missing column books.{required_col} in {label}"
+
+    bm_cols = {row[1] for row in cur.execute("PRAGMA table_info(bookmarks)").fetchall()}
+    assert "timestamp_sec" in bm_cols, f"Missing column bookmarks.timestamp_sec in {label}"
+
+    st_cols = {row[1] for row in cur.execute("PRAGMA table_info(book_settings)").fetchall()}
+    assert "column_mode" in st_cols, f"Missing column book_settings.column_mode in {label}"
 
     dict_cols = {row[1] for row in cur.execute("PRAGMA table_info(dictionary_cache)").fetchall()}
     expected_dict_cols = {"word", "lang", "phonetic", "definitions_json", "source", "updated_at"}
@@ -177,7 +187,7 @@ def verify_sqlite_schema_py(db_path: Path, label: str = "fresh"):
     conn.close()
     print(
         f"PASS: sqlite3 schema inspection ({label}: v{user_ver}, {len(tables)} tables, "
-        f"audiobook cols + dictionary_cache present, integrity=ok)"
+        f"v4 playback_rate + audio_notes + column_mode + dictionary_cache present, integrity=ok)"
     )
 
 
@@ -268,6 +278,232 @@ def verify_anti_slop_gate(repo_root: Path = REPO) -> int:
     return files_scanned
 
 
+def verify_zero_blur_gate(repo_root: Path = REPO) -> int:
+    blur_re = re.compile(r"\b(?:UIVisualEffectView|UIBlurEffect|UIBlurEffectStyle)\b")
+    violations = []
+    files_scanned = 0
+    ui_dir = repo_root / "src/ui"
+    if ui_dir.is_dir():
+        for path in sorted(ui_dir.rglob("*")):
+            if not path.is_file() or path.suffix.lower() not in ANTI_SLOP_EXTS:
+                continue
+            files_scanned += 1
+            text = path.read_text(encoding="utf-8")
+            rel_path = path.relative_to(repo_root)
+            for lineno, line in enumerate(text.splitlines(), 1):
+                m = blur_re.search(line)
+                if m:
+                    violations.append(
+                        f"{rel_path}:{lineno}: forbidden blur symbol {m.group(0)!r} in {line.strip()[:120]}"
+                    )
+
+    if violations:
+        print(
+            f"FAIL: Zero-Blur Gate found {len(violations)} UIVisualEffectView/UIBlurEffect occurrence(s) "
+            f"across {files_scanned} files in src/ui/:",
+            file=sys.stderr,
+        )
+        for v in violations:
+            print(f"  {v}", file=sys.stderr)
+        sys.exit(1)
+
+    print(f"PASS: Zero-Blur Gate (0 UIVisualEffectView/UIBlurEffect uses across {files_scanned} files in src/ui/)")
+    return files_scanned
+
+
+def verify_tiled_layer_safety_gate(repo_root: Path = REPO) -> int:
+    bad_re = re.compile(r"(?:tiledLayer|self\.tiledLayer|layer)\.contents\s*=\s*nil\b")
+    violations = []
+    targets = [
+        repo_root / "src/ui/K93TiledPDFView.h",
+        repo_root / "src/ui/K93TiledPDFView.m",
+        repo_root / "src/ui/K93TiledDjVuView.h",
+        repo_root / "src/ui/K93TiledDjVuView.m",
+    ]
+    scanned = 0
+    for path in targets:
+        if not path.is_file():
+            continue
+        scanned += 1
+        rel_path = path.relative_to(repo_root)
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            stripped = line.strip()
+            if stripped.startswith("//") or stripped.startswith("*"):
+                continue
+            if bad_re.search(line):
+                violations.append(f"{rel_path}:{lineno}: unsafe tiledLayer.contents = nil mutation: {stripped[:120]}")
+
+    if violations:
+        print(f"FAIL: CATiledLayer Safety Gate found {len(violations)} violation(s):", file=sys.stderr)
+        for v in violations:
+            print(f"  {v}", file=sys.stderr)
+        sys.exit(1)
+
+    print(f"PASS: CATiledLayer Teardown Safety Gate (0 tiledLayer.contents=nil mutations across {scanned} files)")
+    return scanned
+
+
+def verify_static_font_gate(repo_root: Path = REPO) -> int:
+    fonts_dir = repo_root / "resources/fonts"
+    if not fonts_dir.is_dir():
+        print(f"FAIL: Static Font Gate: missing directory {fonts_dir}", file=sys.stderr)
+        sys.exit(1)
+
+    ttf_files = sorted(fonts_dir.glob("*.ttf"))
+    if len(ttf_files) < 8:
+        print(
+            f"FAIL: Static Font Gate: expected >= 8 static TTF files in {fonts_dir}, found {len(ttf_files)}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    license_files = [
+        p for p in fonts_dir.iterdir()
+        if p.is_file() and ("license" in p.name.lower() or "ofl" in p.name.lower())
+    ]
+    if not license_files:
+        print(f"FAIL: Static Font Gate: missing OFL/LICENSE file in {fonts_dir}", file=sys.stderr)
+        sys.exit(1)
+
+    total_bytes = 0
+    has_literata = 0
+    has_atkinson = 0
+    for ttf in ttf_files:
+        data = ttf.read_bytes()
+        total_bytes += len(data)
+        if len(data) < 12:
+            print(f"FAIL: Static Font Gate: {ttf.name} too small ({len(data)} B)", file=sys.stderr)
+            sys.exit(1)
+        sfnt_ver, num_tables = struct.unpack(">4sH", data[:6])
+        if sfnt_ver not in (b"\x00\x01\x00\x00", b"true"):
+            print(
+                f"FAIL: Static Font Gate: {ttf.name} invalid TTF SFNT header {sfnt_ver!r}",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        if len(data) < 12 + num_tables * 16:
+            print(f"FAIL: Static Font Gate: {ttf.name} truncated SFNT table directory", file=sys.stderr)
+            sys.exit(1)
+        tags = set()
+        for i in range(num_tables):
+            off = 12 + i * 16
+            tag = data[off : off + 4].decode("latin1")
+            tags.add(tag)
+        if "fvar" in tags:
+            print(
+                f"FAIL: Static Font Gate: {ttf.name} is a VARIABLE font (contains 'fvar' SFNT table)!",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        for req_tag in ("cmap", "glyf", "head", "hhea", "hmtx", "loca", "maxp", "name"):
+            if req_tag not in tags:
+                print(
+                    f"FAIL: Static Font Gate: {ttf.name} missing required TrueType table '{req_tag}'",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+        lname = ttf.name.lower()
+        if "literata" in lname:
+            has_literata += 1
+        if "atkinson" in lname:
+            has_atkinson += 1
+
+    max_budget = 2 * 1024 * 1024  # 2.0 MiB max total static TTF budget
+    if total_bytes > max_budget:
+        print(
+            f"FAIL: Static Font Gate: total TTF size {total_bytes} B exceeds budget {max_budget} B",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    if has_literata < 4 or has_atkinson < 4:
+        print(
+            f"FAIL: Static Font Gate: need 4 Literata + 4 Atkinson weights "
+            f"(found literata={has_literata}, atkinson={has_atkinson})",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    print(
+        f"PASS: Static Font Gate ({len(ttf_files)} valid non-fvar TTFs: "
+        f"literata={has_literata}, atkinson={has_atkinson}, total={total_bytes / 1024.0:.1f} KB, "
+        f"{len(license_files)} license file(s))"
+    )
+    return len(ttf_files)
+
+
+def verify_privacy_gate(repo_root: Path = REPO) -> int:
+    violations = []
+
+    # 1. Verify no PHASE6_V*BRIEF.md is tracked or staged, and no PHASE6_*BRIEF.md is newly staged
+    tracked = run_cmd(["git", "-C", str(repo_root), "ls-files"]).stdout.splitlines()
+    staged = run_cmd(["git", "-C", str(repo_root), "diff", "--cached", "--name-only"]).stdout.splitlines()
+    for fname in tracked:
+        if re.search(r"PHASE6_V\d+.*BRIEF\.md$", fname):
+            violations.append(f"git tracked brief file forbidden: {fname}")
+    for fname in staged:
+        if re.search(r"PHASE6_.*BRIEF\.md$", fname):
+            violations.append(f"git staged brief file forbidden: {fname}")
+
+    # 2. Collect real-book filenames (read-only) to verify zero leakage into src/ or tests/
+    generic_names = {"index.html", "readme.md", "license.txt"}
+    forbidden_book_names = []
+    if REAL_BOOKS.is_dir():
+        for p in REAL_BOOKS.iterdir():
+            if p.is_file() and len(p.name) >= 12 and p.name.lower() not in generic_names:
+                forbidden_book_names.append(p.name)
+
+    # 3. Scan src/ and tests/ for private paths or copyrighted book filenames
+    files_scanned = 0
+    user_home_str = str(HOME)
+    for rel_root in ("src", "tests"):
+        base = repo_root / rel_root
+        if not base.is_dir():
+            continue
+        for path in sorted(base.rglob("*")):
+            if not path.is_file() or path.suffix.lower() not in {".h", ".m", ".c", ".mm", ".py"}:
+                continue
+            files_scanned += 1
+            text = path.read_text(encoding="utf-8", errors="replace")
+            rel_path = path.relative_to(repo_root)
+            for lineno, line in enumerate(text.splitlines(), 1):
+                if user_home_str in line:
+                    violations.append(f"{rel_path}:{lineno}: private home path leaked")
+                if rel_root == "src" and "local-private" in line:
+                    violations.append(f"{rel_path}:{lineno}: private directory reference in src/")
+                for bname in forbidden_book_names:
+                    if bname in line:
+                        violations.append(f"{rel_path}:{lineno}: private real-book filename leaked")
+
+    if violations:
+        print(f"FAIL: Privacy Gate found {len(violations)} violation(s):", file=sys.stderr)
+        for v in violations:
+            print(f"  {v}", file=sys.stderr)
+        sys.exit(1)
+
+    print(
+        f"PASS: Privacy Gate (0 tracked briefs, 0 private paths/filenames across {files_scanned} files in src/ & tests/)"
+    )
+    return files_scanned
+
+
+def verify_center_html_gate(repo_root: Path = REPO, tmp_dir: Path | None = None) -> None:
+    cleanup_dir = None
+    if tmp_dir is None:
+        cleanup_dir = Path(tempfile.mkdtemp(prefix="k93-html-gate-"))
+        tmp_dir = cleanup_dir
+    try:
+        html_bin = tmp_dir / "test_center_html"
+        compile_c(
+            html_bin,
+            [repo_root / "tests/test_center_html.c", repo_root / "src/net/K93CenterHTML.c"],
+            [repo_root / "src/net"],
+        )
+        print(run_cmd([str(html_bin)]).stdout.strip())
+    finally:
+        if cleanup_dir is not None:
+            shutil.rmtree(cleanup_dir, ignore_errors=True)
+
+
 def discover_real_books() -> dict[str, list[Path]]:
     found: dict[str, list[Path]] = {
         "pdf": [], "djvu": [], "fb2": [], "epub": [],
@@ -293,6 +529,15 @@ def discover_real_books() -> dict[str, list[Path]]:
 def main():
     if "--anti-slop-only" in sys.argv[1:]:
         verify_anti_slop_gate(REPO)
+        return
+    if "--gates-only" in sys.argv[1:]:
+        verify_anti_slop_gate(REPO)
+        verify_zero_blur_gate(REPO)
+        verify_tiled_layer_safety_gate(REPO)
+        verify_static_font_gate(REPO)
+        verify_privacy_gate(REPO)
+        verify_center_html_gate(REPO)
+        print("=== ALL STATIC GATES PASSED (6/6) ===")
         return
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="k93-host-tests-"))
@@ -370,7 +615,7 @@ def main():
         print(run_cmd([str(epub_bin), str(SAMPLES / "sample-guide.epub")]).stdout.strip())
         suites_passed += 1
 
-        # 5. SQLite3 schema & migrations (v0->v3, v1->v3, v2->v3 + dictionary_cache + audiobook cols)
+        # 5. SQLite3 schema & migrations (v0/v1/v2/v3->v4 + PRAGMA cache_size=-1024 + hot backup/integrity)
         sqlite_lib = "/usr/lib/x86_64-linux-gnu/libsqlite3.so.0"
         if not os.path.exists(sqlite_lib):
             raise FileNotFoundError(f"Missing {sqlite_lib}")
@@ -384,10 +629,23 @@ def main():
         test_db_fresh = tmp_dir / "test_library_fresh.sqlite"
         test_db_v1 = tmp_dir / "test_library_v1_upgrade.sqlite"
         test_db_v2 = tmp_dir / "test_library_v2_upgrade.sqlite"
-        print(run_cmd([str(sql_bin), str(test_db_fresh), str(test_db_v1), str(test_db_v2)]).stdout.strip())
-        verify_sqlite_schema_py(test_db_fresh, "v0->v3")
-        verify_sqlite_schema_py(test_db_v1, "v1->v3")
-        verify_sqlite_schema_py(test_db_v2, "v2->v3")
+        test_db_v3 = tmp_dir / "test_library_v3_upgrade.sqlite"
+        test_db_backup = tmp_dir / "test_library_hot_backup.sqlite"
+        test_db_corrupt = tmp_dir / "test_library_corrupt.sqlite"
+        print(run_cmd([
+            str(sql_bin),
+            str(test_db_fresh),
+            str(test_db_v1),
+            str(test_db_v2),
+            str(test_db_v3),
+            str(test_db_backup),
+            str(test_db_corrupt),
+        ]).stdout.strip())
+        verify_sqlite_schema_py(test_db_fresh, "v0->v4")
+        verify_sqlite_schema_py(test_db_v1, "v1->v4")
+        verify_sqlite_schema_py(test_db_v2, "v2->v4")
+        verify_sqlite_schema_py(test_db_v3, "v3->v4")
+        verify_sqlite_schema_py(test_db_backup, "hot-backup")
         suites_passed += 1
 
         # 6. K93TextEncodingCore (UTF-8/16, Win1251, KOI8-R, Win1250, XML/HTML meta + real HTML/FB2)
@@ -502,8 +760,37 @@ def main():
         print(run_cmd([str(ca_bin)]).stdout.strip())
         suites_passed += 1
 
-        # 12. Anti-Slop Unicode Gate (0 em-dash/en-dash/bullet/black-circle/middot in src/{ui,net,app,core})
+        # 11b. K93Center Security (Host allowlist, CSRF/Origin, PIN rate-limit) & Study Exports (Obsidian YAML, Readwise CSV)
+        sec_bin = tmp_dir / "test_center_security_exports"
+        compile_c(
+            sec_bin,
+            [
+                REPO / "tests/test_center_security_exports.c",
+                REPO / "src/net/K93CenterSecurity.c",
+                REPO / "src/net/K93ExportFormatter.c",
+            ],
+            [REPO / "src/net"],
+        )
+        print(run_cmd([str(sec_bin)]).stdout.strip())
+        suites_passed += 1
+
+        # 12. Automated v0.5.0 Static Gates (Anti-Slop, Zero-Blur, CATiledLayer, Static Fonts, Privacy, K93CenterHTML)
         verify_anti_slop_gate(REPO)
+        suites_passed += 1
+
+        verify_zero_blur_gate(REPO)
+        suites_passed += 1
+
+        verify_tiled_layer_safety_gate(REPO)
+        suites_passed += 1
+
+        verify_static_font_gate(REPO)
+        suites_passed += 1
+
+        verify_privacy_gate(REPO)
+        suites_passed += 1
+
+        verify_center_html_gate(REPO, tmp_dir)
         suites_passed += 1
 
         print(f"\n=== ALL HOST UNIT TESTS PASSED ({suites_passed}/{suites_passed} suites, 0 warnings) ===")

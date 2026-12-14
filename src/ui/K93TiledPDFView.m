@@ -79,7 +79,6 @@
     if (self.layer.delegate == self) {
         self.layer.delegate = nil;
     }
-    self.layer.contents = nil;
 }
 
 - (K93PDFDocument *)pdfDocument {
@@ -124,7 +123,6 @@
     }
     [_stateLock unlock];
     if (shouldClear && [NSThread isMainThread]) {
-        self.layer.contents = nil;
         [self.layer setNeedsDisplay];
     }
 }
@@ -143,7 +141,6 @@
     }
     [_stateLock unlock];
     if (shouldClear && [NSThread isMainThread]) {
-        self.layer.contents = nil;
         [self.layer setNeedsDisplay];
     }
 }
@@ -163,11 +160,9 @@
     [_stateLock unlock];
 
     if ([NSThread isMainThread]) {
-        self.layer.contents = nil;
         [self.layer setNeedsDisplay];
     } else {
         dispatch_async(dispatch_get_main_queue(), ^{
-            self.layer.contents = nil;
             [self.layer setNeedsDisplay];
         });
     }
@@ -184,12 +179,10 @@
         if (self.layer.delegate == self) {
             self.layer.delegate = nil;
         }
-        self.layer.contents = nil;
     } else {
         CALayer *layer = self.layer;
         dispatch_async(dispatch_get_main_queue(), ^{
             layer.delegate = nil;
-            layer.contents = nil;
         });
     }
 }

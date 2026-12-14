@@ -4,6 +4,7 @@
 #import "K93ModuleRegistry.h"
 #import "K93AudioPlayerViewController.h"
 #import "K93Theme.h"
+#import "K93FontManager.h"
 
 @interface K93AppDelegate ()
 @property (nonatomic, strong) UINavigationController *navController;
@@ -14,6 +15,9 @@
 
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
     (void)launchOptions;
+
+    /* Register bundled static OFL fonts via read-only mmap before UI creation */
+    [K93FontManager registerBundledFonts];
 
     /* Initialize module registry and library directories */
     [K93ModuleRegistry sharedRegistry];
@@ -94,6 +98,7 @@
 - (void)applicationDidReceiveMemoryWarning:(UIApplication *)application {
     (void)application;
     [[K93LibraryManager sharedManager] clearMemoryCache];
+    [K93FontManager clearFontCache];
 }
 
 @end

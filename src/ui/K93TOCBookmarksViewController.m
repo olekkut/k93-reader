@@ -54,6 +54,7 @@ static UIImage *k93_tocEmptyIcon(NSInteger segmentIndex) {
 @property (nonatomic, strong) NSMutableArray<K93TOCItem *> *flatTOC;
 @property (nonatomic, strong) NSMutableArray<K93Bookmark *> *bookmarks;
 @property (nonatomic, strong) NSMutableArray<K93Highlight *> *highlights;
+@property (nonatomic, strong) NSMutableArray<K93AudioNote *> *audioNotes;
 @property (nonatomic, strong) NSArray<K93SearchResult *> *searchResults;
 @property (nonatomic, assign) BOOL searchEnabled;
 @property (nonatomic, copy) NSString *activeSearchQuery;
@@ -74,12 +75,25 @@ static UIImage *k93_tocEmptyIcon(NSInteger segmentIndex) {
                        bookmarks:(NSArray<K93Bookmark *> *)bookmarks
                       highlights:(NSArray<K93Highlight *> *)highlights
                    searchEnabled:(BOOL)searchEnabled {
+    return [self initWithTOCItems:tocItems
+                        bookmarks:bookmarks
+                       highlights:highlights
+                       audioNotes:nil
+                    searchEnabled:searchEnabled];
+}
+
+- (instancetype)initWithTOCItems:(NSArray<K93TOCItem *> *)tocItems
+                       bookmarks:(NSArray<K93Bookmark *> *)bookmarks
+                      highlights:(NSArray<K93Highlight *> *)highlights
+                      audioNotes:(nullable NSArray<K93AudioNote *> *)audioNotes
+                   searchEnabled:(BOOL)searchEnabled {
     self = [super initWithNibName:nil bundle:nil];
     if (self) {
         _flatTOC = [NSMutableArray array];
         [self flattenTOC:tocItems into:_flatTOC];
         _bookmarks = [bookmarks mutableCopy] ?: [NSMutableArray array];
         _highlights = [highlights mutableCopy] ?: [NSMutableArray array];
+        _audioNotes = [audioNotes mutableCopy] ?: [NSMutableArray array];
         _searchResults = @[];
         _searchEnabled = searchEnabled;
         _activeSearchQuery = @"";
@@ -113,9 +127,13 @@ static UIImage *k93_tocEmptyIcon(NSInteger segmentIndex) {
                                                       target:self
                                                       action:@selector(closeModal)];
 
+    NSString *seg0Title = self.isAudiobookMode ? @"Chapters" : @"Contents";
+    NSString *seg2Title = (self.isAudiobookMode || (self.audioNotes.count > 0 && self.highlights.count == 0))
+        ? @"Audio Notes"
+        : @"Highlights";
     NSArray *segItems = self.searchEnabled
-        ? @[@"Contents", @"Bookmarks", @"Highlights", @"Search"]
-        : @[@"Contents", @"Bookmarks", @"Highlights"];
+        ? @[seg0Title, @"Bookmarks", seg2Title, @"Search"]
+        : @[seg0Title, @"Bookmarks", seg2Title];
     self.segmentControl = [[UISegmentedControl alloc] initWithItems:segItems];
     NSInteger clampedSeg = MAX(0, MIN(self.initialSegmentIndex, (NSInteger)segItems.count - 1));
     self.segmentControl.selectedSegmentIndex = clampedSeg;
@@ -167,26 +185,26 @@ static UIImage *k93_tocEmptyIcon(NSInteger segmentIndex) {
 }
 
 - (void)applyThemeStyling:(K93Theme *)theme {
-    self.view.backgroundColor = theme.surfaceColor;
-    self.tableView.backgroundColor = theme.surfaceColor;
-    self.tableView.separatorColor = theme.borderColor;
+    self.view.backgroundColor = theme.elevatedColor;
+    self.tableView.backgroundColor = theme.elevatedColor;
+    self.tableView.separatorColor = theme.hairlineColor;
     self.segmentControl.tintColor = theme.accentColor;
 
     if (self.navigationController) {
         UINavigationBar *bar = self.navigationController.navigationBar;
         bar.barStyle = theme.isDark ? UIBarStyleBlack : UIBarStyleDefault;
-        bar.barTintColor = theme.chromeBackgroundColor;
+        bar.barTintColor = theme.elevatedColor;
         bar.tintColor = theme.accentColor;
-        bar.translucent = YES;
+        bar.translucent = NO;
     }
 
     self.searchBar.barStyle = theme.isDark ? UIBarStyleBlack : UIBarStyleDefault;
     self.searchBar.tintColor = theme.accentColor;
-    self.searchBar.backgroundColor = theme.surfaceColor;
+    self.searchBar.backgroundColor = theme.elevatedColor;
 
-    self.emptyIconView.tintColor = [theme.secondaryTextColor colorWithAlphaComponent:0.55];
-    self.emptyTitleLabel.textColor = theme.textColor;
-    self.emptySubtitleLabel.textColor = theme.secondaryTextColor;
+    self.emptyIconView.tintColor = [theme.mutedColor colorWithAlphaComponent:0.55];
+    self.emptyTitleLabel.textColor = theme.inkColor;
+    self.emptySubtitleLabel.textColor = theme.mutedColor;
 }
 
 - (void)viewDidLayoutSubviews {
@@ -228,11 +246,18 @@ static UIImage *k93_tocEmptyIcon(NSInteger segmentIndex) {
             break;
         case 1:
             self.emptyTitleLabel.text = @"No Bookmarks Yet";
-            self.emptySubtitleLabel.text = @"Tap the ribbon icon in the reader bar to bookmark any page.";
+            self.emptySubtitleLabel.text = self.isAudiobookMode
+                ? @"Sleep timer bookmarks and saved audio positions appear here."
+                : @"Tap the ribbon icon in the reader bar to bookmark any page.";
             break;
         case 2:
-            self.emptyTitleLabel.text = @"No Highlights Yet";
-            self.emptySubtitleLabel.text = @"Tap the marker icon while reading to save passages and notes.";
+            if (self.isAudiobookMode) {
+                self.emptyTitleLabel.text = @"No Audio Notes Yet";
+                self.emptySubtitleLabel.text = @"Tap + MM:SS in the audio player to save a timestamped note.";
+            } else {
+                self.emptyTitleLabel.text = @"No Highlights Yet";
+                self.emptySubtitleLabel.text = @"Tap the marker icon while reading to save passages and notes.";
+            }
             break;
         case 3:
             if (self.activeSearchQuery.length >= 2) {
@@ -299,7 +324,7 @@ static UIImage *k93_tocEmptyIcon(NSInteger segmentIndex) {
     switch (self.segmentControl.selectedSegmentIndex) {
         case 0: return (NSInteger)self.flatTOC.count;
         case 1: return (NSInteger)self.bookmarks.count;
-        case 2: return (NSInteger)self.highlights.count;
+        case 2: return (NSInteger)(self.highlights.count + self.audioNotes.count);
         case 3: return (NSInteger)self.searchResults.count;
         default: return 0;
     }
@@ -341,7 +366,9 @@ static UIImage *k93_tocEmptyIcon(NSInteger segmentIndex) {
                 cell.accessoryType = UITableViewCellAccessoryCheckmark;
                 cell.tintColor = theme.accentColor;
             }
-            if (item.pageIndex >= 0) {
+            if (self.isAudiobookMode && item.pageIndex >= 0) {
+                cell.detailTextLabel.text = K93FormatDurationSeconds((double)item.pageIndex);
+            } else if (item.pageIndex >= 0) {
                 cell.detailTextLabel.text = [NSString stringWithFormat:@"Page %ld", (long)(item.pageIndex + 1)];
             } else {
                 cell.detailTextLabel.text = [NSString stringWithFormat:@"Chapter %ld", (long)(item.chapterIndex + 1)];
@@ -350,27 +377,47 @@ static UIImage *k93_tocEmptyIcon(NSInteger segmentIndex) {
         }
         case 1: {
             K93Bookmark *bm = self.bookmarks[row];
-            cell.textLabel.text = bm.label.length > 0
-                ? bm.label
-                : [NSString stringWithFormat:@"Page %ld", (long)(bm.pageIndex + 1)];
-            cell.detailTextLabel.text = bm.excerpt ?: @"";
+            if (bm.timestampSeconds >= 0.0) {
+                NSString *ts = K93FormatDurationSeconds(bm.timestampSeconds);
+                cell.textLabel.text = bm.label.length > 0
+                    ? [NSString stringWithFormat:@"%@  (%@)", bm.label, ts]
+                    : ts;
+                cell.detailTextLabel.text = bm.excerpt.length > 0 ? bm.excerpt : [NSString stringWithFormat:@"Audio position %@", ts];
+            } else {
+                cell.textLabel.text = bm.label.length > 0
+                    ? bm.label
+                    : [NSString stringWithFormat:@"Page %ld", (long)(bm.pageIndex + 1)];
+                cell.detailTextLabel.text = bm.excerpt ?: @"";
+            }
             break;
         }
         case 2: {
-            K93Highlight *hl = self.highlights[row];
-            cell.textLabel.text = hl.selectedText.length > 0 ? hl.selectedText : @"Highlight";
-            if (hl.note.length > 0) {
-                cell.detailTextLabel.text = [NSString stringWithFormat:@"Page %ld - %@",
-                                             (long)(hl.pageIndex + 1), hl.note];
+            if (row < self.highlights.count) {
+                K93Highlight *hl = self.highlights[row];
+                cell.textLabel.text = hl.selectedText.length > 0 ? hl.selectedText : @"Highlight";
+                if (hl.note.length > 0) {
+                    cell.detailTextLabel.text = [NSString stringWithFormat:@"Page %ld   %@",
+                                                 (long)(hl.pageIndex + 1), hl.note];
+                } else {
+                    cell.detailTextLabel.text = [NSString stringWithFormat:@"Page %ld", (long)(hl.pageIndex + 1)];
+                }
             } else {
-                cell.detailTextLabel.text = [NSString stringWithFormat:@"Page %ld", (long)(hl.pageIndex + 1)];
+                NSUInteger aIdx = row - self.highlights.count;
+                if (aIdx < self.audioNotes.count) {
+                    K93AudioNote *an = self.audioNotes[aIdx];
+                    NSString *ts = K93FormatDurationSeconds(an.timestampSeconds);
+                    cell.textLabel.text = an.note.length > 0 ? an.note : [NSString stringWithFormat:@"Note at %@", ts];
+                    cell.detailTextLabel.text = an.chapterTitle.length > 0
+                        ? [NSString stringWithFormat:@"%@   %@", ts, an.chapterTitle]
+                        : ts;
+                }
             }
             break;
         }
         case 3: {
             K93SearchResult *res = self.searchResults[row];
             cell.textLabel.text = res.snippet ?: @"";
-            cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ - Page %ld",
+            cell.detailTextLabel.text = [NSString stringWithFormat:@"%@   Page %ld",
                                          res.chapterTitle ?: @"", (long)(res.pageIndex + 1)];
             break;
         }
@@ -398,12 +445,23 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
         if (self.onDeleteBookmark) self.onDeleteBookmark(bm);
         [tableView deleteRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationAutomatic];
         [self updateEmptyState];
-    } else if (self.segmentControl.selectedSegmentIndex == 2 && row < self.highlights.count) {
-        K93Highlight *hl = self.highlights[row];
-        [self.highlights removeObjectAtIndex:row];
-        if (self.onDeleteHighlight) self.onDeleteHighlight(hl);
-        [tableView deleteRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationAutomatic];
-        [self updateEmptyState];
+    } else if (self.segmentControl.selectedSegmentIndex == 2) {
+        if (row < self.highlights.count) {
+            K93Highlight *hl = self.highlights[row];
+            [self.highlights removeObjectAtIndex:row];
+            if (self.onDeleteHighlight) self.onDeleteHighlight(hl);
+            [tableView deleteRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationAutomatic];
+            [self updateEmptyState];
+        } else {
+            NSUInteger aIdx = row - self.highlights.count;
+            if (aIdx < self.audioNotes.count) {
+                K93AudioNote *an = self.audioNotes[aIdx];
+                [self.audioNotes removeObjectAtIndex:aIdx];
+                if (self.onDeleteAudioNote) self.onDeleteAudioNote(an);
+                [tableView deleteRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationAutomatic];
+                [self updateEmptyState];
+            }
+        }
     }
 }
 
@@ -419,8 +477,15 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
             self.onSelectTOCItem(self.flatTOC[row]);
         } else if (seg == 1 && row < self.bookmarks.count && self.onSelectBookmark) {
             self.onSelectBookmark(self.bookmarks[row]);
-        } else if (seg == 2 && row < self.highlights.count && self.onSelectHighlight) {
-            self.onSelectHighlight(self.highlights[row]);
+        } else if (seg == 2) {
+            if (row < self.highlights.count && self.onSelectHighlight) {
+                self.onSelectHighlight(self.highlights[row]);
+            } else {
+                NSUInteger aIdx = row - self.highlights.count;
+                if (aIdx < self.audioNotes.count && self.onSelectAudioNote) {
+                    self.onSelectAudioNote(self.audioNotes[aIdx]);
+                }
+            }
         } else if (seg == 3 && row < self.searchResults.count && self.onSelectSearchResult) {
             self.onSelectSearchResult(self.searchResults[row]);
         }

@@ -36,6 +36,10 @@ NS_ASSUME_NONNULL_BEGIN
                                                       themeMode:(K93ThemeMode)themeMode
                                                        delegate:(nullable id<K93WiFiTransferViewControllerDelegate>)delegate;
 
+/* Persisted "Keep screen awake while Server is open" preference (idleTimerDisabled). */
++ (BOOL)savedKeepScreenAwake;
++ (void)setSavedKeepScreenAwake:(BOOL)keepAwake;
+
 @end
 
 NS_ASSUME_NONNULL_END

@@ -53,6 +53,9 @@ FOUNDATION_EXPORT NSString *const K93DefaultLibraryDirectory;
 - (UIImage *)coverImageForBook:(K93Book *)book targetSize:(CGSize)targetSize;
 
 /* Non-blocking async cover fetch: serves NSCache hit immediately, else loads disk/extracts on background queue. */
+- (UIImage *)cachedCoverImageForBook:(K93Book *)book;
+- (BOOL)isKnownCoverMissForBook:(K93Book *)book;
+
 - (void)coverImageForBook:(K93Book *)book
                targetSize:(CGSize)targetSize
                completion:(void (^)(UIImage *image))completion;

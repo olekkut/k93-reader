@@ -21,7 +21,7 @@ import zipfile
 import zlib
 from pathlib import Path
 
-DEFAULT_OUT_DIR = Path(__file__).resolve().parent.parent / "build" / "sample-books"
+DEFAULT_OUT_DIR = Path("build/sample-books")
 
 # Minimal 5x7 bitmap font for crisp pixel-rendered titles/numbers inside generated PNGs.
 FONT_5X7 = {

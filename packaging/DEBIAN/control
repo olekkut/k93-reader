@@ -1,8 +1,8 @@
 Package: org.olekkut.k93reader
 Name: K93Reader
-Version: 0.4.0
+Version: 0.5.0
 Architecture: iphoneos-arm
-Description: Native KOReader-inspired modular 11-format ebook and audiobook reader (PDF, DjVu, FB2/FB2.ZIP, EPUB, MOBI/PRC/AZW, RTF, HTML, DOCX, CBZ, Markdown/TXT, M4B/MP3 audiobooks) for iOS 8.4.1 (armv7) with toggleable module registry, full Mozilla CA Mbed TLS 3.6.8, OPDS 1.2 with HTTP Basic Auth, online+offline cached dictionary (SQLite v3), native AVFoundation audiobook player with chapters and lock-screen controls, browser Control Center with 4 access modes, and KOReader Sync.
+Description: Native KOReader-inspired modular 11-format ebook and audiobook reader (PDF, DjVu, FB2/FB2.ZIP, EPUB, MOBI/PRC/AZW, RTF, HTML, DOCX, CBZ, Markdown/TXT, M4B/MP3 audiobooks) for iOS 8.4.1 (armv7) with 132 PPI optical typography (bundled static Literata 3 and Atkinson Hyperlegible fonts, calibrated 5-theme WCAG 2.1 IPS palette, zero UIVisualEffectView, chapter-tick footer), Landscape 2-column reflowable reading, AVPlayer TimeDomain audiobook parity with mini-bar, sleep fade, smart rewind and timestamp notes (SQLite v4), and security-hardened K93Center with atomic sqlite3_backup snapshots and Obsidian/Readwise study exports.
 Maintainer: olekkut <74899889+olekkut@users.noreply.github.com>
 Author: olekkut <74899889+olekkut@users.noreply.github.com>
 Section: Utilities

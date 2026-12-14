@@ -32,19 +32,21 @@ static UIColor *k93_wifi_badgeColorForFormat(K93BookFormat format) {
     }
 }
 
+static NSString * const kK93KeepAwakePrefKey = @"K93ControlCenterKeepScreenAwake";
+
 static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
     switch (mode) {
         case K93ServerModeOff:
             return @"Server is stopped. Zero open sockets and zero background network overhead.";
         case K93ServerModeReadOnly:
-            return @"Read-Only: allows Overview, library downloads, bookmark exports, and backup downloads. Rejects all uploads, edits, deletes, and settings changes (HTTP 403).";
+            return @"Read-Only: allows Overview, library downloads, study exports, and hot backup ZIPs. Strict Host allowlist active; rejects all mutations (HTTP 403).";
         case K93ServerModeSimpleUpload:
-            return @"Simple Upload: exposes only drag-and-drop book upload and file list. Blocks Overview, Delete, Edit, Backups, OPDS, Modules, and Settings (HTTP 403).";
+            return @"Simple Upload: exposes only drag-and-drop book upload and file list with Host and X-K93-CSRF protection. Blocks all other routes (HTTP 403).";
         case K93ServerModeFullControl:
             if (pinEnabled) {
-                return @"Full Control with 4-digit PIN: full browser management over local LAN. Requires PIN cookie or X-K93-Pin header (HTTP 401 if missing) with zero TLS CPU overhead.";
+                return @"Full Control with 4-digit PIN: Host allowlist, X-K93-CSRF guard, 5/60s PIN rate limit, and 128-bit HttpOnly SameSite=Strict session cookie.";
             }
-            return @"Full Control: full browser management over your local Wi-Fi network (Library, Bookmarks, OPDS, Sync, Modules, Settings, Backups). Enable 4-digit PIN below on shared networks.";
+            return @"Full Control: Host allowlist and X-K93-CSRF guard active over local Wi-Fi. Enable 4-digit PIN below on shared networks.";
     }
     return @"";
 }
@@ -95,6 +97,7 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
 @property (nonatomic, copy) NSString *rootDirectory;
 @property (nonatomic, strong) NSArray<NSString *> *recentFilenames;
 @property (nonatomic, assign) BOOL copiedFeedbackActive;
+@property (nonatomic, assign) BOOL isScreenVisible;
 
 @property (nonatomic, strong) UIScrollView *scrollView;
 @property (nonatomic, strong) UIView *statusBadge;
@@ -112,6 +115,11 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
 @property (nonatomic, strong) UITextField *pinTextField;
 @property (nonatomic, strong) UIButton *pinRandomButton;
 @property (nonatomic, strong) UILabel *pinHintLabel;
+
+@property (nonatomic, strong) UIView *awakeCard;
+@property (nonatomic, strong) UILabel *awakeTitleLabel;
+@property (nonatomic, strong) UILabel *awakeSubtitleLabel;
+@property (nonatomic, strong) UISwitch *keepAwakeSwitch;
 
 @property (nonatomic, strong) UIView *urlCard;
 @property (nonatomic, strong) UILabel *urlCaptionLabel;
@@ -135,6 +143,16 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
 @end
 
 @implementation K93WiFiTransferViewController
+
++ (BOOL)savedKeepScreenAwake {
+    return [[NSUserDefaults standardUserDefaults] boolForKey:kK93KeepAwakePrefKey];
+}
+
++ (void)setSavedKeepScreenAwake:(BOOL)keepAwake {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    [ud setBool:keepAwake forKey:kK93KeepAwakePrefKey];
+    [ud synchronize];
+}
 
 + (UINavigationController *)modalNavigationControllerWithServer:(nullable K93WiFiServer *)server
                                                       themeMode:(K93ThemeMode)themeMode
@@ -179,6 +197,13 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
 
 - (void)dealloc {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
+    if ([NSThread isMainThread]) {
+        [UIApplication sharedApplication].idleTimerDisabled = NO;
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [UIApplication sharedApplication].idleTimerDisabled = NO;
+        });
+    }
 }
 
 - (void)viewDidLoad {
@@ -197,8 +222,16 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    self.isScreenVisible = YES;
     [self applyTheme];
     [self refreshUIState];
+    [self updateIdleTimerState];
+}
+
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    self.isScreenVisible = NO;
+    [UIApplication sharedApplication].idleTimerDisabled = NO;
 }
 
 - (void)buildSubviews {
@@ -278,10 +311,32 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
     [self.pinCard addSubview:self.pinRandomButton];
 
     self.pinHintLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-    self.pinHintLabel.text = @"Lightweight cookie and X-K93-Pin check. Zero TLS CPU overhead on iPad 2.";
+    self.pinHintLabel.text = @"128-bit HttpOnly cookie, 5/60s rate limit, and Host/CSRF guard. Zero TLS CPU overhead.";
     self.pinHintLabel.font = [UIFont systemFontOfSize:11.5];
     self.pinHintLabel.numberOfLines = 2;
     [self.pinCard addSubview:self.pinHintLabel];
+
+    /* Keep Screen Awake Card */
+    self.awakeCard = [[UIView alloc] initWithFrame:CGRectZero];
+    self.awakeCard.layer.cornerRadius = 10.0;
+    self.awakeCard.layer.borderWidth = 1.0;
+    [self.scrollView addSubview:self.awakeCard];
+
+    self.awakeTitleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.awakeTitleLabel.text = @"Keep screen awake while Server is open";
+    self.awakeTitleLabel.font = [UIFont boldSystemFontOfSize:13.5];
+    self.awakeTitleLabel.numberOfLines = 2;
+    [self.awakeCard addSubview:self.awakeTitleLabel];
+
+    self.awakeSubtitleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.awakeSubtitleLabel.text = @"Prevents auto-lock during active transfers. Restores sleep when closed or stopped.";
+    self.awakeSubtitleLabel.font = [UIFont systemFontOfSize:11.5];
+    self.awakeSubtitleLabel.numberOfLines = 2;
+    [self.awakeCard addSubview:self.awakeSubtitleLabel];
+
+    self.keepAwakeSwitch = [[UISwitch alloc] initWithFrame:CGRectZero];
+    [self.keepAwakeSwitch addTarget:self action:@selector(keepAwakeSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+    [self.awakeCard addSubview:self.keepAwakeSwitch];
 
     /* URL Card */
     self.urlCard = [[UIView alloc] initWithFrame:CGRectZero];
@@ -407,25 +462,35 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
     y = CGRectGetMaxY(self.modeCard.frame) + 12.0;
 
     /* PIN card */
-    CGFloat pinCardH = 122.0;
+    CGFloat pinCardH = 132.0;
     self.pinCard.frame = CGRectMake(pad, y, contentW, pinCardH);
     CGSize swSz = self.pinSwitch.bounds.size;
     self.pinSwitch.frame = CGRectMake(contentW - 14.0 - swSz.width, 10.0, swSz.width, swSz.height);
     self.pinTitleLabel.frame = CGRectMake(14.0, 14.0, contentW - 36.0 - swSz.width, 22.0);
-    self.pinFieldCaption.frame = CGRectMake(14.0, 50.0, 76.0, 34.0);
-    self.pinTextField.frame = CGRectMake(94.0, 50.0, 126.0, 34.0);
-    self.pinRandomButton.frame = CGRectMake(230.0, 50.0, 94.0, 34.0);
-    self.pinHintLabel.frame = CGRectMake(14.0, 90.0, contentW - 28.0, 26.0);
+    self.pinFieldCaption.frame = CGRectMake(14.0, 48.0, 76.0, 44.0);
+    self.pinTextField.frame = CGRectMake(94.0, 48.0, 126.0, 44.0);
+    self.pinRandomButton.frame = CGRectMake(230.0, 48.0, 96.0, 44.0);
+    self.pinHintLabel.frame = CGRectMake(14.0, 98.0, contentW - 28.0, 28.0);
     y = CGRectGetMaxY(self.pinCard.frame) + 12.0;
 
+    /* Keep screen awake card */
+    CGFloat awakeCardH = 74.0;
+    self.awakeCard.frame = CGRectMake(pad, y, contentW, awakeCardH);
+    CGSize akSwSz = self.keepAwakeSwitch.bounds.size;
+    self.keepAwakeSwitch.frame = CGRectMake(contentW - 14.0 - akSwSz.width, floor((awakeCardH - akSwSz.height) * 0.5), akSwSz.width, akSwSz.height);
+    CGFloat awakeTextW = contentW - 36.0 - akSwSz.width;
+    self.awakeTitleLabel.frame = CGRectMake(14.0, 10.0, awakeTextW, 22.0);
+    self.awakeSubtitleLabel.frame = CGRectMake(14.0, 34.0, awakeTextW, 30.0);
+    y = CGRectGetMaxY(self.awakeCard.frame) + 12.0;
+
     /* URL card */
-    CGFloat urlCardH = 136.0;
+    CGFloat urlCardH = 148.0;
     self.urlCard.frame = CGRectMake(pad, y, contentW, urlCardH);
     self.urlCaptionLabel.frame = CGRectMake(14.0, 10.0, contentW - 28.0, 15.0);
     self.urlValueLabel.frame = CGRectMake(14.0, 29.0, contentW - 28.0, 28.0);
     self.urlHintLabel.frame = CGRectMake(14.0, 60.0, contentW - 28.0, 30.0);
-    CGFloat copyW = MIN(164.0, contentW - 40.0);
-    self.urlCopyButton.frame = CGRectMake(floor((contentW - copyW) * 0.5), 96.0, copyW, 30.0);
+    CGFloat copyW = MIN(180.0, contentW - 40.0);
+    self.urlCopyButton.frame = CGRectMake(floor((contentW - copyW) * 0.5), 94.0, copyW, 44.0);
     y = CGRectGetMaxY(self.urlCard.frame) + 12.0;
 
     /* Stats row */
@@ -475,7 +540,7 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
         bar.titleTextAttributes = @{NSForegroundColorAttributeName: theme.textColor};
     }
 
-    NSArray<UIView *> *cards = @[self.statusBadge, self.modeCard, self.pinCard, self.urlCard,
+    NSArray<UIView *> *cards = @[self.statusBadge, self.modeCard, self.pinCard, self.awakeCard, self.urlCard,
                                  self.countStatCard, self.bytesStatCard, self.uploadsCard];
     for (UIView *c in cards) {
         c.backgroundColor = theme.libraryCardColor;
@@ -496,6 +561,10 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
     self.pinRandomButton.layer.borderColor = theme.borderColor.CGColor;
     [self.pinRandomButton setTitleColor:theme.accentColor forState:UIControlStateNormal];
     self.pinHintLabel.textColor = theme.secondaryTextColor;
+
+    self.awakeTitleLabel.textColor = theme.textColor;
+    self.awakeSubtitleLabel.textColor = theme.secondaryTextColor;
+    self.keepAwakeSwitch.onTintColor = theme.accentColor;
 
     self.urlCaptionLabel.textColor = theme.secondaryTextColor;
     self.urlValueLabel.textColor = theme.accentColor;
@@ -542,6 +611,32 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
            selector:@selector(handleModuleNotification:)
                name:K93ModuleRegistryDidChangeNotification
              object:nil];
+    [nc addObserver:self
+           selector:@selector(handleDidEnterBackground:)
+               name:UIApplicationDidEnterBackgroundNotification
+             object:nil];
+    [nc addObserver:self
+           selector:@selector(handleWillEnterForeground:)
+               name:UIApplicationWillEnterForegroundNotification
+             object:nil];
+}
+
+- (void)handleDidEnterBackground:(NSNotification *)note {
+    (void)note;
+    [UIApplication sharedApplication].idleTimerDisabled = NO;
+}
+
+- (void)handleWillEnterForeground:(NSNotification *)note {
+    (void)note;
+    [self updateIdleTimerState];
+}
+
+- (void)updateIdleTimerState {
+    BOOL shouldKeepAwake = (self.isScreenVisible &&
+                            self.keepAwakeSwitch.isOn &&
+                            self.wifiServer != nil &&
+                            self.wifiServer.isRunning);
+    [UIApplication sharedApplication].idleTimerDisabled = shouldKeepAwake;
 }
 
 - (void)handleUploadNotification:(NSNotification *)note {
@@ -609,6 +704,7 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
 
     self.pinSwitch.on = pinOn;
     self.pinTextField.text = pinCode;
+    self.keepAwakeSwitch.on = [K93WiFiTransferViewController savedKeepScreenAwake];
     [self refreshUIState];
 }
 
@@ -724,10 +820,16 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
     self.recentFilenames = self.wifiServer ? [self.wifiServer recentUploadedFilenames] : @[];
     self.uploadsEmptyLabel.hidden = (self.recentFilenames.count > 0);
     [self.uploadsTableView reloadData];
+    [self updateIdleTimerState];
     [self.view setNeedsLayout];
 }
 
 #pragma mark - Actions
+
+- (void)keepAwakeSwitchChanged:(UISwitch *)sender {
+    [K93WiFiTransferViewController setSavedKeepScreenAwake:sender.isOn];
+    [self updateIdleTimerState];
+}
 
 - (void)modeSegmentChanged:(UISegmentedControl *)sender {
     NSInteger idx = sender.selectedSegmentIndex;
@@ -803,6 +905,8 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
 
 - (void)closeTapped {
     [self.view endEditing:YES];
+    self.isScreenVisible = NO;
+    [UIApplication sharedApplication].idleTimerDisabled = NO;
     BOOL stillRunning = (self.wifiServer != nil && self.wifiServer.isRunning);
     id<K93WiFiTransferViewControllerDelegate> del = self.delegate;
     __weak typeof(self) weakSelf = self;

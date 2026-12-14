@@ -13,7 +13,9 @@
 @property (nonatomic, assign) CGFloat marginHorizontal;
 @property (nonatomic, assign) CGFloat marginVertical;
 @property (nonatomic, assign) K93TextAlignment alignment;
+@property (nonatomic, assign) K93ColumnMode columnMode;
 @property (nonatomic, assign) K93ThemeMode themeMode;
+@property (nonatomic, assign, readonly) BOOL isLightTheme;
 @property (nonatomic, assign) CGSize viewportSize;
 @property (nonatomic, strong) UIColor *textColor;
 @property (nonatomic, strong) UIColor *backgroundColor;
@@ -24,7 +26,13 @@
 + (instancetype)configFromSettings:(K93BookSettings *)settings viewportSize:(CGSize)viewportSize;
 + (NSArray<NSString *> *)availableFontFamilies;
 
-/* Deterministic cache keys for SQLite v2 chapter_cache (theme colors excluded so theme switch is instant). */
+- (BOOL)isLandscapeViewport;
+- (NSInteger)resolvedColumnCount;
+- (CGFloat)snappedLineHeight;
+
+/* Deterministic cache keys for SQLite chapter_cache (theme colors excluded so theme switch is instant).
+ * viewportCacheKey encodes WxH, orientation (portrait/landscape), and resolved columnCount (1col/2col)
+ * so Portrait 1-column and Landscape 2-column caches coexist cleanly without invalidation. */
 - (NSString *)fontCacheKey;
 - (NSString *)viewportCacheKey;
 @end
@@ -34,6 +42,9 @@
 @property (nonatomic, assign) NSInteger chapterIndex;
 @property (nonatomic, assign) NSInteger pageIndexInChapter;
 @property (nonatomic, assign) NSRange attributedRange;   /* UTF-16 range inside chapter attributedString */
+@property (nonatomic, assign) NSInteger columnCount;     /* 1 or 2 */
+@property (nonatomic, assign) NSRange leftColumnRange;   /* UTF-16 range in chapter attributedString */
+@property (nonatomic, assign) NSRange rightColumnRange;  /* UTF-16 range in chapter attributedString (len 0 in 1-col) */
 @property (nonatomic, assign) NSInteger globalCharOffset; /* cumulative UTF-16 char offset across document */
 @property (nonatomic, assign) NSInteger globalCharLength;
 @property (nonatomic, copy) NSString *chapterTitle;
@@ -60,6 +71,7 @@ typedef void (^K93PaginatorProgressBlock)(NSInteger totalPageCount,
 @property (nonatomic, readonly) BOOL isPaginationComplete;
 @property (nonatomic, readonly) NSInteger paginatedChapterCount;
 @property (nonatomic, readonly) BOOL usedChapterCache;
+@property (nonatomic, readonly) NSInteger activeColumnCount;
 
 - (instancetype)initWithDocument:(K93TextDocument *)document;
 
@@ -122,6 +134,21 @@ typedef void (^K93PaginatorProgressBlock)(NSInteger totalPageCount,
 
 - (NSAttributedString *)attributedStringForChapter:(NSInteger)chapterIndex;
 - (NSString *)excerptForPageIndex:(NSInteger)globalPageIndex maxLength:(NSInteger)maxLength;
+
+/* Column geometry helpers (UIKit top-left coordinates) & Level-1 TOC footer ticks (v0.5.0). */
+- (void)columnRectsForBounds:(CGRect)bounds
+                 outLeftRect:(CGRect *)outLeft
+                outRightRect:(CGRect *)outRight
+              outColumnCount:(NSInteger *)outCount;
+- (void)textColumnHorizontalSpanForBounds:(CGRect)bounds
+                                 outInset:(CGFloat *)outInset
+                                 outWidth:(CGFloat *)outWidth;
+- (NSArray<NSNumber *> *)levelOneChapterTickFractions;
+
+/* Word hit-testing supporting both 1-column and Landscape 2-column layouts. */
+- (NSString *)wordAtPoint:(CGPoint)point
+            inPageAtIndex:(NSInteger)globalPageIndex
+                   bounds:(CGRect)bounds;
 
 /*
  * Draws the paginated page directly into ctx (UIKit top-left origin coordinate system,

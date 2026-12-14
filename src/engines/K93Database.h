@@ -46,7 +46,7 @@ FOUNDATION_EXPORT NSString *const K93DefaultDatabasePath;
 - (BOOL)deleteBookWithId:(int64_t)bookId;
 - (BOOL)deleteBookAtPath:(NSString *)filePath;
 
-#pragma mark - Audiobook Progress & Duration (Schema v3)
+#pragma mark - Audiobook Progress, Speed & Audio Notes (Schema v3/v4)
 - (BOOL)updateAudiobookDuration:(double)durationSeconds forBookId:(int64_t)bookId;
 - (BOOL)updateAudiobookPosition:(double)positionSeconds
                        duration:(double)durationSeconds
@@ -56,6 +56,25 @@ FOUNDATION_EXPORT NSString *const K93DefaultDatabasePath;
 - (BOOL)readAudiobookPosition:(double *)outPositionSeconds
                      duration:(double *)outDurationSeconds
                     forBookId:(int64_t)bookId;
+- (BOOL)updateAudiobookPlaybackRate:(double)playbackRate forBookId:(int64_t)bookId;
+- (double)audiobookPlaybackRateForBookId:(int64_t)bookId;
+
+- (K93AudioNote *)addAudioNote:(K93AudioNote *)audioNote;
+- (BOOL)updateAudioNoteText:(NSString *)note forAudioNoteId:(int64_t)audioNoteId;
+- (NSArray<K93AudioNote *> *)audioNotesForBookId:(int64_t)bookId;
+- (NSArray<K93AudioNote *> *)allAudioNotes;
+- (BOOL)deleteAudioNoteWithId:(int64_t)audioNoteId;
+
+- (K93Bookmark *)upsertRollingSleepBookmarkForBookId:(int64_t)bookId
+                                    timestampSeconds:(double)timestampSeconds
+                                        chapterIndex:(NSInteger)chapterIndex
+                                             excerpt:(NSString *)excerpt;
+
+#pragma mark - Atomic Hot Backup, Safe WAL Restore & Study Export Queries (v0.5.0)
+- (BOOL)backupDatabaseToPath:(NSString *)destPath error:(NSError **)error;
+- (BOOL)restoreDatabaseFromPath:(NSString *)srcPath error:(NSError **)error;
+- (NSArray<K93ExportableNote *> *)allExportableNotesAndHighlights;
+- (NSArray<K93ExportableNote *> *)exportableNotesAndHighlightsForBookId:(int64_t)bookId;
 
 #pragma mark - Bookmarks
 - (K93Bookmark *)addBookmark:(K93Bookmark *)bookmark;
@@ -72,7 +91,9 @@ FOUNDATION_EXPORT NSString *const K93DefaultDatabasePath;
 
 #pragma mark - Per-Book Settings
 - (K93BookSettings *)settingsForBookId:(int64_t)bookId;
+- (BOOL)hasSavedSettingsForBookId:(int64_t)bookId;
 - (BOOL)saveSettings:(K93BookSettings *)settings;
+- (BOOL)deleteSettingsForBookId:(int64_t)bookId;
 
 #pragma mark - Chapter Pagination Cache (Schema v2)
 - (K93ChapterCacheEntry *)chapterCacheForBookId:(int64_t)bookId

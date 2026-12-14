@@ -19,10 +19,17 @@ typedef NS_ENUM(NSInteger, K93BookFormat) {
 };
 
 typedef NS_ENUM(NSInteger, K93ThemeMode) {
-    K93ThemeModeDay   = 0,
-    K93ThemeModeSepia = 1,
-    K93ThemeModeEInk  = 2,
-    K93ThemeModeNight = 3
+    K93ThemeModeDay       = 0,
+    K93ThemeModeSepia     = 1,
+    K93ThemeModeEInk      = 2,
+    K93ThemeModeNight     = 3,
+    K93ThemeModeWarmNight = 4
+};
+
+typedef NS_ENUM(NSInteger, K93ColumnMode) {
+    K93ColumnModeAuto = 0,
+    K93ColumnModeOne  = 1,
+    K93ColumnModeTwo  = 2
 };
 
 typedef NS_ENUM(NSInteger, K93ReadingDirection) {
@@ -58,6 +65,8 @@ FOUNDATION_EXPORT NSString *K93BookFormatString(K93BookFormat format);
 FOUNDATION_EXPORT K93BookFormat K93BookFormatFromString(NSString *str);
 FOUNDATION_EXPORT BOOL K93BookFormatIsAudiobook(K93BookFormat format);
 FOUNDATION_EXPORT NSString *K93FormatDurationSeconds(double seconds);
+FOUNDATION_EXPORT NSString *K93FormatISODate(double epochSeconds);
+FOUNDATION_EXPORT NSString *K93FormatISOTimestamp(double epochSeconds);
 
 #pragma mark - Library & Persistence Models
 
@@ -80,6 +89,7 @@ FOUNDATION_EXPORT NSString *K93FormatDurationSeconds(double seconds);
 @property (nonatomic, assign) double progress; /* 0.0 .. 1.0 */
 @property (nonatomic, assign) double durationSeconds;     /* Audiobook total duration in seconds */
 @property (nonatomic, assign) double lastPositionSeconds; /* Audiobook playback position in seconds */
+@property (nonatomic, assign) double playbackRate;        /* Audiobook per-book playback rate (0.75..2.0, default 1.0) */
 @property (nonatomic, assign) double lastOpened;
 @property (nonatomic, assign) double addedAt;
 @property (nonatomic, assign, readonly) BOOL isAudiobook;
@@ -91,9 +101,44 @@ FOUNDATION_EXPORT NSString *K93FormatDurationSeconds(double seconds);
 @property (nonatomic, assign) NSInteger pageIndex;
 @property (nonatomic, assign) NSInteger chapterIndex;
 @property (nonatomic, assign) NSInteger charOffset;
+@property (nonatomic, assign) double timestampSeconds; /* >= 0.0 for audiobook bookmarks; -1.0 for text bookmarks */
 @property (nonatomic, copy) NSString *label;
 @property (nonatomic, copy) NSString *excerpt;
 @property (nonatomic, assign) double createdAt;
+@end
+
+@interface K93AudioNote : NSObject <NSCopying>
+@property (nonatomic, assign) int64_t noteId;
+@property (nonatomic, assign) int64_t bookId;
+@property (nonatomic, assign) double timestampSeconds;
+@property (nonatomic, assign) NSInteger chapterIndex;
+@property (nonatomic, copy) NSString *chapterTitle;
+@property (nonatomic, copy) NSString *note;
+@property (nonatomic, assign) double createdAt;
+@end
+
+typedef NS_ENUM(NSInteger, K93ExportableNoteKind) {
+    K93ExportableNoteKindHighlight = 0,
+    K93ExportableNoteKindAudioNote = 1
+};
+
+@interface K93ExportableNote : NSObject <NSCopying>
+@property (nonatomic, assign) K93ExportableNoteKind kind;
+@property (nonatomic, assign) int64_t recordId;
+@property (nonatomic, assign) int64_t bookId;
+@property (nonatomic, copy) NSString *bookTitle;
+@property (nonatomic, copy) NSString *bookAuthor;
+@property (nonatomic, copy) NSString *bookFormat;
+@property (nonatomic, copy) NSString *quoteText;
+@property (nonatomic, copy) NSString *noteText;
+@property (nonatomic, copy) NSString *location;
+@property (nonatomic, copy) NSString *colorHex;
+@property (nonatomic, assign) NSInteger pageIndex;
+@property (nonatomic, assign) NSInteger chapterIndex;
+@property (nonatomic, assign) double timestampSeconds; /* >= 0.0 for audio notes; -1.0 for text highlights */
+@property (nonatomic, assign) double createdAt;
+@property (nonatomic, copy) NSString *createdISODate;      /* YYYY-MM-DD (UTC) */
+@property (nonatomic, copy) NSString *createdISOTimestamp; /* YYYY-MM-DDTHH:MM:SSZ (UTC) */
 @end
 
 @interface K93Highlight : NSObject <NSCopying>
@@ -120,8 +165,10 @@ FOUNDATION_EXPORT NSString *K93FormatDurationSeconds(double seconds);
 @property (nonatomic, assign) K93TextAlignment textAlignment;
 @property (nonatomic, assign) K93PDFCropMode pdfCropMode;
 @property (nonatomic, assign) K93ReadingDirection readingDirection;
+@property (nonatomic, assign) K93ColumnMode columnMode;
 @property (nonatomic, assign) BOOL twoPageSpread;
 @property (nonatomic, assign) BOOL showFooter;
+@property (nonatomic, assign) BOOL rememberPerBook;
 
 + (instancetype)defaultSettingsForBookId:(int64_t)bookId;
 @end

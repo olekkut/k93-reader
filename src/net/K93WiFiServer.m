@@ -1,5 +1,7 @@
 #import "K93WiFiServer.h"
 #import "K93CenterHTML.h"
+#import "K93CenterSecurity.h"
+#import "K93ExportFormatter.h"
 #import "K93MultipartParser.h"
 #import "K93BookModel.h"
 #import "K93Database.h"
@@ -12,7 +14,8 @@
 #import "K93BookCoverGenerator.h"
 
 #import <UIKit/UIKit.h>
-#import <sqlite3.h>
+#import <QuartzCore/QuartzCore.h>
+#import <Security/SecRandom.h>
 #import <mach/mach.h>
 #import <sys/mount.h>
 #import <sys/resource.h>
@@ -38,6 +41,8 @@
 #define K93_HTTP_MAX_RESTORE_BYTES (64LL * 1024LL * 1024LL)
 #define K93_HTTP_IO_CHUNK_SIZE     65536
 #define K93_MAX_RECENT_UPLOADS     50
+#define K93_MAX_SESSION_TOKENS     16
+#define K93_BG_TASK_CUTOFF_SEC     150.0
 
 NSString * const K93WiFiServerDidUploadFileNotification = @"K93WiFiServerDidUploadFileNotification";
 NSString * const K93WiFiServerDidDeleteFileNotification = @"K93WiFiServerDidDeleteFileNotification";
@@ -258,7 +263,7 @@ static NSString *k93_app_version(void) {
     if ([ver isKindOfClass:[NSString class]] && ver.length > 0) {
         return ver;
     }
-    return @"0.4.0";
+    return @"0.5.0";
 }
 
 static BOOL k93_is_supported_book_filename(NSString *name) {
@@ -287,68 +292,6 @@ static NSString * _Nullable k93_validate_book_url_name(NSString *encodedName) {
         return nil;
     }
     return safeName;
-}
-
-static BOOL k93_sqlite_snapshot(NSString *srcPath, NSString *dstPath) {
-    if (srcPath.length == 0 || dstPath.length == 0) return NO;
-    if (![[NSFileManager defaultManager] fileExistsAtPath:srcPath]) return NO;
-
-    sqlite3 *srcDB = NULL;
-    sqlite3 *dstDB = NULL;
-    if (sqlite3_open_v2(srcPath.UTF8String, &srcDB, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
-        if (srcDB) sqlite3_close(srcDB);
-        return NO;
-    }
-    if (sqlite3_open_v2(dstPath.UTF8String, &dstDB, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL) != SQLITE_OK) {
-        sqlite3_close(srcDB);
-        if (dstDB) sqlite3_close(dstDB);
-        return NO;
-    }
-
-    sqlite3_backup *bk = sqlite3_backup_init(dstDB, "main", srcDB, "main");
-    BOOL ok = NO;
-    if (bk) {
-        int rc = sqlite3_backup_step(bk, -1);
-        sqlite3_backup_finish(bk);
-        ok = (rc == SQLITE_DONE);
-    }
-
-    sqlite3_close(dstDB);
-    sqlite3_close(srcDB);
-    return ok;
-}
-
-static BOOL k93_sqlite_validate_backup(NSString *sqlitePath) {
-    sqlite3 *db = NULL;
-    if (sqlite3_open_v2(sqlitePath.UTF8String, &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
-        if (db) sqlite3_close(db);
-        return NO;
-    }
-
-    BOOL integrityOK = NO;
-    sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(db, "PRAGMA integrity_check;", -1, &stmt, NULL) == SQLITE_OK) {
-        if (sqlite3_step(stmt) == SQLITE_ROW) {
-            const unsigned char *txt = sqlite3_column_text(stmt, 0);
-            if (txt && strcasecmp((const char *)txt, "ok") == 0) {
-                integrityOK = YES;
-            }
-        }
-        sqlite3_finalize(stmt);
-    }
-
-    BOOL hasBooksTable = NO;
-    if (integrityOK) {
-        if (sqlite3_prepare_v2(db, "SELECT name FROM sqlite_master WHERE type='table' AND name='books';", -1, &stmt, NULL) == SQLITE_OK) {
-            if (sqlite3_step(stmt) == SQLITE_ROW) {
-                hasBooksTable = YES;
-            }
-            sqlite3_finalize(stmt);
-        }
-    }
-
-    sqlite3_close(db);
-    return (integrityOK && hasBooksTable);
 }
 
 typedef struct {
@@ -384,6 +327,11 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
     K93ServerMode _serverMode;
     BOOL _pinEnabled;
     NSString *_pinCode;
+    k93_rate_limiter_t _authRateLimiter;
+    NSMutableArray<NSString *> *_sessionTokens;
+    NSUInteger _activeConnections;
+    UIBackgroundTaskIdentifier _bgTaskId;
+    dispatch_source_t _bgCutoffTimer;
 }
 @property (nonatomic, assign, readwrite) uint16_t boundPort;
 @property (nonatomic, assign, readwrite, getter=isRunning) BOOL running;
@@ -483,22 +431,133 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
         _serverMode = K93ServerModeFullControl;
         _pinEnabled = NO;
         _pinCode = @"";
+        k93_rate_limiter_init(&_authRateLimiter);
+        _sessionTokens = [NSMutableArray array];
+        _activeConnections = 0;
+        _bgTaskId = UIBackgroundTaskInvalid;
+        _bgCutoffTimer = nil;
 
         if ([NSThread isMainThread]) {
             [UIDevice currentDevice].batteryMonitoringEnabled = YES;
         }
 
-        [[NSNotificationCenter defaultCenter] addObserver:self
-                                                 selector:@selector(handleModuleRegistryDidChange:)
-                                                     name:K93ModuleRegistryDidChangeNotification
-                                                   object:nil];
+        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+        [nc addObserver:self
+               selector:@selector(handleModuleRegistryDidChange:)
+                   name:K93ModuleRegistryDidChangeNotification
+                 object:nil];
+        [nc addObserver:self
+               selector:@selector(handleAppDidEnterBackground:)
+                   name:UIApplicationDidEnterBackgroundNotification
+                 object:nil];
+        [nc addObserver:self
+               selector:@selector(handleAppWillEnterForeground:)
+                   name:UIApplicationWillEnterForegroundNotification
+                 object:nil];
     }
     return self;
 }
 
 - (void)dealloc {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
+    [self endBackgroundTaskSafely];
     [self stop];
+}
+
+#pragma mark - iOS 8 Background Hygiene (150s Cutoff before 180s Limit)
+
+- (BOOL)hasActiveBackgroundTask {
+    __block BOOL active = NO;
+    dispatch_sync(_statsQueue, ^{
+        active = (self->_bgTaskId != UIBackgroundTaskInvalid);
+    });
+    return active;
+}
+
+- (NSUInteger)activeConnectionCount {
+    __block NSUInteger cnt = 0;
+    dispatch_sync(_statsQueue, ^{
+        cnt = self->_activeConnections;
+    });
+    return cnt;
+}
+
+- (void)cancelBackgroundCutoffTimerLocked {
+    if (_bgCutoffTimer) {
+        dispatch_source_cancel(_bgCutoffTimer);
+        _bgCutoffTimer = nil;
+    }
+}
+
+- (void)endBackgroundTaskSafely {
+    __block UIBackgroundTaskIdentifier tid = UIBackgroundTaskInvalid;
+    dispatch_sync(_statsQueue, ^{
+        [self cancelBackgroundCutoffTimerLocked];
+        tid = self->_bgTaskId;
+        self->_bgTaskId = UIBackgroundTaskInvalid;
+    });
+    if (tid != UIBackgroundTaskInvalid) {
+        if ([NSThread isMainThread]) {
+            [[UIApplication sharedApplication] endBackgroundTask:tid];
+        } else {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [[UIApplication sharedApplication] endBackgroundTask:tid];
+            });
+        }
+    }
+}
+
+- (void)handleBackgroundTaskExpired {
+    /* Stop accepting new connections immediately on background expiry while letting
+     * the OS cleanly suspend without dangling listen sockets. */
+    [self stop];
+    [self endBackgroundTaskSafely];
+}
+
+- (void)handleAppDidEnterBackground:(NSNotification *)note {
+    (void)note;
+    if (!self.running) return;
+
+    UIApplication *app = [UIApplication sharedApplication];
+    if (!app) return;
+
+    __weak typeof(self) weakSelf = self;
+    UIBackgroundTaskIdentifier tid = [app beginBackgroundTaskWithExpirationHandler:^{
+        [weakSelf handleBackgroundTaskExpired];
+    }];
+    if (tid == UIBackgroundTaskInvalid) {
+        [self stop];
+        return;
+    }
+
+    __block UIBackgroundTaskIdentifier prevTid = UIBackgroundTaskInvalid;
+    dispatch_sync(_statsQueue, ^{
+        prevTid = self->_bgTaskId;
+        self->_bgTaskId = tid;
+        [self cancelBackgroundCutoffTimerLocked];
+
+        dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+        if (timer) {
+            dispatch_source_set_timer(timer,
+                                      dispatch_time(DISPATCH_TIME_NOW, (int64_t)(K93_BG_TASK_CUTOFF_SEC * NSEC_PER_SEC)),
+                                      DISPATCH_TIME_FOREVER,
+                                      (uint64_t)(1 * NSEC_PER_SEC));
+            dispatch_source_set_event_handler(timer, ^{
+                [weakSelf handleBackgroundTaskExpired];
+            });
+            self->_bgCutoffTimer = timer;
+            dispatch_resume(timer);
+        }
+    });
+
+    if (prevTid != UIBackgroundTaskInvalid) {
+        [app endBackgroundTask:prevTid];
+    }
+}
+
+- (void)handleAppWillEnterForeground:(NSNotification *)note {
+    (void)note;
+    [self endBackgroundTaskSafely];
 }
 
 - (void)handleModuleRegistryDidChange:(NSNotification *)note {
@@ -540,6 +599,8 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
 - (void)setPinEnabled:(BOOL)pinEnabled {
     dispatch_sync(_statsQueue, ^{
         self->_pinEnabled = pinEnabled;
+        [self->_sessionTokens removeAllObjects];
+        k93_rate_limiter_reset(&self->_authRateLimiter);
     });
 }
 
@@ -555,6 +616,8 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
     NSString *clean = [pinCode stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
     dispatch_sync(_statsQueue, ^{
         self->_pinCode = [clean copy];
+        [self->_sessionTokens removeAllObjects];
+        k93_rate_limiter_reset(&self->_authRateLimiter);
     });
 }
 
@@ -769,6 +832,11 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
         close(fd);
     }
     self.boundPort = 0;
+    dispatch_sync(_statsQueue, ^{
+        [self->_sessionTokens removeAllObjects];
+        k93_rate_limiter_reset(&self->_authRateLimiter);
+    });
+    [self endBackgroundTaskSafely];
     if (wasRunning) {
         [self notifyStateChangeOnMain];
     }
@@ -805,8 +873,54 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
     }
 }
 
+- (NSString *)issueSessionToken {
+    uint8_t raw[16];
+    if (SecRandomCopyBytes(kSecRandomDefault, sizeof(raw), raw) != errSecSuccess) {
+        arc4random_buf(raw, sizeof(raw));
+    }
+    char hex[33];
+    k93_sec_format_token_hex(raw, hex);
+    NSString *token = [NSString stringWithUTF8String:hex];
+    dispatch_sync(_statsQueue, ^{
+        [self->_sessionTokens addObject:token];
+        while (self->_sessionTokens.count > K93_MAX_SESSION_TOKENS) {
+            [self->_sessionTokens removeObjectAtIndex:0];
+        }
+        k93_rate_limiter_reset(&self->_authRateLimiter);
+    });
+    return token;
+}
+
+- (BOOL)isValidSessionToken:(NSString *)token {
+    if (token.length != 32) return NO;
+    __block BOOL matched = NO;
+    dispatch_sync(_statsQueue, ^{
+        for (NSString *candidate in self->_sessionTokens) {
+            if (k93_const_time_equal(token, candidate)) {
+                matched = YES;
+                break;
+            }
+        }
+    });
+    return matched;
+}
+
+- (void)revokeSessionToken:(nullable NSString *)token {
+    if (token.length == 0) return;
+    dispatch_sync(_statsQueue, ^{
+        NSIndexSet *matches = [self->_sessionTokens indexesOfObjectsPassingTest:^BOOL(NSString *cand, NSUInteger idx, BOOL *stop) {
+            (void)idx; (void)stop;
+            return k93_const_time_equal(token, cand);
+        }];
+        if (matches.count > 0) {
+            [self->_sessionTokens removeObjectsAtIndexes:matches];
+        }
+    });
+}
+
 - (BOOL)isRequestAuthorizedWithHeaders:(NSDictionary<NSString *, NSString *> *)headers
                            queryParams:(NSDictionary<NSString *, NSString *> *)queryParams {
+    (void)queryParams;
     K93ServerMode mode = self.serverMode;
     if (mode != K93ServerModeFullControl) {
         return YES;
@@ -823,12 +937,8 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
     if (hdrPin.length > 0 && k93_const_time_equal(hdrPin, expected)) {
         return YES;
     }
-    NSString *cookiePin = k93_extract_cookie(headers[@"cookie"], @"k93_pin");
-    if (cookiePin.length > 0 && k93_const_time_equal(cookiePin, expected)) {
-        return YES;
-    }
-    NSString *queryPin = queryParams[@"pin"];
-    if (queryPin.length > 0 && k93_const_time_equal(queryPin, expected)) {
+    NSString *sessionToken = k93_extract_cookie(headers[@"cookie"], @"k93_session");
+    if (sessionToken.length > 0 && [self isValidSessionToken:sessionToken]) {
         return YES;
     }
     return NO;
@@ -910,6 +1020,18 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
 }
 
 - (void)handleClientFD:(int)fd {
+    dispatch_sync(_statsQueue, ^{
+        self->_activeConnections++;
+    });
+    [self processClientFD:fd];
+    dispatch_sync(_statsQueue, ^{
+        if (self->_activeConnections > 0) {
+            self->_activeConnections--;
+        }
+    });
+}
+
+- (void)processClientFD:(int)fd {
     uint8_t headerBuf[K93_HTTP_MAX_HEADER_SIZE + 1];
     size_t received = 0;
     size_t headerEnd = 0;
@@ -985,6 +1107,34 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
     size_t initialBodyLen = received - headerEnd;
     K93ServerMode mode = self.serverMode;
 
+    /* 0a. Strict Host Header Allowlist (blocks DNS rebinding) */
+    NSString *en0IP = [K93WiFiServer deviceWiFiIPAddress];
+    NSString *hostHeader = headers[@"host"];
+    uint16_t activePort = self.boundPort;
+    if (!k93_sec_validate_host(hostHeader.UTF8String, en0IP.UTF8String, activePort)) {
+        static const char kInvalidHostBody[] = "{\"error\":\"Invalid Host header\"}";
+        k93_send_response(fd, 403, "Forbidden", "application/json; charset=utf-8",
+                          kInvalidHostBody, sizeof(kInvalidHostBody) - 1);
+        close(fd);
+        return;
+    }
+
+    /* 0b. CSRF / Origin Guard on ALL mutating routes (POST/PUT/DELETE/PATCH) */
+    k93_csrf_result_t csrfRes = k93_sec_check_csrf(method.UTF8String,
+                                                   headers[@"x-k93-csrf"].UTF8String,
+                                                   headers[@"origin"].UTF8String,
+                                                   hostHeader.UTF8String,
+                                                   en0IP.UTF8String,
+                                                   activePort);
+    if (csrfRes != K93_CSRF_OK) {
+        NSString *msg = (csrfRes == K93_CSRF_ERR_ORIGIN_MISMATCH)
+            ? @"Origin header mismatch"
+            : @"Missing or invalid X-K93-CSRF header";
+        k93_send_error(fd, 403, "Forbidden", msg);
+        close(fd);
+        return;
+    }
+
     /* 1. Public shell / health / auth status routes */
     if ([method isEqualToString:@"GET"] && ([path isEqualToString:@"/"] || [path isEqualToString:@"/index.html"])) {
         size_t htmlLen = 0;
@@ -1048,8 +1198,10 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
         return;
     }
     if ([method isEqualToString:@"POST"] && [path isEqualToString:@"/api/auth/logout"]) {
+        NSString *tok = k93_extract_cookie(headers[@"cookie"], @"k93_session");
+        [self revokeSessionToken:tok];
         k93_send_json_extra(fd, 200, "OK",
-                            "Set-Cookie: k93_pin=; Path=/; Max-Age=0; SameSite=Strict\r\n",
+                            "Set-Cookie: k93_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict\r\n",
                             @{@"ok": @YES, @"authenticated": @NO});
         close(fd);
         return;
@@ -1095,6 +1247,8 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
         [self handleGetBookmarksFD:fd query:queryParams[@"q"]];
     } else if ([method isEqualToString:@"GET"] && [path isEqualToString:@"/api/bookmarks/export"]) {
         [self handleExportBookmarksFD:fd format:queryParams[@"format"]];
+    } else if ([method isEqualToString:@"GET"] && [path isEqualToString:@"/api/export/highlights"]) {
+        [self handleExportHighlightsFD:fd format:queryParams[@"format"]];
     } else if ([method isEqualToString:@"GET"] && [path isEqualToString:@"/api/opds"]) {
         [self handleGetOPDSFD:fd];
     } else if ([method isEqualToString:@"POST"] && [path isEqualToString:@"/api/opds"]) {
@@ -1132,22 +1286,45 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
                   headers:(NSDictionary<NSString *, NSString *> *)headers
               initialBody:(const uint8_t *)initialBody
            initialBodyLen:(size_t)initialBodyLen {
-    NSDictionary *body = [self readJSONDictionaryFromFD:fd headers:headers initialBody:initialBody initialBodyLen:initialBodyLen];
-    if (!body) return;
-
     NSString *expected = self.pinCode;
     if (!self.pinEnabled || expected.length == 0) {
         k93_send_json_obj(fd, 200, "OK", @{@"ok": @YES, @"authenticated": @YES});
         return;
     }
 
+    __block BOOL allowed = YES;
+    __block int retryAfter = 0;
+    double nowSec = CACurrentMediaTime();
+    dispatch_sync(_statsQueue, ^{
+        allowed = k93_rate_limiter_allow(&self->_authRateLimiter, nowSec, &retryAfter);
+    });
+    if (!allowed) {
+        char extra[64];
+        snprintf(extra, sizeof(extra), "Retry-After: %d\r\n", retryAfter);
+        k93_send_json_extra(fd, 429, "Too Many Requests", extra, @{
+            @"ok": @NO,
+            @"error": @"Too many failed PIN attempts. Wait 60 seconds.",
+            @"retryAfter": @(retryAfter)
+        });
+        return;
+    }
+
+    NSDictionary *body = [self readJSONDictionaryFromFD:fd headers:headers initialBody:initialBody initialBodyLen:initialBodyLen];
+    if (!body) return;
+
     NSString *supplied = [body[@"pin"] isKindOfClass:[NSString class]] ? body[@"pin"] : [body[@"pin"] description];
     if (!supplied || !k93_const_time_equal(supplied, expected)) {
+        double failSec = CACurrentMediaTime();
+        dispatch_sync(_statsQueue, ^{
+            k93_rate_limiter_record_failure(&self->_authRateLimiter, failSec);
+        });
         k93_send_error(fd, 401, "Unauthorized", @"Invalid PIN");
         return;
     }
 
-    NSString *cookieHdr = [NSString stringWithFormat:@"Set-Cookie: k93_pin=%@; Path=/; SameSite=Strict\r\n", expected];
+    NSString *sessionToken = [self issueSessionToken];
+    NSString *cookieHdr = [NSString stringWithFormat:@"Set-Cookie: k93_session=%@; Path=/; HttpOnly; SameSite=Strict\r\n",
+                           sessionToken];
     k93_send_json_extra(fd, 200, "OK", cookieHdr.UTF8String, @{@"ok": @YES, @"authenticated": @YES});
 }
 
@@ -1280,7 +1457,7 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
 
     if ([prefs[@"themeMode"] isKindOfClass:[NSNumber class]]) {
         NSInteger tm = [prefs[@"themeMode"] integerValue];
-        if (tm >= K93ThemeModeDay && tm <= K93ThemeModeNight) {
+        if (tm >= K93ThemeModeDay && tm <= K93ThemeModeWarmNight) {
             [K93Theme setSavedGlobalThemeMode:(K93ThemeMode)tm];
         }
     }
@@ -1367,8 +1544,14 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
     NSString *zipPath = [tmpDir stringByAppendingPathComponent:@"K93Reader-Backup.zip"];
 
     K93Database *db = [K93Database sharedDatabase];
-    [db checkpointWAL];
-    BOOL hasDB = k93_sqlite_snapshot(db.databasePath, snapPath);
+    NSError *bkErr = nil;
+    BOOL hasDB = [db backupDatabaseToPath:snapPath error:&bkErr];
+    if (!hasDB) {
+        [fm removeItemAtPath:tmpDir error:nil];
+        k93_send_error(fd, 500, "Internal Server Error",
+                       bkErr.localizedDescription ?: @"Atomic SQLite hot backup failed");
+        return;
+    }
 
     NSDictionary *prefs = [self currentPreferencesDictionary];
     NSData *prefsData = [NSJSONSerialization dataWithJSONObject:prefs options:NSJSONWritingPrettyPrinted error:nil] ?: [NSData data];
@@ -1398,6 +1581,7 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
     zipOK = zipOK && mz_zip_writer_add_mem(&zip, "manifest.json", manData.bytes, manData.length, MZ_DEFAULT_COMPRESSION);
     zipOK = zipOK && mz_zip_writer_finalize_archive(&zip);
     mz_zip_writer_end(&zip);
+    [fm removeItemAtPath:snapPath error:nil];
 
     if (!zipOK) {
         [fm removeItemAtPath:tmpDir error:nil];
@@ -1528,42 +1712,22 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
 
     if (dbIdx >= 0) {
         NSString *extractedDB = [tmpDir stringByAppendingPathComponent:@"extracted.sqlite"];
-        if (!mz_zip_reader_extract_to_file(&zip, (mz_uint)dbIdx, extractedDB.UTF8String, 0) ||
-            !k93_sqlite_validate_backup(extractedDB)) {
+        if (!mz_zip_reader_extract_to_file(&zip, (mz_uint)dbIdx, extractedDB.UTF8String, 0)) {
             mz_zip_reader_end(&zip);
             [fm removeItemAtPath:tmpDir error:nil];
-            k93_send_error(fd, 400, "Bad Request", @"Corrupt or invalid library.sqlite in backup");
+            k93_send_error(fd, 400, "Bad Request", @"Failed to extract library.sqlite from backup");
             return;
         }
 
-        K93Database *db = [K93Database sharedDatabase];
-        NSString *targetPath = db.databasePath;
-        NSString *bakPath = [targetPath stringByAppendingString:@".pre_restore_bak"];
-        [db close];
-
-        [fm removeItemAtPath:bakPath error:nil];
-        if ([fm fileExistsAtPath:targetPath]) {
-            [fm moveItemAtPath:targetPath toPath:bakPath error:nil];
-        }
-        [fm removeItemAtPath:[targetPath stringByAppendingString:@"-wal"] error:nil];
-        [fm removeItemAtPath:[targetPath stringByAppendingString:@"-shm"] error:nil];
-
-        NSError *mvErr = nil;
-        BOOL placed = [fm moveItemAtPath:extractedDB toPath:targetPath error:&mvErr];
-        NSError *reloadErr = nil;
-        BOOL reloaded = placed && [db reloadFromDiskWithError:&reloadErr];
-        if (!reloaded) {
-            [fm removeItemAtPath:targetPath error:nil];
-            if ([fm fileExistsAtPath:bakPath]) {
-                [fm moveItemAtPath:bakPath toPath:targetPath error:nil];
-            }
-            [db reloadFromDiskWithError:nil];
+        NSError *rstErr = nil;
+        BOOL restored = [[K93Database sharedDatabase] restoreDatabaseFromPath:extractedDB error:&rstErr];
+        if (!restored) {
             mz_zip_reader_end(&zip);
             [fm removeItemAtPath:tmpDir error:nil];
-            k93_send_error(fd, 500, "Internal Server Error", @"Failed to reload restored database");
+            k93_send_error(fd, 400, "Bad Request",
+                           rstErr.localizedDescription ?: @"Corrupt or invalid library.sqlite in backup");
             return;
         }
-        [fm removeItemAtPath:bakPath error:nil];
         restoredDB = YES;
     }
 
@@ -1982,15 +2146,228 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
         }];
     }
 
+    NSMutableArray<NSDictionary *> *anOut = [NSMutableArray array];
+    for (K93AudioNote *an in [db allAudioNotes]) {
+        K93Book *bk = bookById[@(an.bookId)];
+        NSString *bTitle = bk.title.length > 0 ? bk.title : (bk.fileName ?: @"Unknown Audiobook");
+        NSString *bAuthor = bk.author ?: @"";
+        NSString *locStr = K93FormatDurationSeconds(an.timestampSeconds);
+        if (an.chapterTitle.length > 0) {
+            locStr = [NSString stringWithFormat:@"%@ (%@)", locStr, an.chapterTitle];
+        }
+        if (lq) {
+            NSString *hay = [[NSString stringWithFormat:@"%@ %@ %@ %@", bTitle, bAuthor, an.note ?: @"", locStr] lowercaseString];
+            if ([hay rangeOfString:lq].location == NSNotFound) continue;
+        }
+        [anOut addObject:@{
+            @"id": @(an.noteId),
+            @"bookId": @(an.bookId),
+            @"bookTitle": bTitle,
+            @"bookAuthor": bAuthor,
+            @"bookFileName": bk.fileName ?: @"",
+            @"timestampSec": @(an.timestampSeconds),
+            @"chapterIndex": @(an.chapterIndex),
+            @"chapterTitle": an.chapterTitle ?: @"",
+            @"location": locStr,
+            @"note": an.note ?: @"",
+            @"createdAt": @(an.createdAt)
+        }];
+    }
+
     return @{
         @"ok": @YES,
         @"bookmarks": bmOut,
-        @"highlights": hlOut
+        @"highlights": hlOut,
+        @"audioNotes": anOut
     };
 }
 
 - (void)handleGetBookmarksFD:(int)fd query:(nullable NSString *)query {
     k93_send_json_obj(fd, 200, "OK", [self collectBookmarksAndHighlightsFilteredBy:query]);
+}
+
+- (void)handleExportHighlightsFD:(int)fd format:(nullable NSString *)format {
+    NSString *fmt = format.lowercaseString.length > 0 ? format.lowercaseString : @"json";
+    NSArray<K93ExportableNote *> *notes = [[K93Database sharedDatabase] allExportableNotesAndHighlights] ?: @[];
+    double nowEpoch = [[NSDate date] timeIntervalSince1970];
+
+    if ([fmt isEqualToString:@"json"]) {
+        NSMutableArray<NSDictionary *> *items = [NSMutableArray arrayWithCapacity:notes.count];
+        for (K93ExportableNote *n in notes) {
+            [items addObject:@{
+                @"kind": (n.kind == K93ExportableNoteKindAudioNote) ? @"audio_note" : @"highlight",
+                @"id": @(n.recordId),
+                @"bookId": @(n.bookId),
+                @"title": n.bookTitle ?: @"",
+                @"author": n.bookAuthor ?: @"",
+                @"format": n.bookFormat ?: @"",
+                @"quote": n.quoteText ?: @"",
+                @"note": n.noteText ?: @"",
+                @"location": n.location ?: @"",
+                @"color": n.colorHex ?: @"",
+                @"pageIndex": @(n.pageIndex),
+                @"chapterIndex": @(n.chapterIndex),
+                @"timestampSeconds": @(n.timestampSeconds),
+                @"createdAt": @(n.createdAt),
+                @"date": n.createdISODate ?: K93FormatISODate(n.createdAt),
+                @"timestamp": n.createdISOTimestamp ?: K93FormatISOTimestamp(n.createdAt)
+            }];
+        }
+        NSDictionary *payload = @{
+            @"ok": @YES,
+            @"exportedAt": K93FormatISOTimestamp(nowEpoch),
+            @"count": @(items.count),
+            @"items": items
+        };
+        NSData *json = [NSJSONSerialization dataWithJSONObject:payload options:NSJSONWritingPrettyPrinted error:nil] ?: [NSData data];
+        k93_send_response_extra(fd, 200, "OK",
+                                "application/json; charset=utf-8",
+                                "Content-Disposition: attachment; filename=\"K93Reader-Highlights.json\"\r\n",
+                                json.bytes, json.length);
+        return;
+    }
+
+    if ([fmt isEqualToString:@"readwise_csv"]) {
+        size_t count = notes.count;
+        k93_export_entry_t *cEntries = count > 0 ? (k93_export_entry_t *)calloc(count, sizeof(k93_export_entry_t)) : NULL;
+        for (size_t i = 0; i < count; i++) {
+            K93ExportableNote *n = notes[i];
+            cEntries[i].book_title = n.bookTitle.UTF8String;
+            cEntries[i].book_author = n.bookAuthor.UTF8String;
+            cEntries[i].book_format = n.bookFormat.UTF8String;
+            cEntries[i].quote = n.quoteText.UTF8String;
+            cEntries[i].note = n.noteText.UTF8String;
+            cEntries[i].location = n.location.UTF8String;
+            cEntries[i].color = n.colorHex.UTF8String;
+            cEntries[i].url = "";
+            cEntries[i].created_at = n.createdAt;
+            cEntries[i].is_audio_note = (n.kind == K93ExportableNoteKindAudioNote);
+        }
+        size_t csvLen = 0;
+        char *csvBuf = k93_export_format_readwise_csv(cEntries, count, &csvLen);
+        free(cEntries);
+        if (!csvBuf) {
+            k93_send_error(fd, 500, "Internal Server Error", @"Failed to format Readwise CSV");
+            return;
+        }
+        k93_send_response_extra(fd, 200, "OK",
+                                "text/csv; charset=utf-8",
+                                "Content-Disposition: attachment; filename=\"K93Reader-Readwise.csv\"\r\n",
+                                csvBuf, csvLen);
+        free(csvBuf);
+        return;
+    }
+
+    if ([fmt isEqualToString:@"obsidian_zip"]) {
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSString *tmpDir = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                            [NSString stringWithFormat:@"k93_obsidian_%d_%u", getpid(), arc4random()]];
+        [fm createDirectoryAtPath:tmpDir withIntermediateDirectories:YES attributes:nil error:nil];
+        NSString *zipPath = [tmpDir stringByAppendingPathComponent:@"K93Reader-Obsidian.zip"];
+
+        mz_zip_archive zip;
+        memset(&zip, 0, sizeof(zip));
+        if (!mz_zip_writer_init_file(&zip, zipPath.UTF8String, 0)) {
+            [fm removeItemAtPath:tmpDir error:nil];
+            k93_send_error(fd, 500, "Internal Server Error", @"Failed to initialize Obsidian ZIP");
+            return;
+        }
+
+        NSMutableArray<NSNumber *> *orderedBookIds = [NSMutableArray array];
+        NSMutableDictionary<NSNumber *, NSMutableArray<K93ExportableNote *> *> *byBook = [NSMutableDictionary dictionary];
+        for (K93ExportableNote *n in notes) {
+            NSNumber *key = @(n.bookId);
+            NSMutableArray<K93ExportableNote *> *arr = byBook[key];
+            if (!arr) {
+                arr = [NSMutableArray array];
+                byBook[key] = arr;
+                [orderedBookIds addObject:key];
+            }
+            [arr addObject:n];
+        }
+
+        BOOL zipOK = YES;
+        if (orderedBookIds.count == 0) {
+            size_t mdLen = 0;
+            char *emptyMd = k93_export_format_obsidian_md("K93Reader Highlights", "K93Reader", "ARCHIVE",
+                                                          nowEpoch, NULL, 0, &mdLen);
+            if (emptyMd) {
+                zipOK = zipOK && mz_zip_writer_add_mem(&zip, "K93Reader-Highlights.md",
+                                                       emptyMd, mdLen, MZ_DEFAULT_COMPRESSION);
+                free(emptyMd);
+            }
+        } else {
+            NSMutableSet<NSString *> *usedNames = [NSMutableSet set];
+            for (NSNumber *bookKey in orderedBookIds) {
+                NSArray<K93ExportableNote *> *bookNotes = byBook[bookKey];
+                K93ExportableNote *first = bookNotes.firstObject;
+                NSString *bTitle = first.bookTitle.length > 0 ? first.bookTitle : @"Untitled";
+                NSString *bAuthor = first.bookAuthor ?: @"";
+                NSString *bFormat = first.bookFormat ?: @"BOOK";
+
+                size_t cnt = bookNotes.count;
+                k93_export_entry_t *cEntries = (k93_export_entry_t *)calloc(cnt, sizeof(k93_export_entry_t));
+                for (size_t i = 0; i < cnt; i++) {
+                    K93ExportableNote *n = bookNotes[i];
+                    cEntries[i].book_title = n.bookTitle.UTF8String;
+                    cEntries[i].book_author = n.bookAuthor.UTF8String;
+                    cEntries[i].book_format = n.bookFormat.UTF8String;
+                    cEntries[i].quote = n.quoteText.UTF8String;
+                    cEntries[i].note = n.noteText.UTF8String;
+                    cEntries[i].location = n.location.UTF8String;
+                    cEntries[i].color = n.colorHex.UTF8String;
+                    cEntries[i].url = "";
+                    cEntries[i].created_at = n.createdAt;
+                    cEntries[i].is_audio_note = (n.kind == K93ExportableNoteKindAudioNote);
+                }
+
+                size_t mdLen = 0;
+                char *mdBuf = k93_export_format_obsidian_md(bTitle.UTF8String,
+                                                            bAuthor.UTF8String,
+                                                            bFormat.UTF8String,
+                                                            nowEpoch,
+                                                            cEntries,
+                                                            cnt,
+                                                            &mdLen);
+                free(cEntries);
+                if (!mdBuf) {
+                    zipOK = NO;
+                    break;
+                }
+
+                char fnameBuf[128];
+                k93_export_obsidian_filename(bTitle.UTF8String, fnameBuf, sizeof(fnameBuf));
+                NSString *candidate = [NSString stringWithUTF8String:fnameBuf] ?: @"Untitled.md";
+                NSString *finalName = candidate;
+                NSUInteger suffix = 2;
+                while ([usedNames containsObject:finalName.lowercaseString]) {
+                    NSString *base = [candidate stringByDeletingPathExtension];
+                    finalName = [NSString stringWithFormat:@"%@_%lu.md", base, (unsigned long)suffix++];
+                }
+                [usedNames addObject:finalName.lowercaseString];
+
+                zipOK = zipOK && mz_zip_writer_add_mem(&zip, finalName.UTF8String,
+                                                       mdBuf, mdLen, MZ_DEFAULT_COMPRESSION);
+                free(mdBuf);
+                if (!zipOK) break;
+            }
+        }
+
+        zipOK = zipOK && mz_zip_writer_finalize_archive(&zip);
+        mz_zip_writer_end(&zip);
+
+        if (!zipOK) {
+            [fm removeItemAtPath:tmpDir error:nil];
+            k93_send_error(fd, 500, "Internal Server Error", @"Failed to write Obsidian ZIP archive");
+            return;
+        }
+
+        k93_stream_file_fd(fd, zipPath, "application/zip", @"K93Reader-Obsidian.zip");
+        [fm removeItemAtPath:tmpDir error:nil];
+        return;
+    }
+
+    k93_send_error(fd, 400, "Bad Request", @"Unsupported export format. Use obsidian_zip, readwise_csv, or json.");
 }
 
 - (void)handleExportBookmarksFD:(int)fd format:(nullable NSString *)format {

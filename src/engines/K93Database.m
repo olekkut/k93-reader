@@ -2,6 +2,9 @@
 #import "K93SQLiteSchema.h"
 #import <sqlite3.h>
 #import <math.h>
+#import <stdio.h>
+#import <unistd.h>
+#import <errno.h>
 
 NSString *const K93DefaultDatabasePath = @"/var/mobile/Documents/K93Reader/library.sqlite";
 
@@ -55,13 +58,15 @@ static K93Book *K93BookFromStmt(sqlite3_stmt *stmt) {
     b.addedAt             = sqlite3_column_double(stmt, 17);
     b.durationSeconds     = sqlite3_column_double(stmt, 18);
     b.lastPositionSeconds = sqlite3_column_double(stmt, 19);
+    double rate           = sqlite3_column_double(stmt, 20);
+    b.playbackRate        = (rate >= 0.5 && rate <= 3.0) ? rate : 1.0;
     return b;
 }
 
 static const char *const kBookSelectCols =
     "SELECT id, path, filename, title, author, language, format, file_size, file_mtime, "
     "partial_md5, cover_path, total_pages, current_page, current_chapter, char_offset, "
-    "progress, last_opened, added_at, duration_sec, last_position_sec FROM books";
+    "progress, last_opened, added_at, duration_sec, last_position_sec, playback_rate FROM books";
 
 @interface K93Database () {
     sqlite3 *_db;
@@ -112,6 +117,9 @@ static const char *const kBookSelectCols =
         }
         return NO;
     }
+
+    /* Enforce 1 MB SQLite page cache cap on every opened connection */
+    (void)sqlite3_exec(_db, "PRAGMA cache_size = -1024;", NULL, NULL, NULL);
 
     char errBuf[256] = {0};
     rc = k93_db_apply_migrations(_db, errBuf, sizeof(errBuf));
@@ -272,8 +280,8 @@ static const char *const kBookSelectCols =
             const char *sql =
                 "INSERT INTO books(path, filename, title, author, language, format, file_size, "
                 "file_mtime, partial_md5, cover_path, total_pages, current_page, current_chapter, "
-                "char_offset, progress, last_opened, added_at, duration_sec, last_position_sec) "
-                "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);";
+                "char_offset, progress, last_opened, added_at, duration_sec, last_position_sec, playback_rate) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);";
             sqlite3_stmt *stmt = NULL;
             if (sqlite3_prepare_v2(self->_db, sql, -1, &stmt, NULL) == SQLITE_OK) {
                 K93BindString(stmt, 1, book.filePath);
@@ -295,6 +303,8 @@ static const char *const kBookSelectCols =
                 sqlite3_bind_double(stmt, 17, book.addedAt > 0 ? book.addedAt : now);
                 sqlite3_bind_double(stmt, 18, book.durationSeconds > 0.0 ? book.durationSeconds : 0.0);
                 sqlite3_bind_double(stmt, 19, book.lastPositionSeconds > 0.0 ? book.lastPositionSeconds : 0.0);
+                double safeRate = (book.playbackRate >= 0.5 && book.playbackRate <= 3.0) ? book.playbackRate : 1.0;
+                sqlite3_bind_double(stmt, 20, safeRate);
                 sqlite3_step(stmt);
                 sqlite3_finalize(stmt);
             }
@@ -581,18 +591,529 @@ static const char *const kBookSelectCols =
     return found;
 }
 
+- (BOOL)updateAudiobookPlaybackRate:(double)playbackRate forBookId:(int64_t)bookId {
+    if (bookId <= 0) return NO;
+    double safeRate = playbackRate;
+    if (isnan(safeRate) || isinf(safeRate) || safeRate < 0.5) safeRate = 0.75;
+    if (safeRate > 3.0) safeRate = 2.0;
+    __block BOOL ok = NO;
+    dispatch_sync(_queue, ^{
+        if (self->_db == NULL) return;
+        const char *sql = "UPDATE books SET playback_rate=? WHERE id=?;";
+        sqlite3_stmt *stmt = NULL;
+        if (sqlite3_prepare_v2(self->_db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+            sqlite3_bind_double(stmt, 1, safeRate);
+            sqlite3_bind_int64(stmt, 2, bookId);
+            ok = (sqlite3_step(stmt) == SQLITE_DONE);
+            sqlite3_finalize(stmt);
+        }
+    });
+    return ok;
+}
+
+- (double)audiobookPlaybackRateForBookId:(int64_t)bookId {
+    if (bookId <= 0) return 1.0;
+    __block double rate = 1.0;
+    dispatch_sync(_queue, ^{
+        if (self->_db == NULL) return;
+        const char *sql = "SELECT playback_rate FROM books WHERE id=? LIMIT 1;";
+        sqlite3_stmt *stmt = NULL;
+        if (sqlite3_prepare_v2(self->_db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+            sqlite3_bind_int64(stmt, 1, bookId);
+            if (sqlite3_step(stmt) == SQLITE_ROW) {
+                double r = sqlite3_column_double(stmt, 0);
+                if (r >= 0.5 && r <= 3.0) {
+                    rate = r;
+                }
+            }
+            sqlite3_finalize(stmt);
+        }
+    });
+    return rate;
+}
+
+#pragma mark - Audio Notes (Schema v4)
+
+static K93AudioNote *K93AudioNoteFromStmt(sqlite3_stmt *stmt) {
+    K93AudioNote *n = [[K93AudioNote alloc] init];
+    n.noteId           = sqlite3_column_int64(stmt, 0);
+    n.bookId           = sqlite3_column_int64(stmt, 1);
+    n.timestampSeconds = sqlite3_column_double(stmt, 2);
+    n.chapterIndex     = (NSInteger)sqlite3_column_int(stmt, 3);
+    n.chapterTitle     = K93ColString(stmt, 4);
+    n.note             = K93ColString(stmt, 5);
+    n.createdAt        = sqlite3_column_double(stmt, 6);
+    return n;
+}
+
+- (K93AudioNote *)addAudioNote:(K93AudioNote *)audioNote {
+    if (audioNote == nil || audioNote.bookId <= 0) return nil;
+    __block K93AudioNote *out = [audioNote copy];
+    dispatch_sync(_queue, ^{
+        if (self->_db == NULL) {
+            out = nil;
+            return;
+        }
+        double now = out.createdAt > 0.0 ? out.createdAt : [[NSDate date] timeIntervalSince1970];
+        out.createdAt = now;
+        double safeTs = out.timestampSeconds < 0.0 ? 0.0 : out.timestampSeconds;
+        out.timestampSeconds = safeTs;
+        const char *sql =
+            "INSERT INTO audio_notes(book_id, timestamp_sec, chapter_index, chapter_title, note, created_at) "
+            "VALUES(?, ?, ?, ?, ?, ?);";
+        sqlite3_stmt *stmt = NULL;
+        if (sqlite3_prepare_v2(self->_db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+            sqlite3_bind_int64(stmt, 1, out.bookId);
+            sqlite3_bind_double(stmt, 2, safeTs);
+            sqlite3_bind_int(stmt, 3, (int)out.chapterIndex);
+            K93BindString(stmt, 4, out.chapterTitle ?: @"");
+            K93BindString(stmt, 5, out.note ?: @"");
+            sqlite3_bind_double(stmt, 6, now);
+            if (sqlite3_step(stmt) == SQLITE_DONE) {
+                out.noteId = sqlite3_last_insert_rowid(self->_db);
+            } else {
+                out = nil;
+            }
+            sqlite3_finalize(stmt);
+        } else {
+            out = nil;
+        }
+    });
+    return out;
+}
+
+- (BOOL)updateAudioNoteText:(NSString *)note forAudioNoteId:(int64_t)audioNoteId {
+    if (audioNoteId <= 0) return NO;
+    __block BOOL ok = NO;
+    dispatch_sync(_queue, ^{
+        if (self->_db == NULL) return;
+        const char *sql = "UPDATE audio_notes SET note=? WHERE id=?;";
+        sqlite3_stmt *stmt = NULL;
+        if (sqlite3_prepare_v2(self->_db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+            K93BindString(stmt, 1, note ?: @"");
+            sqlite3_bind_int64(stmt, 2, audioNoteId);
+            ok = (sqlite3_step(stmt) == SQLITE_DONE);
+            sqlite3_finalize(stmt);
+        }
+    });
+    return ok;
+}
+
+- (NSArray<K93AudioNote *> *)audioNotesForBookId:(int64_t)bookId {
+    __block NSMutableArray<K93AudioNote *> *list = [NSMutableArray array];
+    dispatch_sync(_queue, ^{
+        if (self->_db == NULL || bookId <= 0) return;
+        const char *sql =
+            "SELECT id, book_id, timestamp_sec, chapter_index, chapter_title, note, created_at "
+            "FROM audio_notes WHERE book_id=? ORDER BY timestamp_sec ASC, created_at ASC;";
+        sqlite3_stmt *stmt = NULL;
+        if (sqlite3_prepare_v2(self->_db, sql, -1, &stmt, NULL) != SQLITE_OK) return;
+        sqlite3_bind_int64(stmt, 1, bookId);
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            [list addObject:K93AudioNoteFromStmt(stmt)];
+        }
+        sqlite3_finalize(stmt);
+    });
+    return list;
+}
+
+- (NSArray<K93AudioNote *> *)allAudioNotes {
+    __block NSMutableArray<K93AudioNote *> *list = [NSMutableArray array];
+    dispatch_sync(_queue, ^{
+        if (self->_db == NULL) return;
+        const char *sql =
+            "SELECT id, book_id, timestamp_sec, chapter_index, chapter_title, note, created_at "
+            "FROM audio_notes ORDER BY created_at DESC;";
+        sqlite3_stmt *stmt = NULL;
+        if (sqlite3_prepare_v2(self->_db, sql, -1, &stmt, NULL) != SQLITE_OK) return;
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            [list addObject:K93AudioNoteFromStmt(stmt)];
+        }
+        sqlite3_finalize(stmt);
+    });
+    return list;
+}
+
+- (BOOL)deleteAudioNoteWithId:(int64_t)audioNoteId {
+    if (audioNoteId <= 0) return NO;
+    __block BOOL ok = NO;
+    dispatch_sync(_queue, ^{
+        if (self->_db == NULL) return;
+        const char *sql = "DELETE FROM audio_notes WHERE id=?;";
+        sqlite3_stmt *stmt = NULL;
+        if (sqlite3_prepare_v2(self->_db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+            sqlite3_bind_int64(stmt, 1, audioNoteId);
+            ok = (sqlite3_step(stmt) == SQLITE_DONE);
+            sqlite3_finalize(stmt);
+        }
+    });
+    return ok;
+}
+
+- (K93Bookmark *)upsertRollingSleepBookmarkForBookId:(int64_t)bookId
+                                    timestampSeconds:(double)timestampSeconds
+                                        chapterIndex:(NSInteger)chapterIndex
+                                             excerpt:(NSString *)excerpt {
+    if (bookId <= 0) return nil;
+    double safeTs = timestampSeconds < 0.0 ? 0.0 : timestampSeconds;
+    NSString *label = @"Sleep timer start";
+    NSString *safeExcerpt = excerpt.length > 0 ? excerpt : K93FormatDurationSeconds(safeTs);
+
+    __block K93Bookmark *result = nil;
+    dispatch_sync(_queue, ^{
+        if (self->_db == NULL) return;
+        double now = [[NSDate date] timeIntervalSince1970];
+        int64_t existingId = 0;
+
+        const char *findSQL = "SELECT id FROM bookmarks WHERE book_id=? AND label=? LIMIT 1;";
+        sqlite3_stmt *findStmt = NULL;
+        if (sqlite3_prepare_v2(self->_db, findSQL, -1, &findStmt, NULL) == SQLITE_OK) {
+            sqlite3_bind_int64(findStmt, 1, bookId);
+            K93BindString(findStmt, 2, label);
+            if (sqlite3_step(findStmt) == SQLITE_ROW) {
+                existingId = sqlite3_column_int64(findStmt, 0);
+            }
+            sqlite3_finalize(findStmt);
+        }
+
+        if (existingId > 0) {
+            const char *updSQL =
+                "UPDATE bookmarks SET page_index=?, chapter_index=?, timestamp_sec=?, excerpt=?, created_at=? "
+                "WHERE id=?;";
+            sqlite3_stmt *updStmt = NULL;
+            if (sqlite3_prepare_v2(self->_db, updSQL, -1, &updStmt, NULL) == SQLITE_OK) {
+                sqlite3_bind_int(updStmt, 1, (int)llround(safeTs));
+                sqlite3_bind_int(updStmt, 2, (int)chapterIndex);
+                sqlite3_bind_double(updStmt, 3, safeTs);
+                K93BindString(updStmt, 4, safeExcerpt);
+                sqlite3_bind_double(updStmt, 5, now);
+                sqlite3_bind_int64(updStmt, 6, existingId);
+                if (sqlite3_step(updStmt) == SQLITE_DONE) {
+                    K93Bookmark *bm = [[K93Bookmark alloc] init];
+                    bm.bookmarkId = existingId;
+                    bm.bookId = bookId;
+                    bm.pageIndex = (NSInteger)llround(safeTs);
+                    bm.chapterIndex = chapterIndex;
+                    bm.timestampSeconds = safeTs;
+                    bm.label = label;
+                    bm.excerpt = safeExcerpt;
+                    bm.createdAt = now;
+                    result = bm;
+                }
+                sqlite3_finalize(updStmt);
+            }
+        } else {
+            const char *insSQL =
+                "INSERT INTO bookmarks(book_id, page_index, chapter_index, char_offset, timestamp_sec, label, excerpt, created_at) "
+                "VALUES(?, ?, ?, 0, ?, ?, ?, ?);";
+            sqlite3_stmt *insStmt = NULL;
+            if (sqlite3_prepare_v2(self->_db, insSQL, -1, &insStmt, NULL) == SQLITE_OK) {
+                sqlite3_bind_int64(insStmt, 1, bookId);
+                sqlite3_bind_int(insStmt, 2, (int)llround(safeTs));
+                sqlite3_bind_int(insStmt, 3, (int)chapterIndex);
+                sqlite3_bind_double(insStmt, 4, safeTs);
+                K93BindString(insStmt, 5, label);
+                K93BindString(insStmt, 6, safeExcerpt);
+                sqlite3_bind_double(insStmt, 7, now);
+                if (sqlite3_step(insStmt) == SQLITE_DONE) {
+                    K93Bookmark *bm = [[K93Bookmark alloc] init];
+                    bm.bookmarkId = sqlite3_last_insert_rowid(self->_db);
+                    bm.bookId = bookId;
+                    bm.pageIndex = (NSInteger)llround(safeTs);
+                    bm.chapterIndex = chapterIndex;
+                    bm.timestampSeconds = safeTs;
+                    bm.label = label;
+                    bm.excerpt = safeExcerpt;
+                    bm.createdAt = now;
+                    result = bm;
+                }
+                sqlite3_finalize(insStmt);
+            }
+        }
+    });
+    return result;
+}
+
+#pragma mark - Atomic Hot Backup, Safe WAL Restore & Study Export Queries (v0.5.0)
+
+- (BOOL)backupDatabaseToPath:(NSString *)destPath error:(NSError **)error {
+    if (destPath.length == 0) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"K93Database"
+                                         code:SQLITE_MISUSE
+                                     userInfo:@{ NSLocalizedDescriptionKey: @"Backup destination path is empty" }];
+        }
+        return NO;
+    }
+
+    NSString *destDir = [destPath stringByDeletingLastPathComponent];
+    if (destDir.length > 0) {
+        [[NSFileManager defaultManager] createDirectoryAtPath:destDir
+                                  withIntermediateDirectories:YES
+                                                   attributes:nil
+                                                        error:nil];
+    }
+
+    __block BOOL ok = NO;
+    __block NSError *localErr = nil;
+    dispatch_sync(_queue, ^{
+        if (self->_db == NULL) {
+            localErr = [NSError errorWithDomain:@"K93Database"
+                                           code:SQLITE_MISUSE
+                                       userInfo:@{ NSLocalizedDescriptionKey: @"Database is not open" }];
+            return;
+        }
+        char errBuf[256] = {0};
+        int rc = k93_db_backup_file(self->_db, destPath.UTF8String, errBuf, sizeof(errBuf));
+        if (rc == SQLITE_OK) {
+            ok = YES;
+        } else {
+            NSString *msg = errBuf[0] ? [NSString stringWithUTF8String:errBuf] : @"sqlite3_backup failed";
+            localErr = [NSError errorWithDomain:@"K93Database"
+                                           code:rc
+                                       userInfo:@{ NSLocalizedDescriptionKey: msg ?: @"sqlite3_backup failed" }];
+        }
+    });
+
+    if (!ok && error && localErr) {
+        *error = localErr;
+    }
+    return ok;
+}
+
+- (BOOL)restoreDatabaseFromPath:(NSString *)srcPath error:(NSError **)error {
+    if (srcPath.length == 0 || ![[NSFileManager defaultManager] fileExistsAtPath:srcPath]) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"K93Database"
+                                         code:ENOENT
+                                     userInfo:@{ NSLocalizedDescriptionKey: @"Restore source database file not found" }];
+        }
+        return NO;
+    }
+
+    __block BOOL ok = NO;
+    __block NSError *localErr = nil;
+    dispatch_sync(_queue, ^{
+        if (self->_databasePath.length == 0 || [self->_databasePath isEqualToString:@":memory:"]) {
+            localErr = [NSError errorWithDomain:@"K93Database"
+                                           code:SQLITE_MISUSE
+                                       userInfo:@{ NSLocalizedDescriptionKey: @"Cannot restore into in-memory database" }];
+            return;
+        }
+
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSString *stagedPath = [self->_databasePath stringByAppendingString:@".restore.tmp"];
+        NSString *rollbackPath = [self->_databasePath stringByAppendingString:@".pre-restore.bak"];
+
+        [fm removeItemAtPath:stagedPath error:nil];
+        [fm removeItemAtPath:[stagedPath stringByAppendingString:@"-wal"] error:nil];
+        [fm removeItemAtPath:[stagedPath stringByAppendingString:@"-shm"] error:nil];
+        [fm removeItemAtPath:rollbackPath error:nil];
+
+        NSError *copyErr = nil;
+        if (![fm copyItemAtPath:srcPath toPath:stagedPath error:&copyErr]) {
+            localErr = copyErr ?: [NSError errorWithDomain:@"K93Database"
+                                                      code:EIO
+                                                  userInfo:@{ NSLocalizedDescriptionKey: @"Failed to stage restore database" }];
+            return;
+        }
+
+        /* Validate integrity on staged copy BEFORE touching live database */
+        char integrityErr[256] = {0};
+        int vrc = k93_db_verify_integrity(stagedPath.UTF8String, integrityErr, sizeof(integrityErr));
+        if (vrc != SQLITE_OK) {
+            [fm removeItemAtPath:stagedPath error:nil];
+            [fm removeItemAtPath:[stagedPath stringByAppendingString:@"-wal"] error:nil];
+            [fm removeItemAtPath:[stagedPath stringByAppendingString:@"-shm"] error:nil];
+            NSString *msg = integrityErr[0]
+                ? [NSString stringWithUTF8String:integrityErr]
+                : @"PRAGMA integrity_check failed on restore source";
+            localErr = [NSError errorWithDomain:@"K93Database"
+                                           code:vrc
+                                       userInfo:@{ NSLocalizedDescriptionKey: msg ?: @"Integrity check failed" }];
+            return;
+        }
+
+        /* Best-effort hot snapshot of current DB for rollback if reopen fails */
+        BOOL hasRollback = NO;
+        if (self->_db != NULL) {
+            if (k93_db_backup_file(self->_db, rollbackPath.UTF8String, NULL, 0) == SQLITE_OK) {
+                hasRollback = YES;
+            }
+            sqlite3_close(self->_db);
+            self->_db = NULL;
+        }
+
+        /* Unlink old WAL and SHM sidecars before atomic swap */
+        NSString *walPath = [self->_databasePath stringByAppendingString:@"-wal"];
+        NSString *shmPath = [self->_databasePath stringByAppendingString:@"-shm"];
+        (void)unlink(walPath.UTF8String);
+        (void)unlink(shmPath.UTF8String);
+
+        if (rename(stagedPath.UTF8String, self->_databasePath.UTF8String) != 0) {
+            int savedErrno = errno;
+            [fm removeItemAtPath:stagedPath error:nil];
+            if (hasRollback) {
+                (void)rename(rollbackPath.UTF8String, self->_databasePath.UTF8String);
+            }
+            [self openLockedWithError:nil];
+            localErr = [NSError errorWithDomain:@"K93Database"
+                                           code:savedErrno
+                                       userInfo:@{ NSLocalizedDescriptionKey: @"Atomic database swap failed" }];
+            return;
+        }
+
+        /* Ensure no stale WAL/SHM sidecars exist before reopening */
+        (void)unlink(walPath.UTF8String);
+        (void)unlink(shmPath.UTF8String);
+
+        NSError *openErr = nil;
+        if (![self openLockedWithError:&openErr]) {
+            if (hasRollback) {
+                (void)unlink(walPath.UTF8String);
+                (void)unlink(shmPath.UTF8String);
+                (void)rename(rollbackPath.UTF8String, self->_databasePath.UTF8String);
+                [self openLockedWithError:nil];
+            }
+            localErr = openErr ?: [NSError errorWithDomain:@"K93Database"
+                                                      code:SQLITE_ERROR
+                                                  userInfo:@{ NSLocalizedDescriptionKey: @"Failed to reopen restored database" }];
+            return;
+        }
+
+        [fm removeItemAtPath:rollbackPath error:nil];
+        ok = YES;
+    });
+
+    if (!ok && error && localErr) {
+        *error = localErr;
+    }
+    return ok;
+}
+
+- (NSArray<K93ExportableNote *> *)exportableNotesLockedForBookId:(int64_t)bookId {
+    if (_db == NULL) return @[];
+    NSMutableArray<K93ExportableNote *> *results = [NSMutableArray array];
+
+    /* 1. Text Highlights & Notes */
+    const char *hlSQL = (bookId > 0)
+        ? "SELECT h.id, h.book_id, b.title, b.author, b.format, h.chapter_index, h.page_index, "
+          "h.selected_text, h.note, h.color_hex, h.created_at "
+          "FROM highlights h INNER JOIN books b ON b.id = h.book_id "
+          "WHERE h.book_id=? "
+          "ORDER BY b.title COLLATE NOCASE ASC, h.chapter_index ASC, h.char_offset ASC, h.created_at ASC;"
+        : "SELECT h.id, h.book_id, b.title, b.author, b.format, h.chapter_index, h.page_index, "
+          "h.selected_text, h.note, h.color_hex, h.created_at "
+          "FROM highlights h INNER JOIN books b ON b.id = h.book_id "
+          "ORDER BY b.title COLLATE NOCASE ASC, h.chapter_index ASC, h.char_offset ASC, h.created_at ASC;";
+
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(_db, hlSQL, -1, &stmt, NULL) == SQLITE_OK) {
+        if (bookId > 0) {
+            sqlite3_bind_int64(stmt, 1, bookId);
+        }
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            K93ExportableNote *item = [[K93ExportableNote alloc] init];
+            item.kind = K93ExportableNoteKindHighlight;
+            item.recordId = sqlite3_column_int64(stmt, 0);
+            item.bookId = sqlite3_column_int64(stmt, 1);
+            item.bookTitle = K93ColString(stmt, 2);
+            item.bookAuthor = K93ColString(stmt, 3);
+            item.bookFormat = K93BookFormatString((K93BookFormat)sqlite3_column_int(stmt, 4));
+            item.chapterIndex = (NSInteger)sqlite3_column_int(stmt, 5);
+            item.pageIndex = (NSInteger)sqlite3_column_int(stmt, 6);
+            item.quoteText = K93ColString(stmt, 7);
+            item.noteText = K93ColString(stmt, 8);
+            item.colorHex = K93ColString(stmt, 9);
+            item.createdAt = sqlite3_column_double(stmt, 10);
+            item.timestampSeconds = -1.0;
+            item.location = [NSString stringWithFormat:@"Page %ld", (long)(item.pageIndex + 1)];
+            item.createdISODate = K93FormatISODate(item.createdAt);
+            item.createdISOTimestamp = K93FormatISOTimestamp(item.createdAt);
+            [results addObject:item];
+        }
+        sqlite3_finalize(stmt);
+    }
+
+    /* 2. Audiobook Timestamp Notes */
+    const char *anSQL = (bookId > 0)
+        ? "SELECT a.id, a.book_id, b.title, b.author, b.format, a.timestamp_sec, a.chapter_index, "
+          "a.chapter_title, a.note, a.created_at "
+          "FROM audio_notes a INNER JOIN books b ON b.id = a.book_id "
+          "WHERE a.book_id=? "
+          "ORDER BY b.title COLLATE NOCASE ASC, a.timestamp_sec ASC, a.created_at ASC;"
+        : "SELECT a.id, a.book_id, b.title, b.author, b.format, a.timestamp_sec, a.chapter_index, "
+          "a.chapter_title, a.note, a.created_at "
+          "FROM audio_notes a INNER JOIN books b ON b.id = a.book_id "
+          "ORDER BY b.title COLLATE NOCASE ASC, a.timestamp_sec ASC, a.created_at ASC;";
+
+    stmt = NULL;
+    if (sqlite3_prepare_v2(_db, anSQL, -1, &stmt, NULL) == SQLITE_OK) {
+        if (bookId > 0) {
+            sqlite3_bind_int64(stmt, 1, bookId);
+        }
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            K93ExportableNote *item = [[K93ExportableNote alloc] init];
+            item.kind = K93ExportableNoteKindAudioNote;
+            item.recordId = sqlite3_column_int64(stmt, 0);
+            item.bookId = sqlite3_column_int64(stmt, 1);
+            item.bookTitle = K93ColString(stmt, 2);
+            item.bookAuthor = K93ColString(stmt, 3);
+            item.bookFormat = K93BookFormatString((K93BookFormat)sqlite3_column_int(stmt, 4));
+            item.timestampSeconds = sqlite3_column_double(stmt, 5);
+            item.chapterIndex = (NSInteger)sqlite3_column_int(stmt, 6);
+            NSString *chapTitle = K93ColString(stmt, 7);
+            NSString *tsStr = K93FormatDurationSeconds(item.timestampSeconds);
+            item.noteText = K93ColString(stmt, 8);
+            item.createdAt = sqlite3_column_double(stmt, 9);
+            item.pageIndex = (NSInteger)llround(item.timestampSeconds);
+            item.location = chapTitle.length > 0
+                ? [NSString stringWithFormat:@"%@ (%@)", tsStr, chapTitle]
+                : tsStr;
+            item.quoteText = chapTitle.length > 0
+                ? [NSString stringWithFormat:@"Audio note at %@ in %@", tsStr, chapTitle]
+                : [NSString stringWithFormat:@"Audio note at %@", tsStr];
+            item.colorHex = @"";
+            item.createdISODate = K93FormatISODate(item.createdAt);
+            item.createdISOTimestamp = K93FormatISOTimestamp(item.createdAt);
+            [results addObject:item];
+        }
+        sqlite3_finalize(stmt);
+    }
+
+    return results;
+}
+
+- (NSArray<K93ExportableNote *> *)allExportableNotesAndHighlights {
+    __block NSArray<K93ExportableNote *> *out = @[];
+    dispatch_sync(_queue, ^{
+        out = [self exportableNotesLockedForBookId:0];
+    });
+    return out;
+}
+
+- (NSArray<K93ExportableNote *> *)exportableNotesAndHighlightsForBookId:(int64_t)bookId {
+    if (bookId <= 0) return @[];
+    __block NSArray<K93ExportableNote *> *out = @[];
+    dispatch_sync(_queue, ^{
+        out = [self exportableNotesLockedForBookId:bookId];
+    });
+    return out;
+}
+
 #pragma mark - Bookmarks
 
 static K93Bookmark *K93BookmarkFromStmt(sqlite3_stmt *stmt) {
     K93Bookmark *bm = [[K93Bookmark alloc] init];
-    bm.bookmarkId   = sqlite3_column_int64(stmt, 0);
-    bm.bookId       = sqlite3_column_int64(stmt, 1);
-    bm.pageIndex    = (NSInteger)sqlite3_column_int(stmt, 2);
-    bm.chapterIndex = (NSInteger)sqlite3_column_int(stmt, 3);
-    bm.charOffset   = (NSInteger)sqlite3_column_int(stmt, 4);
-    bm.label        = K93ColString(stmt, 5);
-    bm.excerpt      = K93ColString(stmt, 6);
-    bm.createdAt    = sqlite3_column_double(stmt, 7);
+    bm.bookmarkId       = sqlite3_column_int64(stmt, 0);
+    bm.bookId           = sqlite3_column_int64(stmt, 1);
+    bm.pageIndex        = (NSInteger)sqlite3_column_int(stmt, 2);
+    bm.chapterIndex     = (NSInteger)sqlite3_column_int(stmt, 3);
+    bm.charOffset       = (NSInteger)sqlite3_column_int(stmt, 4);
+    bm.label            = K93ColString(stmt, 5);
+    bm.excerpt          = K93ColString(stmt, 6);
+    bm.createdAt        = sqlite3_column_double(stmt, 7);
+    bm.timestampSeconds = sqlite3_column_double(stmt, 8);
     return bm;
 }
 
@@ -607,17 +1128,18 @@ static K93Bookmark *K93BookmarkFromStmt(sqlite3_stmt *stmt) {
         double now = out.createdAt > 0 ? out.createdAt : [[NSDate date] timeIntervalSince1970];
         out.createdAt = now;
         const char *sql =
-            "INSERT INTO bookmarks(book_id, page_index, chapter_index, char_offset, label, excerpt, created_at) "
-            "VALUES(?, ?, ?, ?, ?, ?, ?);";
+            "INSERT INTO bookmarks(book_id, page_index, chapter_index, char_offset, timestamp_sec, label, excerpt, created_at) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?);";
         sqlite3_stmt *stmt = NULL;
         if (sqlite3_prepare_v2(self->_db, sql, -1, &stmt, NULL) == SQLITE_OK) {
             sqlite3_bind_int64(stmt, 1, out.bookId);
             sqlite3_bind_int(stmt, 2, (int)out.pageIndex);
             sqlite3_bind_int(stmt, 3, (int)out.chapterIndex);
             sqlite3_bind_int(stmt, 4, (int)out.charOffset);
-            K93BindString(stmt, 5, out.label ?: @"");
-            K93BindString(stmt, 6, out.excerpt ?: @"");
-            sqlite3_bind_double(stmt, 7, now);
+            sqlite3_bind_double(stmt, 5, out.timestampSeconds);
+            K93BindString(stmt, 6, out.label ?: @"");
+            K93BindString(stmt, 7, out.excerpt ?: @"");
+            sqlite3_bind_double(stmt, 8, now);
             if (sqlite3_step(stmt) == SQLITE_DONE) {
                 out.bookmarkId = sqlite3_last_insert_rowid(self->_db);
             } else {
@@ -636,7 +1158,7 @@ static K93Bookmark *K93BookmarkFromStmt(sqlite3_stmt *stmt) {
     dispatch_sync(_queue, ^{
         if (self->_db == NULL || bookId <= 0) return;
         const char *sql =
-            "SELECT id, book_id, page_index, chapter_index, char_offset, label, excerpt, created_at "
+            "SELECT id, book_id, page_index, chapter_index, char_offset, label, excerpt, created_at, timestamp_sec "
             "FROM bookmarks WHERE book_id=? ORDER BY created_at DESC;";
         sqlite3_stmt *stmt = NULL;
         if (sqlite3_prepare_v2(self->_db, sql, -1, &stmt, NULL) != SQLITE_OK) return;
@@ -654,7 +1176,7 @@ static K93Bookmark *K93BookmarkFromStmt(sqlite3_stmt *stmt) {
     dispatch_sync(_queue, ^{
         if (self->_db == NULL) return;
         const char *sql =
-            "SELECT id, book_id, page_index, chapter_index, char_offset, label, excerpt, created_at "
+            "SELECT id, book_id, page_index, chapter_index, char_offset, label, excerpt, created_at, timestamp_sec "
             "FROM bookmarks ORDER BY created_at DESC;";
         sqlite3_stmt *stmt = NULL;
         if (sqlite3_prepare_v2(self->_db, sql, -1, &stmt, NULL) != SQLITE_OK) return;
@@ -811,7 +1333,7 @@ static K93Highlight *K93HighlightFromStmt(sqlite3_stmt *stmt) {
         if (self->_db == NULL || bookId <= 0) return;
         const char *sql =
             "SELECT theme_mode, font_family, font_size, line_height, margin_h, margin_v, "
-            "text_alignment, pdf_crop_mode, reading_direction, two_page_spread, show_footer "
+            "text_alignment, pdf_crop_mode, reading_direction, two_page_spread, show_footer, column_mode "
             "FROM book_settings WHERE book_id=? LIMIT 1;";
         sqlite3_stmt *stmt = NULL;
         if (sqlite3_prepare_v2(self->_db, sql, -1, &stmt, NULL) != SQLITE_OK) return;
@@ -819,7 +1341,7 @@ static K93Highlight *K93HighlightFromStmt(sqlite3_stmt *stmt) {
         if (sqlite3_step(stmt) == SQLITE_ROW) {
             s.themeMode        = (K93ThemeMode)sqlite3_column_int(stmt, 0);
             NSString *ff       = K93ColString(stmt, 1);
-            s.fontFamily       = ff.length ? ff : @"Georgia";
+            s.fontFamily       = ff.length ? ff : @"Literata";
             s.fontSize         = (CGFloat)sqlite3_column_double(stmt, 2);
             s.lineHeight       = (CGFloat)sqlite3_column_double(stmt, 3);
             s.marginHorizontal = (CGFloat)sqlite3_column_double(stmt, 4);
@@ -829,6 +1351,9 @@ static K93Highlight *K93HighlightFromStmt(sqlite3_stmt *stmt) {
             s.readingDirection = (K93ReadingDirection)sqlite3_column_int(stmt, 8);
             s.twoPageSpread    = (sqlite3_column_int(stmt, 9) != 0);
             s.showFooter       = (sqlite3_column_int(stmt, 10) != 0);
+            NSInteger cm       = (NSInteger)sqlite3_column_int(stmt, 11);
+            s.columnMode       = (cm >= K93ColumnModeAuto && cm <= K93ColumnModeTwo) ? (K93ColumnMode)cm : K93ColumnModeAuto;
+            s.rememberPerBook  = YES;
         }
         sqlite3_finalize(stmt);
     });
@@ -844,13 +1369,13 @@ static K93Highlight *K93HighlightFromStmt(sqlite3_stmt *stmt) {
         const char *sql =
             "INSERT OR REPLACE INTO book_settings("
             "book_id, theme_mode, font_family, font_size, line_height, margin_h, margin_v, "
-            "text_alignment, pdf_crop_mode, reading_direction, two_page_spread, show_footer, updated_at) "
-            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);";
+            "text_alignment, pdf_crop_mode, reading_direction, two_page_spread, show_footer, column_mode, updated_at) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);";
         sqlite3_stmt *stmt = NULL;
         if (sqlite3_prepare_v2(self->_db, sql, -1, &stmt, NULL) == SQLITE_OK) {
             sqlite3_bind_int64(stmt, 1, settings.bookId);
             sqlite3_bind_int(stmt, 2, (int)settings.themeMode);
-            K93BindString(stmt, 3, settings.fontFamily.length ? settings.fontFamily : @"Georgia");
+            K93BindString(stmt, 3, settings.fontFamily.length ? settings.fontFamily : @"Literata");
             sqlite3_bind_double(stmt, 4, settings.fontSize);
             sqlite3_bind_double(stmt, 5, settings.lineHeight);
             sqlite3_bind_double(stmt, 6, settings.marginHorizontal);
@@ -860,7 +1385,40 @@ static K93Highlight *K93HighlightFromStmt(sqlite3_stmt *stmt) {
             sqlite3_bind_int(stmt, 10, (int)settings.readingDirection);
             sqlite3_bind_int(stmt, 11, settings.twoPageSpread ? 1 : 0);
             sqlite3_bind_int(stmt, 12, settings.showFooter ? 1 : 0);
-            sqlite3_bind_double(stmt, 13, now);
+            sqlite3_bind_int(stmt, 13, (int)settings.columnMode);
+            sqlite3_bind_double(stmt, 14, now);
+            ok = (sqlite3_step(stmt) == SQLITE_DONE);
+            sqlite3_finalize(stmt);
+        }
+    });
+    return ok;
+}
+
+- (BOOL)hasSavedSettingsForBookId:(int64_t)bookId {
+    if (bookId <= 0) return NO;
+    __block BOOL found = NO;
+    dispatch_sync(_queue, ^{
+        if (self->_db == NULL) return;
+        const char *sql = "SELECT 1 FROM book_settings WHERE book_id=? LIMIT 1;";
+        sqlite3_stmt *stmt = NULL;
+        if (sqlite3_prepare_v2(self->_db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+            sqlite3_bind_int64(stmt, 1, bookId);
+            found = (sqlite3_step(stmt) == SQLITE_ROW);
+            sqlite3_finalize(stmt);
+        }
+    });
+    return found;
+}
+
+- (BOOL)deleteSettingsForBookId:(int64_t)bookId {
+    if (bookId <= 0) return NO;
+    __block BOOL ok = NO;
+    dispatch_sync(_queue, ^{
+        if (self->_db == NULL) return;
+        const char *sql = "DELETE FROM book_settings WHERE book_id=?;";
+        sqlite3_stmt *stmt = NULL;
+        if (sqlite3_prepare_v2(self->_db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+            sqlite3_bind_int64(stmt, 1, bookId);
             ok = (sqlite3_step(stmt) == SQLITE_DONE);
             sqlite3_finalize(stmt);
         }

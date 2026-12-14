@@ -1,5 +1,6 @@
 #import "K93CoreTextPaginator.h"
 #import "K93Database.h"
+#import "K93FontManager.h"
 #import "K93EPUBParser.h"
 #import "K93FB2Parser.h"
 #import "K93MOBIParser.h"
@@ -19,70 +20,113 @@ static NSString *const kK93ImageInfoAttr    = @"K93ImageInfo";
 @implementation K93TextLayoutConfig
 
 + (NSArray<NSString *> *)availableFontFamilies {
-    return @[
-        @"Georgia",
-        @"Palatino",
-        @"Baskerville",
-        @"Charter",
-        @"Avenir",
-        @"Helvetica Neue",
-        @"Courier"
-    ];
+    return [K93FontManager availableFontFamilies];
 }
 
 + (instancetype)configFromSettings:(K93BookSettings *)settings viewportSize:(CGSize)viewportSize {
     K93TextLayoutConfig *cfg = [[K93TextLayoutConfig alloc] init];
     K93BookSettings *s = settings ?: [K93BookSettings defaultSettingsForBookId:0];
 
-    cfg.fontFamily       = s.fontFamily.length > 0 ? s.fontFamily : @"Georgia";
+    cfg.fontFamily       = [K93FontManager normalizedFontFamily:s.fontFamily];
     cfg.fontSize         = fmin(34.0, fmax(12.0, s.fontSize > 0 ? s.fontSize : 19.0));
     cfg.lineHeight       = fmin(1.8, fmax(1.1, s.lineHeight > 0 ? s.lineHeight : 1.45));
-    cfg.marginHorizontal = fmin(120.0, fmax(16.0, s.marginHorizontal));
-    cfg.marginVertical   = fmin(100.0, fmax(16.0, s.marginVertical));
+    CGFloat rawMarginH   = (s.marginHorizontal > 0.5) ? s.marginHorizontal : 72.0;
+    CGFloat rawMarginV   = (s.marginVertical > 0.5) ? s.marginVertical : 36.0;
+    cfg.marginHorizontal = fmin(120.0, fmax(16.0, rawMarginH));
+    cfg.marginVertical   = fmin(100.0, fmax(16.0, rawMarginV));
     cfg.alignment        = s.textAlignment;
+    cfg.columnMode       = (s.columnMode >= K93ColumnModeAuto && s.columnMode <= K93ColumnModeTwo)
+        ? s.columnMode
+        : K93ColumnModeAuto;
     cfg.themeMode        = s.themeMode;
     cfg.viewportSize     = viewportSize;
 
     switch (s.themeMode) {
         case K93ThemeModeSepia:
-            cfg.backgroundColor     = [UIColor colorWithRed:0.965 green:0.937 blue:0.878 alpha:1.0];
-            cfg.textColor           = [UIColor colorWithRed:0.231 green:0.180 blue:0.118 alpha:1.0];
-            cfg.accentColor         = [UIColor colorWithRed:0.549 green:0.290 blue:0.110 alpha:1.0];
-            cfg.codeBackgroundColor = [UIColor colorWithRed:0.918 green:0.878 blue:0.784 alpha:1.0];
-            cfg.mutedTextColor      = [UIColor colorWithRed:0.478 green:0.416 blue:0.337 alpha:1.0];
+            /* Warm Sepia: Canvas #F0E6D2, Ink #2D241C, Muted #6E5E4E, Accent #7A4B2A */
+            cfg.backgroundColor     = [UIColor colorWithRed:0xF0 / 255.0 green:0xE6 / 255.0 blue:0xD2 / 255.0 alpha:1.0];
+            cfg.textColor           = [UIColor colorWithRed:0x2D / 255.0 green:0x24 / 255.0 blue:0x1C / 255.0 alpha:1.0];
+            cfg.accentColor         = [UIColor colorWithRed:0x7A / 255.0 green:0x4B / 255.0 blue:0x2A / 255.0 alpha:1.0];
+            cfg.codeBackgroundColor = [UIColor colorWithRed:0xE7 / 255.0 green:0xDC / 255.0 blue:0xC5 / 255.0 alpha:1.0];
+            cfg.mutedTextColor      = [UIColor colorWithRed:0x6E / 255.0 green:0x5E / 255.0 blue:0x4E / 255.0 alpha:1.0];
             break;
         case K93ThemeModeEInk:
-            cfg.backgroundColor     = [UIColor whiteColor];
-            cfg.textColor           = [UIColor blackColor];
-            cfg.accentColor         = [UIColor blackColor];
-            cfg.codeBackgroundColor = [UIColor colorWithWhite:0.91 alpha:1.0];
-            cfg.mutedTextColor      = [UIColor colorWithWhite:0.22 alpha:1.0];
+            /* E-Ink Matte: Canvas #E6E4DE, Ink #1A1A1A, Muted #555450, Accent #222222 */
+            cfg.backgroundColor     = [UIColor colorWithRed:0xE6 / 255.0 green:0xE4 / 255.0 blue:0xDE / 255.0 alpha:1.0];
+            cfg.textColor           = [UIColor colorWithRed:0x1A / 255.0 green:0x1A / 255.0 blue:0x1A / 255.0 alpha:1.0];
+            cfg.accentColor         = [UIColor colorWithRed:0x22 / 255.0 green:0x22 / 255.0 blue:0x22 / 255.0 alpha:1.0];
+            cfg.codeBackgroundColor = [UIColor colorWithRed:0xDC / 255.0 green:0xDA / 255.0 blue:0xD3 / 255.0 alpha:1.0];
+            cfg.mutedTextColor      = [UIColor colorWithRed:0x55 / 255.0 green:0x54 / 255.0 blue:0x50 / 255.0 alpha:1.0];
             break;
         case K93ThemeModeNight:
-            cfg.backgroundColor     = [UIColor colorWithRed:0.086 green:0.086 blue:0.094 alpha:1.0];
-            cfg.textColor           = [UIColor colorWithRed:0.839 green:0.839 blue:0.824 alpha:1.0];
-            cfg.accentColor         = [UIColor colorWithRed:0.435 green:0.659 blue:0.863 alpha:1.0];
-            cfg.codeBackgroundColor = [UIColor colorWithRed:0.145 green:0.145 blue:0.161 alpha:1.0];
-            cfg.mutedTextColor      = [UIColor colorWithRed:0.557 green:0.557 blue:0.576 alpha:1.0];
+            /* Night IPS (Slate): Canvas #16181C, Ink #C8CCD2, Muted #888E99, Accent #7BA8C7 */
+            cfg.backgroundColor     = [UIColor colorWithRed:0x16 / 255.0 green:0x18 / 255.0 blue:0x1C / 255.0 alpha:1.0];
+            cfg.textColor           = [UIColor colorWithRed:0xC8 / 255.0 green:0xCC / 255.0 blue:0xD2 / 255.0 alpha:1.0];
+            cfg.accentColor         = [UIColor colorWithRed:0x7B / 255.0 green:0xA8 / 255.0 blue:0xC7 / 255.0 alpha:1.0];
+            cfg.codeBackgroundColor = [UIColor colorWithRed:0x1E / 255.0 green:0x21 / 255.0 blue:0x27 / 255.0 alpha:1.0];
+            cfg.mutedTextColor      = [UIColor colorWithRed:0x88 / 255.0 green:0x8E / 255.0 blue:0x99 / 255.0 alpha:1.0];
+            break;
+        case K93ThemeModeWarmNight:
+            /* Warm Night: Canvas #181715, Ink #CBC4B8, Muted #8E877D, Accent #C49A6C */
+            cfg.backgroundColor     = [UIColor colorWithRed:0x18 / 255.0 green:0x17 / 255.0 blue:0x15 / 255.0 alpha:1.0];
+            cfg.textColor           = [UIColor colorWithRed:0xCB / 255.0 green:0xC4 / 255.0 blue:0xB8 / 255.0 alpha:1.0];
+            cfg.accentColor         = [UIColor colorWithRed:0xC4 / 255.0 green:0x9A / 255.0 blue:0x6C / 255.0 alpha:1.0];
+            cfg.codeBackgroundColor = [UIColor colorWithRed:0x21 / 255.0 green:0x1F / 255.0 blue:0x1C / 255.0 alpha:1.0];
+            cfg.mutedTextColor      = [UIColor colorWithRed:0x8E / 255.0 green:0x87 / 255.0 blue:0x7D / 255.0 alpha:1.0];
             break;
         case K93ThemeModeDay:
         default:
-            cfg.backgroundColor     = [UIColor colorWithRed:0.992 green:0.992 blue:0.984 alpha:1.0];
-            cfg.textColor           = [UIColor colorWithRed:0.110 green:0.110 blue:0.118 alpha:1.0];
-            cfg.accentColor         = [UIColor colorWithRed:0.102 green:0.373 blue:0.706 alpha:1.0];
-            cfg.codeBackgroundColor = [UIColor colorWithRed:0.945 green:0.945 blue:0.957 alpha:1.0];
-            cfg.mutedTextColor      = [UIColor colorWithRed:0.431 green:0.431 blue:0.451 alpha:1.0];
+            /* Day Paper: Canvas #F7F5F0, Ink #1E1D1B, Muted #5E5B55, Accent #2E5A78 */
+            cfg.backgroundColor     = [UIColor colorWithRed:0xF7 / 255.0 green:0xF5 / 255.0 blue:0xF0 / 255.0 alpha:1.0];
+            cfg.textColor           = [UIColor colorWithRed:0x1E / 255.0 green:0x1D / 255.0 blue:0x1B / 255.0 alpha:1.0];
+            cfg.accentColor         = [UIColor colorWithRed:0x2E / 255.0 green:0x5A / 255.0 blue:0x78 / 255.0 alpha:1.0];
+            cfg.codeBackgroundColor = [UIColor colorWithRed:0xEE / 255.0 green:0xEB / 255.0 blue:0xE4 / 255.0 alpha:1.0];
+            cfg.mutedTextColor      = [UIColor colorWithRed:0x5E / 255.0 green:0x5B / 255.0 blue:0x55 / 255.0 alpha:1.0];
             break;
     }
 
     return cfg;
 }
 
+- (BOOL)isLightTheme {
+    return (self.themeMode != K93ThemeModeNight && self.themeMode != K93ThemeModeWarmNight);
+}
+
+- (BOOL)isLandscapeViewport {
+    CGSize vp = self.viewportSize;
+    if (vp.width < 120.0) vp.width = 768.0;
+    if (vp.height < 120.0) vp.height = 1024.0;
+    return (vp.width > vp.height);
+}
+
+- (NSInteger)resolvedColumnCount {
+    CGSize vp = self.viewportSize;
+    if (vp.width < 120.0) vp.width = 768.0;
+    if (vp.height < 120.0) vp.height = 1024.0;
+    if (self.columnMode == K93ColumnModeOne) {
+        return 1;
+    }
+    if (vp.width <= vp.height || vp.width < 600.0) {
+        return 1;
+    }
+    if (self.columnMode == K93ColumnModeTwo) {
+        return 2;
+    }
+    /* Auto: 1 column in Portrait, 2 columns in Landscape when fontSize <= 20pt */
+    return (self.fontSize <= 20.001) ? 2 : 1;
+}
+
+- (CGFloat)snappedLineHeight {
+    return K93SnappedLineHeight(self.fontSize, self.lineHeight);
+}
+
 - (NSString *)fontCacheKey {
-    return [NSString stringWithFormat:@"%@|%.1f|%.2f|%.0f|%.0f|%ld",
-            self.fontFamily.length > 0 ? self.fontFamily : @"Georgia",
+    NSString *fam = [K93FontManager normalizedFontFamily:self.fontFamily];
+    return [NSString stringWithFormat:@"%@|%.1f|%.2f|%.0f|%.0f|%.0f|%ld",
+            fam,
             (double)self.fontSize,
             (double)self.lineHeight,
+            (double)[self snappedLineHeight],
             (double)self.marginHorizontal,
             (double)self.marginVertical,
             (long)self.alignment];
@@ -92,7 +136,10 @@ static NSString *const kK93ImageInfoAttr    = @"K93ImageInfo";
     CGSize vp = self.viewportSize;
     if (vp.width < 120.0) vp.width = 768.0;
     if (vp.height < 120.0) vp.height = 1024.0;
-    return [NSString stringWithFormat:@"%ldx%ld", (long)llround(vp.width), (long)llround(vp.height)];
+    NSString *orient = (vp.width > vp.height) ? @"landscape" : @"portrait";
+    NSInteger cols = [self resolvedColumnCount];
+    return [NSString stringWithFormat:@"%ldx%ld|%@|%ldcol",
+            (long)llround(vp.width), (long)llround(vp.height), orient, (long)cols];
 }
 
 - (id)copyWithZone:(NSZone *)zone {
@@ -103,6 +150,7 @@ static NSString *const kK93ImageInfoAttr    = @"K93ImageInfo";
     c.marginHorizontal = self.marginHorizontal;
     c.marginVertical = self.marginVertical;
     c.alignment = self.alignment;
+    c.columnMode = self.columnMode;
     c.themeMode = self.themeMode;
     c.viewportSize = self.viewportSize;
     c.textColor = self.textColor;
@@ -148,50 +196,39 @@ static CGFloat K93ImgDelegateGetWidth(void *refCon) {
 #pragma mark - Font & Color Helpers
 
 static CTFontRef K93CreateFont(NSString *family, CGFloat size, BOOL bold, BOOL italic) {
-    NSString *fam = family.length > 0 ? family : @"Georgia";
-    NSString *baseName = fam;
-    if ([fam isEqualToString:@"Palatino"])            baseName = @"Palatino-Roman";
-    else if ([fam isEqualToString:@"Avenir"])         baseName = @"Avenir-Book";
-    else if ([fam isEqualToString:@"Helvetica Neue"]) baseName = @"HelveticaNeue";
-    else if ([fam isEqualToString:@"Charter"])        baseName = @"Georgia";
-    else if ([fam isEqualToString:@"Courier"])        baseName = @"Courier";
-
-    if ([fam isEqualToString:@"Charter"]) {
-        UIFont *ch = [UIFont fontWithName:@"Charter-Roman" size:size];
-        if (ch != nil) baseName = @"Charter-Roman";
-    }
-
-    CTFontRef base = CTFontCreateWithName((__bridge CFStringRef)baseName, size, NULL);
-    if (base == NULL) {
-        base = CTFontCreateWithName(CFSTR("Georgia"), size, NULL);
-    }
-
-    CTFontSymbolicTraits traits = 0;
-    if (bold) traits |= kCTFontTraitBold;
-    if (italic) traits |= kCTFontTraitItalic;
-
-    if (traits != 0) {
-        CTFontRef styled = CTFontCreateCopyWithSymbolicTraits(base, size, NULL, traits, traits);
-        if (styled != NULL) {
-            CFRelease(base);
-            return styled;
-        }
-    }
-    return base;
+    return [K93FontManager createCTFontForFamily:family size:size bold:bold italic:italic];
 }
 
 static CTParagraphStyleRef K93CreateParagraphStyle(CTTextAlignment align,
+                                                   CGFloat snappedLineHeight,
                                                    CGFloat lineHeightMultiple,
                                                    CGFloat paragraphSpacing,
                                                    CGFloat paragraphSpacingBefore,
                                                    CGFloat firstLineHeadIndent,
                                                    CGFloat headIndent,
                                                    CGFloat tailIndent) {
+    CGFloat pSpacing = round(paragraphSpacing);
+    CGFloat pBefore  = round(paragraphSpacingBefore);
+    if (snappedLineHeight > 0.0) {
+        CGFloat minLH = snappedLineHeight;
+        CGFloat maxLH = snappedLineHeight;
+        CTParagraphStyleSetting settings[] = {
+            { kCTParagraphStyleSpecifierAlignment, sizeof(align), &align },
+            { kCTParagraphStyleSpecifierMinimumLineHeight, sizeof(minLH), &minLH },
+            { kCTParagraphStyleSpecifierMaximumLineHeight, sizeof(maxLH), &maxLH },
+            { kCTParagraphStyleSpecifierParagraphSpacing, sizeof(pSpacing), &pSpacing },
+            { kCTParagraphStyleSpecifierParagraphSpacingBefore, sizeof(pBefore), &pBefore },
+            { kCTParagraphStyleSpecifierFirstLineHeadIndent, sizeof(firstLineHeadIndent), &firstLineHeadIndent },
+            { kCTParagraphStyleSpecifierHeadIndent, sizeof(headIndent), &headIndent },
+            { kCTParagraphStyleSpecifierTailIndent, sizeof(tailIndent), &tailIndent }
+        };
+        return CTParagraphStyleCreate(settings, sizeof(settings) / sizeof(settings[0]));
+    }
     CTParagraphStyleSetting settings[] = {
         { kCTParagraphStyleSpecifierAlignment, sizeof(align), &align },
         { kCTParagraphStyleSpecifierLineHeightMultiple, sizeof(lineHeightMultiple), &lineHeightMultiple },
-        { kCTParagraphStyleSpecifierParagraphSpacing, sizeof(paragraphSpacing), &paragraphSpacing },
-        { kCTParagraphStyleSpecifierParagraphSpacingBefore, sizeof(paragraphSpacingBefore), &paragraphSpacingBefore },
+        { kCTParagraphStyleSpecifierParagraphSpacing, sizeof(pSpacing), &pSpacing },
+        { kCTParagraphStyleSpecifierParagraphSpacingBefore, sizeof(pBefore), &pBefore },
         { kCTParagraphStyleSpecifierFirstLineHeadIndent, sizeof(firstLineHeadIndent), &firstLineHeadIndent },
         { kCTParagraphStyleSpecifierHeadIndent, sizeof(headIndent), &headIndent },
         { kCTParagraphStyleSpecifierTailIndent, sizeof(tailIndent), &tailIndent }
@@ -220,6 +257,8 @@ static UIColor *K93ColorFromHex(NSString *hex, CGFloat alpha) {
 @interface K93CoreTextPaginator () {
     NSUInteger _generation;
     dispatch_queue_t _bgQueue;
+    CTFrameRef _fastFirstPageLeftFrame;
+    CTFrameRef _fastFirstPageRightFrame;
 }
 @property (nonatomic, readwrite, strong) K93TextDocument *document;
 @property (nonatomic, readwrite, strong) K93TextLayoutConfig *layoutConfig;
@@ -244,10 +283,13 @@ static UIColor *K93ColorFromHex(NSString *hex, CGFloat alpha) {
 @property (nonatomic, strong) NSCache *chapterAttrCache;
 @property (nonatomic, strong) NSCache *inlineImageCache;
 
-/* Warm-open Page-0 fast single-frame cache (pixel-identical to full chapter Page 0 in ~3 ms!) */
+/* Warm-open Page-0 fast single-frame cache (pixel-identical to full chapter Page 0, zero double-shaping!) */
 @property (nonatomic, assign) NSInteger fastFirstPageChapter;
 @property (nonatomic, strong) K93PageSlice *fastFirstPageSlice;
 @property (nonatomic, strong) NSAttributedString *fastFirstPageAttr;
+@property (nonatomic, assign) CGSize fastFirstPageViewportSize;
+@property (nonatomic, assign) CGRect fastFirstPageLeftCTRect;
+@property (nonatomic, assign) CGRect fastFirstPageRightCTRect;
 @end
 
 @implementation K93CoreTextPaginator
@@ -321,8 +363,26 @@ static UIColor *K93ColorFromHex(NSString *hex, CGFloat alpha) {
     return self;
 }
 
+- (void)clearFastFirstPageLocked {
+    self.fastFirstPageChapter = -1;
+    self.fastFirstPageSlice = nil;
+    self.fastFirstPageAttr = nil;
+    self.fastFirstPageViewportSize = CGSizeZero;
+    self.fastFirstPageLeftCTRect = CGRectZero;
+    self.fastFirstPageRightCTRect = CGRectZero;
+    if (_fastFirstPageLeftFrame != NULL) {
+        CFRelease(_fastFirstPageLeftFrame);
+        _fastFirstPageLeftFrame = NULL;
+    }
+    if (_fastFirstPageRightFrame != NULL) {
+        CFRelease(_fastFirstPageRightFrame);
+        _fastFirstPageRightFrame = NULL;
+    }
+}
+
 - (void)dealloc {
     [self cancelBackgroundPagination];
+    [self clearFastFirstPageLocked];
 }
 
 - (void)attachBook:(K93Book *)book database:(K93Database *)database {
@@ -342,18 +402,84 @@ static UIColor *K93ColorFromHex(NSString *hex, CGFloat alpha) {
     [self.inlineImageCache removeAllObjects];
     [self.chapterAttrCache removeAllObjects];
     @synchronized(self) {
-        self.fastFirstPageChapter = -1;
-        self.fastFirstPageSlice = nil;
-        self.fastFirstPageAttr = nil;
+        [self clearFastFirstPageLocked];
     }
 }
 
+- (NSInteger)activeColumnCount {
+    @synchronized(self) {
+        return self.layoutConfig ? [self.layoutConfig resolvedColumnCount] : 1;
+    }
+}
+
+- (void)columnRectsForBounds:(CGRect)bounds
+                      config:(K93TextLayoutConfig *)cfg
+                 outLeftRect:(CGRect *)outLeft
+                outRightRect:(CGRect *)outRight
+              outColumnCount:(NSInteger *)outCount {
+    NSInteger cols = cfg ? [cfg resolvedColumnCount] : 1;
+    CGFloat marginV = cfg ? cfg.marginVertical : 36.0;
+    CGFloat h = fmax(120.0, floor(bounds.size.height - marginV * 2.0));
+    CGFloat y = floor((bounds.size.height - h) * 0.5);
+
+    if (cols == 2 && bounds.size.width > bounds.size.height && bounds.size.width >= 600.0) {
+        /* Landscape 2-column geometry: on 1024pt iPad 2 -> left (x=56, w=432), gutter=48, right (x=536, w=432) */
+        CGFloat gutter = 48.0;
+        CGFloat outerMargin = 56.0;
+        if (bounds.size.width < 800.0) {
+            outerMargin = fmax(24.0, floor(bounds.size.width * 0.055));
+            gutter = fmax(24.0, floor(bounds.size.width * 0.045));
+        }
+        CGFloat colW = floor((bounds.size.width - outerMargin * 2.0 - gutter) * 0.5);
+        if (colW < 180.0) colW = 180.0;
+        CGFloat totalW = colW * 2.0 + gutter;
+        CGFloat leftX = floor((bounds.size.width - totalW) * 0.5);
+        CGFloat rightX = leftX + colW + gutter;
+
+        if (outLeft)  *outLeft  = CGRectMake(leftX, y, colW, h);
+        if (outRight) *outRight = CGRectMake(rightX, y, colW, h);
+        if (outCount) *outCount = 2;
+        return;
+    }
+
+    CGFloat marginH = cfg ? cfg.marginHorizontal : 72.0;
+    CGFloat w = fmax(120.0, floor(bounds.size.width - marginH * 2.0));
+    CGFloat x = floor((bounds.size.width - w) * 0.5);
+    if (outLeft)  *outLeft  = CGRectMake(x, y, w, h);
+    if (outRight) *outRight = CGRectZero;
+    if (outCount) *outCount = 1;
+}
+
+- (void)columnRectsForBounds:(CGRect)bounds
+                 outLeftRect:(CGRect *)outLeft
+                outRightRect:(CGRect *)outRight
+              outColumnCount:(NSInteger *)outCount {
+    K93TextLayoutConfig *cfg = nil;
+    @synchronized(self) {
+        cfg = self.layoutConfig;
+    }
+    [self columnRectsForBounds:bounds config:cfg outLeftRect:outLeft outRightRect:outRight outColumnCount:outCount];
+}
+
+- (void)textColumnHorizontalSpanForBounds:(CGRect)bounds
+                                 outInset:(CGFloat *)outInset
+                                 outWidth:(CGFloat *)outWidth {
+    CGRect leftRect = CGRectZero;
+    CGRect rightRect = CGRectZero;
+    NSInteger cols = 1;
+    [self columnRectsForBounds:bounds outLeftRect:&leftRect outRightRect:&rightRect outColumnCount:&cols];
+    CGFloat inset = leftRect.origin.x;
+    CGFloat width = (cols == 2 && !CGRectIsEmpty(rightRect))
+        ? (CGRectGetMaxX(rightRect) - leftRect.origin.x)
+        : leftRect.size.width;
+    if (outInset) *outInset = inset;
+    if (outWidth) *outWidth = width;
+}
+
 - (CGRect)contentRectForBounds:(CGRect)bounds config:(K93TextLayoutConfig *)cfg {
-    CGFloat w = fmax(120.0, bounds.size.width - cfg.marginHorizontal * 2.0);
-    CGFloat h = fmax(120.0, bounds.size.height - cfg.marginVertical * 2.0);
-    CGFloat x = (bounds.size.width - w) * 0.5;
-    CGFloat y = (bounds.size.height - h) * 0.5;
-    return CGRectMake(x, y, w, h);
+    CGRect leftRect = CGRectZero;
+    [self columnRectsForBounds:bounds config:cfg outLeftRect:&leftRect outRightRect:NULL outColumnCount:NULL];
+    return leftRect;
 }
 
 - (CGSize)normalizedViewportForConfig:(K93TextLayoutConfig *)cfg {
@@ -430,33 +556,43 @@ static UIColor *K93ColorFromHex(NSString *hex, CGFloat alpha) {
 - (NSAttributedString *)buildAttributedStringForChapter:(K93TextChapter *)chapter
                                                  config:(K93TextLayoutConfig *)cfg
                                             contentSize:(CGSize)contentSize {
-    return [self buildAttributedStringForChapter:chapter config:cfg contentSize:contentSize maxChars:0];
+    return [self buildAttributedStringForChapter:chapter config:cfg contentSize:contentSize maxChars:0 maxHeightBudget:0.0];
 }
 
 - (NSAttributedString *)buildAttributedStringForChapter:(K93TextChapter *)chapter
                                                  config:(K93TextLayoutConfig *)cfg
                                             contentSize:(CGSize)contentSize
-                                               maxChars:(NSUInteger)maxChars {
+                                               maxChars:(NSUInteger)maxChars
+                                        maxHeightBudget:(CGFloat)maxHeightBudget {
     NSMutableAttributedString *out = [[NSMutableAttributedString alloc] init];
 
+    CGFloat codeFontSize     = round(fmax(11.0, cfg.fontSize * 0.86));
     CTFontRef bodyFont       = K93CreateFont(cfg.fontFamily, cfg.fontSize, NO, NO);
-    CTFontRef boldFont       = K93CreateFont(cfg.fontFamily, cfg.fontSize, YES, NO);
-    CTFontRef italicFont     = K93CreateFont(cfg.fontFamily, cfg.fontSize, NO, YES);
-    CTFontRef boldItalicFont = K93CreateFont(cfg.fontFamily, cfg.fontSize, YES, YES);
-    CTFontRef codeFont       = K93CreateFont(@"Courier", fmax(11.0, cfg.fontSize * 0.86), NO, NO);
+    CTFontRef boldFont       = NULL;
+    CTFontRef italicFont     = NULL;
+    CTFontRef boldItalicFont = NULL;
+    CTFontRef codeFont       = NULL;
+    CTFontRef headingFonts[6] = { NULL, NULL, NULL, NULL, NULL, NULL };
 
     CTTextAlignment bodyAlign = (cfg.alignment == K93TextAlignmentJustified)
         ? kCTTextAlignmentJustified
         : kCTTextAlignmentLeft;
 
-    CTParagraphStyleRef bodyPara   = K93CreateParagraphStyle(bodyAlign, cfg.lineHeight, cfg.fontSize * 0.55, 0.0, 0.0, 0.0, 0.0);
-    CTParagraphStyleRef quotePara  = K93CreateParagraphStyle(kCTTextAlignmentLeft, cfg.lineHeight, cfg.fontSize * 0.65, cfg.fontSize * 0.25, 22.0, 22.0, -12.0);
-    CTParagraphStyleRef listPara   = K93CreateParagraphStyle(kCTTextAlignmentLeft, cfg.lineHeight, cfg.fontSize * 0.35, 0.0, 12.0, 26.0, 0.0);
-    CTParagraphStyleRef codePara   = K93CreateParagraphStyle(kCTTextAlignmentLeft, 1.25, cfg.fontSize * 0.65, cfg.fontSize * 0.3, 12.0, 12.0, -12.0);
-    CTParagraphStyleRef centerPara = K93CreateParagraphStyle(kCTTextAlignmentCenter, 1.15, cfg.fontSize * 0.7, cfg.fontSize * 0.4, 0.0, 0.0, 0.0);
+    /* Snap vertical line heights to integer 1x physical pixels for 132 PPI crispness */
+    CGFloat bodySnappedLH = K93SnappedLineHeight(cfg.fontSize, cfg.lineHeight);
+    CGFloat codeSnappedLH = K93SnappedLineHeight(codeFontSize, 1.25);
+
+    CTParagraphStyleRef bodyPara   = K93CreateParagraphStyle(bodyAlign, bodySnappedLH, cfg.lineHeight, cfg.fontSize * 0.55, 0.0, 0.0, 0.0, 0.0);
+    CTParagraphStyleRef quotePara  = K93CreateParagraphStyle(kCTTextAlignmentLeft, bodySnappedLH, cfg.lineHeight, cfg.fontSize * 0.65, cfg.fontSize * 0.25, 22.0, 22.0, -12.0);
+    CTParagraphStyleRef listPara   = K93CreateParagraphStyle(kCTTextAlignmentLeft, bodySnappedLH, cfg.lineHeight, cfg.fontSize * 0.35, 0.0, 12.0, 26.0, 0.0);
+    CTParagraphStyleRef codePara   = K93CreateParagraphStyle(kCTTextAlignmentLeft, codeSnappedLH, 1.25, cfg.fontSize * 0.65, cfg.fontSize * 0.3, 12.0, 12.0, -12.0);
+    CTParagraphStyleRef centerPara = K93CreateParagraphStyle(kCTTextAlignmentCenter, 0.0, 1.15, cfg.fontSize * 0.7, cfg.fontSize * 0.4, 0.0, 0.0, 0.0);
+
+    CGFloat estHeight = 0.0;
+    CGFloat approxCharsPerLine = fmax(24.0, contentSize.width / fmax(6.5, cfg.fontSize * 0.50));
 
     for (K93TextBlock *block in chapter.blocks) {
-        if (maxChars > 0 && out.length >= maxChars) {
+        if (maxChars > 0 && (out.length >= maxChars || (maxHeightBudget > 0.0 && estHeight >= maxHeightBudget))) {
             break;
         }
         if (block.type == K93TextBlockImage && block.imageHref.length > 0) {
@@ -490,6 +626,9 @@ static UIColor *K93ColorFromHex(NSString *hex, CGFloat alpha) {
             /* kK93ImageInfoAttr retains info for the exact lifetime of imgStr/out */
             [imgStr addAttribute:kK93ImageInfoAttr value:info range:NSMakeRange(0, 1)];
             [out appendAttributedString:imgStr];
+            if (maxHeightBudget > 0.0) {
+                estHeight += imgSize.height + round(cfg.fontSize * 1.1);
+            }
             continue;
         }
 
@@ -499,6 +638,9 @@ static UIColor *K93ColorFromHex(NSString *hex, CGFloat alpha) {
             [hr addAttribute:(id)kCTParagraphStyleAttributeName value:(__bridge id)centerPara range:NSMakeRange(0, hr.length)];
             [hr addAttribute:kK93BlockTypeAttr value:@(K93TextBlockHorizontalRule) range:NSMakeRange(0, hr.length)];
             [out appendAttributedString:hr];
+            if (maxHeightBudget > 0.0) {
+                estHeight += bodySnappedLH + round(cfg.fontSize * 1.1);
+            }
             continue;
         }
 
@@ -508,36 +650,70 @@ static UIColor *K93ColorFromHex(NSString *hex, CGFloat alpha) {
         if (block.type == K93TextBlockListItem) {
             prefix = (block.listOrdinal > 0)
                 ? [NSString stringWithFormat:@"%ld. ", (long)block.listOrdinal]
-                : @"• ";
+                : @"- ";
         }
 
-        NSString *fullStr = [[prefix stringByAppendingString:block.text] stringByAppendingString:@"\n"];
+        NSString *blockText = block.text;
+        if (maxChars > 0 && out.length + blockText.length > maxChars + 512U) {
+            NSUInteger targetCut = (maxChars > out.length ? (maxChars - out.length) : 0U) + 256U;
+            if (targetCut < blockText.length) {
+                NSRange ws = [blockText rangeOfCharacterFromSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]
+                                                        options:0
+                                                          range:NSMakeRange(targetCut, MIN((NSUInteger)128U, blockText.length - targetCut))];
+                NSUInteger cutPos = (ws.location != NSNotFound) ? ws.location : targetCut;
+                if (cutPos > 0 && cutPos < blockText.length) {
+                    blockText = [blockText substringToIndex:cutPos];
+                }
+            }
+        }
+
+        NSString *fullStr = [[prefix stringByAppendingString:blockText] stringByAppendingString:@"\n"];
         NSMutableAttributedString *blkAttr = [[NSMutableAttributedString alloc] initWithString:fullStr];
         NSRange fullRange = NSMakeRange(0, blkAttr.length);
 
         CTFontRef blkFont = bodyFont;
-        CTFontRef ownedHeadingFont = NULL;
         CTParagraphStyleRef blkPara = bodyPara;
         CTParagraphStyleRef ownedHeadingPara = NULL;
         UIColor *blkColor = cfg.textColor;
+        CGFloat blkEstLineH = bodySnappedLH;
+        CGFloat blkEstSpacing = round(cfg.fontSize * 0.55);
 
         if (block.type >= K93TextBlockHeading1 && block.type <= K93TextBlockHeading6) {
             NSInteger lvl = (NSInteger)(block.type - K93TextBlockHeading1);
+            if (lvl < 0) lvl = 0;
+            if (lvl > 5) lvl = 5;
             CGFloat mult = (lvl == 0) ? 1.50 : ((lvl == 1) ? 1.32 : ((lvl == 2) ? 1.18 : 1.08));
-            ownedHeadingFont = K93CreateFont(cfg.fontFamily, round(cfg.fontSize * mult), YES, NO);
-            ownedHeadingPara = K93CreateParagraphStyle(kCTTextAlignmentLeft, 1.2, cfg.fontSize * 0.65,
-                                                       (out.length > 0 ? cfg.fontSize * 0.9 : 0.0), 0, 0, 0);
-            blkFont = ownedHeadingFont;
+            CGFloat headSize = round(cfg.fontSize * mult);
+            CGFloat headSnappedLH = K93SnappedLineHeight(headSize, 1.20);
+            if (headingFonts[lvl] == NULL) {
+                headingFonts[lvl] = K93CreateFont(cfg.fontFamily, headSize, YES, NO);
+            }
+            CGFloat headBefore = (out.length > 0 ? cfg.fontSize * 0.9 : 0.0);
+            ownedHeadingPara = K93CreateParagraphStyle(kCTTextAlignmentLeft, headSnappedLH, 1.20, cfg.fontSize * 0.65,
+                                                       headBefore, 0, 0, 0);
+            blkFont = headingFonts[lvl];
             blkPara = ownedHeadingPara;
+            blkEstLineH = headSnappedLH;
+            blkEstSpacing = round(cfg.fontSize * 0.65) + round(headBefore);
         } else if (block.type == K93TextBlockBlockquote) {
+            if (italicFont == NULL) {
+                italicFont = K93CreateFont(cfg.fontFamily, cfg.fontSize, NO, YES);
+            }
             blkFont = italicFont;
             blkPara = quotePara;
             blkColor = cfg.mutedTextColor ?: cfg.textColor;
+            blkEstSpacing = round(cfg.fontSize * 0.65) + round(cfg.fontSize * 0.25);
         } else if (block.type == K93TextBlockListItem) {
             blkPara = listPara;
+            blkEstSpacing = round(cfg.fontSize * 0.35);
         } else if (block.type == K93TextBlockCodeBlock) {
+            if (codeFont == NULL) {
+                codeFont = K93CreateFont(@"Courier", codeFontSize, NO, NO);
+            }
             blkFont = codeFont;
             blkPara = codePara;
+            blkEstLineH = codeSnappedLH;
+            blkEstSpacing = round(cfg.fontSize * 0.65) + round(cfg.fontSize * 0.30);
         }
 
         [blkAttr addAttribute:(id)kCTFontAttributeName value:(__bridge id)blkFont range:fullRange];
@@ -554,12 +730,16 @@ static UIColor *K93ColorFromHex(NSString *hex, CGFloat alpha) {
             NSRange r = NSMakeRange(loc, len);
 
             if (sp.style & K93InlineStyleCode) {
+                if (codeFont == NULL) codeFont = K93CreateFont(@"Courier", codeFontSize, NO, NO);
                 [blkAttr addAttribute:(id)kCTFontAttributeName value:(__bridge id)codeFont range:r];
             } else if ((sp.style & K93InlineStyleBold) && (sp.style & K93InlineStyleItalic)) {
+                if (boldItalicFont == NULL) boldItalicFont = K93CreateFont(cfg.fontFamily, cfg.fontSize, YES, YES);
                 [blkAttr addAttribute:(id)kCTFontAttributeName value:(__bridge id)boldItalicFont range:r];
             } else if (sp.style & K93InlineStyleBold) {
+                if (boldFont == NULL) boldFont = K93CreateFont(cfg.fontFamily, cfg.fontSize, YES, NO);
                 [blkAttr addAttribute:(id)kCTFontAttributeName value:(__bridge id)boldFont range:r];
             } else if (sp.style & K93InlineStyleItalic) {
+                if (italicFont == NULL) italicFont = K93CreateFont(cfg.fontFamily, cfg.fontSize, NO, YES);
                 [blkAttr addAttribute:(id)kCTFontAttributeName value:(__bridge id)italicFont range:r];
             }
 
@@ -572,16 +752,22 @@ static UIColor *K93ColorFromHex(NSString *hex, CGFloat alpha) {
         }
 
         [out appendAttributedString:blkAttr];
+        if (maxHeightBudget > 0.0) {
+            CGFloat linesInBlock = fmax(1.0, floor((CGFloat)(prefLen + blockText.length) / approxCharsPerLine));
+            estHeight += linesInBlock * blkEstLineH + blkEstSpacing;
+        }
 
-        if (ownedHeadingFont != NULL) CFRelease(ownedHeadingFont);
         if (ownedHeadingPara != NULL) CFRelease(ownedHeadingPara);
     }
 
-    CFRelease(bodyFont);
-    CFRelease(boldFont);
-    CFRelease(italicFont);
-    CFRelease(boldItalicFont);
-    CFRelease(codeFont);
+    if (bodyFont != NULL) CFRelease(bodyFont);
+    if (boldFont != NULL) CFRelease(boldFont);
+    if (italicFont != NULL) CFRelease(italicFont);
+    if (boldItalicFont != NULL) CFRelease(boldItalicFont);
+    if (codeFont != NULL) CFRelease(codeFont);
+    for (int i = 0; i < 6; i++) {
+        if (headingFonts[i] != NULL) CFRelease(headingFonts[i]);
+    }
     CFRelease(bodyPara);
     CFRelease(quotePara);
     CFRelease(listPara);
@@ -634,12 +820,20 @@ static UIColor *K93ColorFromHex(NSString *hex, CGFloat alpha) {
 
     CGSize vp = [self normalizedViewportForConfig:cfg];
     CGRect bounds = CGRectMake(0, 0, vp.width, vp.height);
-    CGRect contentRect = [self contentRectForBounds:bounds config:cfg];
-    CGPathRef framePath = CGPathCreateWithRect(CGRectMake(0, 0, contentRect.size.width, contentRect.size.height), NULL);
+    CGRect leftRect = CGRectZero;
+    CGRect rightRect = CGRectZero;
+    NSInteger colCount = 1;
+    [self columnRectsForBounds:bounds config:cfg outLeftRect:&leftRect outRightRect:&rightRect outColumnCount:&colCount];
 
+    CGPathRef leftPath = CGPathCreateWithRect(CGRectMake(0, 0, leftRect.size.width, leftRect.size.height), NULL);
+    CGPathRef rightPath = (colCount == 2 && !CGRectIsEmpty(rightRect))
+        ? CGPathCreateWithRect(CGRectMake(0, 0, rightRect.size.width, rightRect.size.height), NULL)
+        : NULL;
+
+    /* Pass single-column size so inline images fit cleanly inside a column */
     NSAttributedString *attr = [self buildAttributedStringForChapter:chapter
                                                               config:cfg
-                                                         contentSize:contentRect.size];
+                                                         contentSize:leftRect.size];
     if (storeCache && attr != nil) {
         [self.chapterAttrCache setObject:attr forKey:@(chIdx) cost:(NSUInteger)(attr.length * 4 + 1024)];
     }
@@ -651,33 +845,52 @@ static UIColor *K93ColorFromHex(NSString *hex, CGFloat alpha) {
     NSInteger pageInCh = 0;
 
     while (loc < textLen) {
-        CTFrameRef frame = CTFramesetterCreateFrame(framesetter, CFRangeMake(loc, 0), framePath, NULL);
-        CFRange vis = CTFrameGetVisibleStringRange(frame);
-        CFRelease(frame);
+        CTFrameRef leftFrame = CTFramesetterCreateFrame(framesetter, CFRangeMake(loc, 0), leftPath, NULL);
+        CFRange leftVis = CTFrameGetVisibleStringRange(leftFrame);
+        CFRelease(leftFrame);
 
-        CFIndex step = (vis.length > 0) ? vis.length : 1;
+        CFIndex leftStep = (leftVis.length > 0) ? leftVis.length : 1;
+        CFIndex rightLoc = loc + leftStep;
+        CFIndex rightStep = 0;
+
+        if (colCount == 2 && rightPath != NULL && rightLoc < textLen) {
+            /* Reuse the chapter's existing CTFramesetterRef seamlessly from left column to right column */
+            CTFrameRef rightFrame = CTFramesetterCreateFrame(framesetter, CFRangeMake(rightLoc, 0), rightPath, NULL);
+            CFRange rightVis = CTFrameGetVisibleStringRange(rightFrame);
+            CFRelease(rightFrame);
+            rightStep = (rightVis.length > 0) ? rightVis.length : 1;
+        }
+
+        CFIndex totalStep = leftStep + rightStep;
 
         K93PageSlice *slice = [[K93PageSlice alloc] init];
         slice.globalPageIndex = pageInCh; /* adjusted dynamically on read */
         slice.chapterIndex = chIdx;
         slice.pageIndexInChapter = pageInCh++;
-        slice.attributedRange = NSMakeRange((NSUInteger)loc, (NSUInteger)step);
+        slice.columnCount = colCount;
+        slice.leftColumnRange = NSMakeRange((NSUInteger)loc, (NSUInteger)leftStep);
+        slice.rightColumnRange = NSMakeRange((NSUInteger)rightLoc, (NSUInteger)rightStep);
+        slice.attributedRange = NSMakeRange((NSUInteger)loc, (NSUInteger)totalStep);
         slice.globalCharOffset = (NSInteger)loc; /* adjusted dynamically on read */
-        slice.globalCharLength = (NSInteger)step;
+        slice.globalCharLength = (NSInteger)totalStep;
         slice.chapterTitle = chapter.title ?: @"";
         [slices addObject:slice];
 
-        loc += step;
+        loc += totalStep;
     }
 
     if (framesetter != NULL) CFRelease(framesetter);
-    CGPathRelease(framePath);
+    if (leftPath != NULL) CGPathRelease(leftPath);
+    if (rightPath != NULL) CGPathRelease(rightPath);
 
     if (slices.count == 0) {
         K93PageSlice *emptySlice = [[K93PageSlice alloc] init];
         emptySlice.globalPageIndex = 0;
         emptySlice.chapterIndex = chIdx;
         emptySlice.pageIndexInChapter = 0;
+        emptySlice.columnCount = colCount;
+        emptySlice.leftColumnRange = NSMakeRange(0, 0);
+        emptySlice.rightColumnRange = NSMakeRange(0, 0);
         emptySlice.attributedRange = NSMakeRange(0, 0);
         emptySlice.globalCharOffset = 0;
         emptySlice.globalCharLength = 0;
@@ -713,9 +926,7 @@ static UIColor *K93ColorFromHex(NSString *hex, CGFloat alpha) {
         self.chapterCharCounts[(NSUInteger)chIdx] = @(charCount);
         self.chapterPaginated[(NSUInteger)chIdx] = @YES;
         if (self.fastFirstPageChapter == chIdx) {
-            self.fastFirstPageChapter = -1;
-            self.fastFirstPageSlice = nil;
-            self.fastFirstPageAttr = nil;
+            [self clearFastFirstPageLocked];
         }
         [self rebuildPrefixSumsLocked];
     }
@@ -735,34 +946,86 @@ static UIColor *K93ColorFromHex(NSString *hex, CGFloat alpha) {
     if (chapter == nil) return;
 
     CGSize vp = [self normalizedViewportForConfig:cfg];
-    CGRect contentRect = [self contentRectForBounds:CGRectMake(0, 0, vp.width, vp.height) config:cfg];
+    CGRect bounds = CGRectMake(0, 0, vp.width, vp.height);
+    CGRect leftRect = CGRectZero;
+    CGRect rightRect = CGRectZero;
+    NSInteger colCount = 1;
+    [self columnRectsForBounds:bounds config:cfg outLeftRect:&leftRect outRightRect:&rightRect outColumnCount:&colCount];
+
+    /* Scale prefix budget tightly to fontSize & column height so CoreText never shapes excess off-page blocks */
+    NSUInteger prefixBudget = (cfg.fontSize >= 17.0)
+        ? ((colCount == 2) ? 6144U : 3072U)
+        : ((colCount == 2) ? 10240U : 5120U);
+    CGFloat bodySnappedLH = K93SnappedLineHeight(cfg.fontSize, cfg.lineHeight);
+    CGFloat heightBudget = leftRect.size.height * (colCount == 2 ? 2.45 : 1.35) + bodySnappedLH * 4.0;
     NSAttributedString *prefixAttr = [self buildAttributedStringForChapter:chapter
                                                                     config:cfg
-                                                               contentSize:contentRect.size
-                                                                  maxChars:6144U];
-    CGPathRef framePath = CGPathCreateWithRect(CGRectMake(0, 0, contentRect.size.width, contentRect.size.height), NULL);
-    CTFramesetterRef framesetter = CTFramesetterCreateWithAttributedString((__bridge CFAttributedStringRef)prefixAttr);
-    CTFrameRef frame = CTFramesetterCreateFrame(framesetter, CFRangeMake(0, 0), framePath, NULL);
-    CFRange vis = CTFrameGetVisibleStringRange(frame);
-    CFRelease(frame);
-    if (framesetter != NULL) CFRelease(framesetter);
-    CGPathRelease(framePath);
+                                                               contentSize:leftRect.size
+                                                                  maxChars:prefixBudget
+                                                           maxHeightBudget:heightBudget];
 
-    CFIndex step = (vis.length > 0) ? vis.length : (CFIndex)MIN((NSUInteger)1, prefixAttr.length);
+    CGRect leftCTRect = CGRectMake(leftRect.origin.x,
+                                   vp.height - CGRectGetMaxY(leftRect),
+                                   leftRect.size.width,
+                                   leftRect.size.height);
+    CGRect rightCTRect = (colCount == 2 && !CGRectIsEmpty(rightRect))
+        ? CGRectMake(rightRect.origin.x,
+                     vp.height - CGRectGetMaxY(rightRect),
+                     rightRect.size.width,
+                     rightRect.size.height)
+        : CGRectZero;
+
+    CGPathRef leftPath = CGPathCreateWithRect(leftCTRect, NULL);
+    CGPathRef rightPath = !CGRectIsEmpty(rightCTRect)
+        ? CGPathCreateWithRect(rightCTRect, NULL)
+        : NULL;
+
+    CTFramesetterRef framesetter = CTFramesetterCreateWithAttributedString((__bridge CFAttributedStringRef)prefixAttr);
+    CTFrameRef leftFrame = CTFramesetterCreateFrame(framesetter, CFRangeMake(0, 0), leftPath, NULL);
+    CFRange leftVis = CTFrameGetVisibleStringRange(leftFrame);
+
+    CFIndex textLen = (CFIndex)prefixAttr.length;
+    CFIndex leftStep = (leftVis.length > 0) ? leftVis.length : (CFIndex)MIN((NSUInteger)1, prefixAttr.length);
+    CFIndex rightStep = 0;
+    CTFrameRef rightFrame = NULL;
+    if (colCount == 2 && rightPath != NULL && leftStep < textLen) {
+        rightFrame = CTFramesetterCreateFrame(framesetter, CFRangeMake(leftStep, 0), rightPath, NULL);
+        CFRange rightVis = CTFrameGetVisibleStringRange(rightFrame);
+        rightStep = (rightVis.length > 0) ? rightVis.length : 1;
+    }
+
+    if (framesetter != NULL) CFRelease(framesetter);
+    if (leftPath != NULL) CGPathRelease(leftPath);
+    if (rightPath != NULL) CGPathRelease(rightPath);
+
+    CFIndex totalStep = leftStep + rightStep;
     K93PageSlice *slice = [[K93PageSlice alloc] init];
     slice.globalPageIndex = 0;
     slice.chapterIndex = chIdx;
     slice.pageIndexInChapter = 0;
-    slice.attributedRange = NSMakeRange(0, (NSUInteger)step);
+    slice.columnCount = colCount;
+    slice.leftColumnRange = NSMakeRange(0, (NSUInteger)leftStep);
+    slice.rightColumnRange = NSMakeRange((NSUInteger)leftStep, (NSUInteger)rightStep);
+    slice.attributedRange = NSMakeRange(0, (NSUInteger)totalStep);
     slice.globalCharOffset = 0;
-    slice.globalCharLength = (NSInteger)step;
+    slice.globalCharLength = (NSInteger)totalStep;
     slice.chapterTitle = chapter.title ?: @"";
 
     @synchronized(self) {
-        if (expectedGen != _generation) return;
+        if (expectedGen != _generation) {
+            if (leftFrame != NULL) CFRelease(leftFrame);
+            if (rightFrame != NULL) CFRelease(rightFrame);
+            return;
+        }
+        [self clearFastFirstPageLocked];
         self.fastFirstPageChapter = chIdx;
         self.fastFirstPageSlice = slice;
         self.fastFirstPageAttr = prefixAttr;
+        self.fastFirstPageViewportSize = vp;
+        self.fastFirstPageLeftCTRect = leftCTRect;
+        self.fastFirstPageRightCTRect = rightCTRect;
+        _fastFirstPageLeftFrame = leftFrame;
+        _fastFirstPageRightFrame = rightFrame;
     }
 }
 
@@ -796,9 +1059,19 @@ static UIColor *K93ColorFromHex(NSString *hex, CGFloat alpha) {
 }
 
 - (NSInteger)estimatedPagesForChars:(NSInteger)chars config:(K93TextLayoutConfig *)cfg {
-    /* Heuristic chars/page scales inversely with fontSize^2 */
+    /* Heuristic chars/page scales inversely with fontSize^2 and proportionally with text area */
     double ratio = 19.0 / fmax(12.0, (double)cfg.fontSize);
-    double charsPerPage = fmax(400.0, 1800.0 * ratio * ratio);
+    CGSize vp = [self normalizedViewportForConfig:cfg];
+    CGRect leftRect = CGRectZero;
+    NSInteger colCount = 1;
+    [self columnRectsForBounds:CGRectMake(0, 0, vp.width, vp.height)
+                        config:cfg
+                   outLeftRect:&leftRect
+                  outRightRect:NULL
+                outColumnCount:&colCount];
+    double areaScale = ((double)leftRect.size.width * (double)leftRect.size.height * (double)colCount) / (624.0 * 928.0);
+    areaScale = fmax(0.4, fmin(2.2, areaScale));
+    double charsPerPage = fmax(360.0, 1700.0 * ratio * ratio * areaScale);
     NSInteger est = (NSInteger)ceil((double)MAX(1, chars) / charsPerPage);
     return MAX(1, est);
 }
@@ -814,9 +1087,7 @@ static UIColor *K93ColorFromHex(NSString *hex, CGFloat alpha) {
         self.layoutConfig = cfgCopy;
         self.usedChapterCache = NO;
         self.isPaginationComplete = NO;
-        self.fastFirstPageChapter = -1;
-        self.fastFirstPageSlice = nil;
-        self.fastFirstPageAttr = nil;
+        [self clearFastFirstPageLocked];
         [self.chapterAttrCache removeAllObjects];
         [self.chapterPageCounts removeAllObjects];
         [self.chapterPageOffsets removeAllObjects];
@@ -868,9 +1139,7 @@ static UIColor *K93ColorFromHex(NSString *hex, CGFloat alpha) {
             self.chapterPageCounts.count > 0) {
             self.layoutConfig = [config copy];
             [self.chapterAttrCache removeAllObjects];
-            self.fastFirstPageChapter = -1;
-            self.fastFirstPageSlice = nil;
-            self.fastFirstPageAttr = nil;
+            [self clearFastFirstPageLocked];
             return;
         }
     }
@@ -910,9 +1179,7 @@ static UIColor *K93ColorFromHex(NSString *hex, CGFloat alpha) {
         _generation++;
         gen = _generation;
         self.layoutConfig = cfgCopy;
-        self.fastFirstPageChapter = -1;
-        self.fastFirstPageSlice = nil;
-        self.fastFirstPageAttr = nil;
+        [self clearFastFirstPageLocked];
         [self.chapterAttrCache removeAllObjects];
         [self.chapterPageCounts removeAllObjects];
         [self.chapterPageOffsets removeAllObjects];
@@ -1311,6 +1578,9 @@ static UIColor *K93ColorFromHex(NSString *hex, CGFloat alpha) {
             out.globalPageIndex = basePage;
             out.chapterIndex = src.chapterIndex;
             out.pageIndexInChapter = 0;
+            out.columnCount = src.columnCount > 0 ? src.columnCount : 1;
+            out.leftColumnRange = src.leftColumnRange;
+            out.rightColumnRange = src.rightColumnRange;
             out.attributedRange = src.attributedRange;
             out.globalCharOffset = baseChar;
             out.globalCharLength = src.globalCharLength;
@@ -1344,6 +1614,9 @@ static UIColor *K93ColorFromHex(NSString *hex, CGFloat alpha) {
         out.globalPageIndex = basePage + idx;
         out.chapterIndex = src.chapterIndex;
         out.pageIndexInChapter = src.pageIndexInChapter;
+        out.columnCount = src.columnCount > 0 ? src.columnCount : 1;
+        out.leftColumnRange = src.leftColumnRange;
+        out.rightColumnRange = src.rightColumnRange;
         out.attributedRange = src.attributedRange;
         out.globalCharOffset = baseChar + (NSInteger)src.attributedRange.location;
         out.globalCharLength = src.globalCharLength;
@@ -1522,7 +1795,179 @@ static UIColor *K93ColorFromHex(NSString *hex, CGFloat alpha) {
     return img;
 }
 
+- (NSArray<NSNumber *> *)levelOneChapterTickFractions {
+    NSInteger totPages = self.totalPageCount;
+    if (totPages <= 1) return @[];
+
+    NSMutableSet<NSNumber *> *chapterIndices = [NSMutableSet set];
+    NSArray<K93TOCItem *> *toc = self.document.tableOfContents;
+    if (toc.count > 0) {
+        NSInteger minLevel = NSIntegerMax;
+        for (K93TOCItem *item in toc) {
+            if (item.chapterIndex >= 0 && item.level < minLevel) {
+                minLevel = item.level;
+            }
+        }
+        NSInteger targetLevel = (minLevel == NSIntegerMax) ? 0 : minLevel;
+        for (K93TOCItem *item in toc) {
+            if (item.chapterIndex >= 0 && item.level <= targetLevel) {
+                [chapterIndices addObject:@(item.chapterIndex)];
+            }
+        }
+    }
+
+    if (chapterIndices.count == 0 && self.document.chapters.count > 1) {
+        for (NSUInteger i = 1; i < self.document.chapters.count; i++) {
+            [chapterIndices addObject:@((NSInteger)i)];
+        }
+    }
+
+    if (chapterIndices.count == 0) return @[];
+
+    NSMutableArray<NSNumber *> *fractions = [NSMutableArray arrayWithCapacity:chapterIndices.count];
+    double denom = (double)totPages;
+    for (NSNumber *chNum in chapterIndices) {
+        NSInteger firstPage = [self firstGlobalPageIndexForChapter:chNum.integerValue];
+        if (firstPage <= 0 || firstPage >= totPages) continue;
+        double frac = (double)firstPage / denom;
+        if (frac > 0.002 && frac < 0.998) {
+            [fractions addObject:@(frac)];
+        }
+    }
+
+    [fractions sortUsingSelector:@selector(compare:)];
+
+    /* Deduplicate ticks closer than 0.25% so chapter boundaries never stack into blobs */
+    NSMutableArray<NSNumber *> *clean = [NSMutableArray arrayWithCapacity:fractions.count];
+    double lastFrac = -1.0;
+    for (NSNumber *fNum in fractions) {
+        double f = fNum.doubleValue;
+        if (lastFrac < 0.0 || (f - lastFrac) >= 0.0025) {
+            [clean addObject:fNum];
+            lastFrac = f;
+        }
+    }
+    return clean;
+}
+
 #pragma mark - Direct CoreText Page Rendering
+
+- (void)drawColumnFrame:(CTFrameRef)frame
+              inContext:(CGContextRef)ctx
+                 ctRect:(CGRect)ctRect
+               pageAttr:(NSAttributedString *)pageAttr
+     chapterSliceOffset:(NSUInteger)pageStartInChapter
+           chapterIndex:(NSInteger)chapterIndex
+                 config:(K93TextLayoutConfig *)cfg
+             highlights:(NSArray<K93Highlight *> *)highlights {
+    if (frame == NULL || ctx == NULL) return;
+
+    CFArrayRef lines = CTFrameGetLines(frame);
+    CFIndex lineCount = CFArrayGetCount(lines);
+    CGPoint *origins = (lineCount > 0) ? (CGPoint *)malloc((size_t)lineCount * sizeof(CGPoint)) : NULL;
+    if (origins != NULL) {
+        CTFrameGetLineOrigins(frame, CFRangeMake(0, 0), origins);
+    }
+
+    NSUInteger pageEndInChapter = pageStartInChapter + pageAttr.length;
+    CGFloat hlAlpha = cfg.isLightTheme ? 0.45 : 0.35;
+
+    for (CFIndex i = 0; i < lineCount && origins != NULL; i++) {
+        CTLineRef line = (CTLineRef)CFArrayGetValueAtIndex(lines, i);
+        CFRange lineRange = CTLineGetStringRange(line);
+        CGFloat ascent = 0, descent = 0, leading = 0;
+        CTLineGetTypographicBounds(line, &ascent, &descent, &leading);
+
+        CGFloat baseX = ctRect.origin.x + origins[i].x;
+        CGFloat baseY = ctRect.origin.y + origins[i].y;
+        CGFloat lineH = ascent + descent + fmax(2.0, leading);
+
+        if (lineRange.location >= 0 && (NSUInteger)lineRange.location < pageAttr.length) {
+            NSNumber *blkTypeNum = [pageAttr attribute:kK93BlockTypeAttr atIndex:(NSUInteger)lineRange.location effectiveRange:NULL];
+            K93TextBlockType blkType = (K93TextBlockType)blkTypeNum.integerValue;
+
+            if (blkType == K93TextBlockCodeBlock && cfg.codeBackgroundColor != nil) {
+                CGRect bgRect = CGRectMake(ctRect.origin.x + 4.0, floor(baseY - descent - 2.0),
+                                           ctRect.size.width - 8.0, ceil(lineH + 4.0));
+                CGContextSetFillColorWithColor(ctx, cfg.codeBackgroundColor.CGColor);
+                CGContextFillRect(ctx, bgRect);
+            } else if (blkType == K93TextBlockBlockquote && cfg.accentColor != nil) {
+                CGRect barRect = CGRectMake(ctRect.origin.x + 8.0, floor(baseY - descent - 2.0),
+                                            3.0, ceil(lineH + 4.0));
+                CGContextSetFillColorWithColor(ctx, [cfg.accentColor colorWithAlphaComponent:0.55].CGColor);
+                CGContextFillRect(ctx, barRect);
+            } else if (blkType == K93TextBlockHorizontalRule && cfg.mutedTextColor != nil) {
+                CGRect hrRect = CGRectMake(ctRect.origin.x + floor(ctRect.size.width * 0.15),
+                                           floor(baseY + ascent * 0.4),
+                                           floor(ctRect.size.width * 0.70), 1.0);
+                CGContextSetFillColorWithColor(ctx, [cfg.mutedTextColor colorWithAlphaComponent:0.45].CGColor);
+                CGContextFillRect(ctx, hrRect);
+            }
+        }
+
+        if (highlights.count > 0) {
+            NSUInteger lineChStart = pageStartInChapter + (NSUInteger)lineRange.location;
+            NSUInteger lineChEnd = lineChStart + (NSUInteger)lineRange.length;
+
+            for (K93Highlight *hl in highlights) {
+                if (hl.chapterIndex != chapterIndex || hl.charLength <= 0) continue;
+                NSUInteger hlStart = (NSUInteger)MAX(0, hl.charOffset);
+                NSUInteger hlEnd = hlStart + (NSUInteger)hl.charLength;
+                if (hlEnd <= pageStartInChapter || hlStart >= pageEndInChapter) continue;
+
+                NSUInteger ovStart = MAX(lineChStart, hlStart);
+                NSUInteger ovEnd = MIN(lineChEnd, hlEnd);
+                if (ovStart < ovEnd) {
+                    CFIndex relStart = (CFIndex)(ovStart - pageStartInChapter);
+                    CFIndex relEnd = (CFIndex)(ovEnd - pageStartInChapter);
+                    CGFloat x0 = CTLineGetOffsetForStringIndex(line, relStart, NULL);
+                    CGFloat x1 = CTLineGetOffsetForStringIndex(line, relEnd, NULL);
+                    CGRect hlRect = CGRectMake(baseX + x0, baseY - descent, fmax(2.0, x1 - x0), ascent + descent);
+                    UIColor *hlColor = K93ColorFromHex(hl.colorHex, hlAlpha);
+                    CGContextSetFillColorWithColor(ctx, hlColor.CGColor);
+                    CGContextFillRect(ctx, hlRect);
+                }
+            }
+        }
+    }
+
+    /* Apply exact 6 calibrated 132 PPI 1x CoreText flags immediately before CTFrameDraw */
+    K93Configure132PPICoreTextContext(ctx, cfg.isLightTheme);
+    CTFrameDraw(frame, ctx);
+
+    for (CFIndex i = 0; i < lineCount && origins != NULL; i++) {
+        CTLineRef line = (CTLineRef)CFArrayGetValueAtIndex(lines, i);
+        CFArrayRef runs = CTLineGetGlyphRuns(line);
+        CFIndex runCount = CFArrayGetCount(runs);
+
+        for (CFIndex r = 0; r < runCount; r++) {
+            CTRunRef run = (CTRunRef)CFArrayGetValueAtIndex(runs, r);
+            NSDictionary *attrs = (__bridge NSDictionary *)CTRunGetAttributes(run);
+            K93ImageAttachmentInfo *info = attrs[kK93ImageInfoAttr];
+            if (info == nil) continue;
+
+            CGFloat ascent = 0, descent = 0, leading = 0;
+            double runWidth = CTRunGetTypographicBounds(run, CFRangeMake(0, 0), &ascent, &descent, &leading);
+            CFRange runRange = CTRunGetStringRange(run);
+            CGFloat xOff = CTLineGetOffsetForStringIndex(line, runRange.location, NULL);
+
+            CGRect imgRect = CGRectMake(floor(ctRect.origin.x + origins[i].x + xOff),
+                                        floor(ctRect.origin.y + origins[i].y - descent),
+                                        floor((CGFloat)runWidth),
+                                        floor(ascent + descent));
+
+            UIImage *img = [self inlineImageForInfo:info];
+            if (img != nil && img.CGImage != NULL) {
+                CGContextDrawImage(ctx, imgRect, img.CGImage);
+            } else {
+                CGContextSetStrokeColorWithColor(ctx, cfg.mutedTextColor.CGColor);
+                CGContextStrokeRect(ctx, CGRectInset(imgRect, 1.0, 1.0));
+            }
+        }
+    }
+
+    if (origins != NULL) free(origins);
+}
 
 - (void)drawPageAtIndex:(NSInteger)globalPageIndex
               inContext:(CGContextRef)ctx
@@ -1543,13 +1988,57 @@ static UIColor *K93ColorFromHex(NSString *hex, CGFloat alpha) {
     }
 
     NSAttributedString *chapterAttr = nil;
+    CTFrameRef cachedLeftFrame = NULL;
+    CTFrameRef cachedRightFrame = NULL;
+    CGRect cachedLeftCTRect = CGRectZero;
+    CGRect cachedRightCTRect = CGRectZero;
     @synchronized(self) {
         if (slice.pageIndexInChapter == 0 &&
             self.fastFirstPageChapter == slice.chapterIndex &&
             self.fastFirstPageAttr != nil) {
             chapterAttr = self.fastFirstPageAttr;
+            if (_fastFirstPageLeftFrame != NULL &&
+                fabs(bounds.size.width - self.fastFirstPageViewportSize.width) < 0.5 &&
+                fabs(bounds.size.height - self.fastFirstPageViewportSize.height) < 0.5) {
+                cachedLeftFrame = (CTFrameRef)CFRetain(_fastFirstPageLeftFrame);
+                if (_fastFirstPageRightFrame != NULL) {
+                    cachedRightFrame = (CTFrameRef)CFRetain(_fastFirstPageRightFrame);
+                }
+                cachedLeftCTRect = self.fastFirstPageLeftCTRect;
+                cachedRightCTRect = self.fastFirstPageRightCTRect;
+            }
         }
     }
+    if (cachedLeftFrame != NULL && chapterAttr != nil) {
+        CGContextTranslateCTM(ctx, 0.0, bounds.size.height);
+        CGContextScaleCTM(ctx, 1.0, -1.0);
+        CGContextSetTextMatrix(ctx, CGAffineTransformIdentity);
+
+        [self drawColumnFrame:cachedLeftFrame
+                    inContext:ctx
+                       ctRect:cachedLeftCTRect
+                     pageAttr:chapterAttr
+           chapterSliceOffset:0
+                 chapterIndex:slice.chapterIndex
+                       config:cfg
+                   highlights:highlights];
+        if (cachedRightFrame != NULL) {
+            [self drawColumnFrame:cachedRightFrame
+                        inContext:ctx
+                           ctRect:cachedRightCTRect
+                         pageAttr:chapterAttr
+               chapterSliceOffset:0
+                     chapterIndex:slice.chapterIndex
+                           config:cfg
+                       highlights:highlights];
+            CFRelease(cachedRightFrame);
+        }
+        CFRelease(cachedLeftFrame);
+        CGContextRestoreGState(ctx);
+        return;
+    }
+    if (cachedLeftFrame != NULL) CFRelease(cachedLeftFrame);
+    if (cachedRightFrame != NULL) CFRelease(cachedRightFrame);
     if (chapterAttr == nil) {
         chapterAttr = [self attributedStringForChapter:slice.chapterIndex];
     }
@@ -1561,128 +2050,198 @@ static UIColor *K93ColorFromHex(NSString *hex, CGFloat alpha) {
     NSUInteger clampedLen = MIN(slice.attributedRange.length, chapterAttr.length - slice.attributedRange.location);
     NSAttributedString *pageAttr = [chapterAttr attributedSubstringFromRange:NSMakeRange(slice.attributedRange.location, clampedLen)];
 
-    CGRect contentRect = [self contentRectForBounds:bounds config:cfg];
+    CGRect leftRect = CGRectZero;
+    CGRect rightRect = CGRectZero;
+    NSInteger colCount = 1;
+    [self columnRectsForBounds:bounds config:cfg outLeftRect:&leftRect outRightRect:&rightRect outColumnCount:&colCount];
 
     CGContextTranslateCTM(ctx, 0.0, bounds.size.height);
     CGContextScaleCTM(ctx, 1.0, -1.0);
     CGContextSetTextMatrix(ctx, CGAffineTransformIdentity);
 
-    CGRect ctRect = CGRectMake(contentRect.origin.x,
-                               bounds.size.height - CGRectGetMaxY(contentRect),
-                               contentRect.size.width,
-                               contentRect.size.height);
+    CGRect leftCTRect = CGRectMake(leftRect.origin.x,
+                                   bounds.size.height - CGRectGetMaxY(leftRect),
+                                   leftRect.size.width,
+                                   leftRect.size.height);
 
-    CGPathRef path = CGPathCreateWithRect(ctRect, NULL);
+    CGPathRef leftPath = CGPathCreateWithRect(leftCTRect, NULL);
     CTFramesetterRef framesetter = CTFramesetterCreateWithAttributedString((__bridge CFAttributedStringRef)pageAttr);
-    CTFrameRef frame = CTFramesetterCreateFrame(framesetter, CFRangeMake(0, 0), path, NULL);
+    CTFrameRef leftFrame = CTFramesetterCreateFrame(framesetter, CFRangeMake(0, 0), leftPath, NULL);
 
-    CFArrayRef lines = CTFrameGetLines(frame);
-    CFIndex lineCount = CFArrayGetCount(lines);
-    CGPoint *origins = (lineCount > 0) ? (CGPoint *)malloc((size_t)lineCount * sizeof(CGPoint)) : NULL;
-    if (origins != NULL) {
-        CTFrameGetLineOrigins(frame, CFRangeMake(0, 0), origins);
+    [self drawColumnFrame:leftFrame
+                inContext:ctx
+                   ctRect:leftCTRect
+                 pageAttr:pageAttr
+       chapterSliceOffset:slice.attributedRange.location
+             chapterIndex:slice.chapterIndex
+                   config:cfg
+               highlights:highlights];
+
+    if (colCount == 2 && !CGRectIsEmpty(rightRect)) {
+        CFRange leftVis = CTFrameGetVisibleStringRange(leftFrame);
+        CFIndex rightStart = leftVis.length;
+        if (rightStart > 0 && rightStart < (CFIndex)pageAttr.length) {
+            CGRect rightCTRect = CGRectMake(rightRect.origin.x,
+                                            bounds.size.height - CGRectGetMaxY(rightRect),
+                                            rightRect.size.width,
+                                            rightRect.size.height);
+            CGPathRef rightPath = CGPathCreateWithRect(rightCTRect, NULL);
+            CTFrameRef rightFrame = CTFramesetterCreateFrame(framesetter, CFRangeMake(rightStart, 0), rightPath, NULL);
+
+            [self drawColumnFrame:rightFrame
+                        inContext:ctx
+                           ctRect:rightCTRect
+                         pageAttr:pageAttr
+               chapterSliceOffset:slice.attributedRange.location
+                     chapterIndex:slice.chapterIndex
+                           config:cfg
+                       highlights:highlights];
+
+            if (rightFrame != NULL) CFRelease(rightFrame);
+            if (rightPath != NULL) CGPathRelease(rightPath);
+        }
     }
 
-    NSUInteger pageStartInChapter = slice.attributedRange.location;
-    NSUInteger pageEndInChapter = pageStartInChapter + clampedLen;
+    if (leftFrame != NULL) CFRelease(leftFrame);
+    if (framesetter != NULL) CFRelease(framesetter);
+    if (leftPath != NULL) CGPathRelease(leftPath);
+    CGContextRestoreGState(ctx);
+}
 
-    for (CFIndex i = 0; i < lineCount && origins != NULL; i++) {
+static NSString *K93ExtractWordFromFrameAtPoint(CTFrameRef frame,
+                                                CGRect ctRect,
+                                                NSString *raw,
+                                                CGPoint point,
+                                                CGFloat boundsHeight) {
+    if (frame == NULL || raw.length == 0) return nil;
+    CFArrayRef lines = CTFrameGetLines(frame);
+    CFIndex lineCount = CFArrayGetCount(lines);
+    if (lineCount <= 0) return nil;
+
+    CGPoint *origins = (CGPoint *)malloc((size_t)lineCount * sizeof(CGPoint));
+    if (origins == NULL) return nil;
+    CTFrameGetLineOrigins(frame, CFRangeMake(0, 0), origins);
+
+    CGFloat ctTapY = boundsHeight - point.y;
+    CGFloat relX = point.x - ctRect.origin.x;
+    CGFloat relY = ctTapY - ctRect.origin.y;
+
+    CFIndex bestLine = -1;
+    CGFloat bestDist = 28.0;
+    for (CFIndex i = 0; i < lineCount; i++) {
         CTLineRef line = (CTLineRef)CFArrayGetValueAtIndex(lines, i);
-        CFRange lineRange = CTLineGetStringRange(line);
-        CGFloat ascent = 0, descent = 0, leading = 0;
+        CGFloat ascent = 0.0, descent = 0.0, leading = 0.0;
         CTLineGetTypographicBounds(line, &ascent, &descent, &leading);
-
-        CGFloat baseX = ctRect.origin.x + origins[i].x;
-        CGFloat baseY = ctRect.origin.y + origins[i].y;
-        CGFloat lineH = ascent + descent + fmax(2.0, leading);
-
-        if (lineRange.location >= 0 && (NSUInteger)lineRange.location < pageAttr.length) {
-            NSNumber *blkTypeNum = [pageAttr attribute:kK93BlockTypeAttr atIndex:(NSUInteger)lineRange.location effectiveRange:NULL];
-            K93TextBlockType blkType = (K93TextBlockType)blkTypeNum.integerValue;
-
-            if (blkType == K93TextBlockCodeBlock && cfg.codeBackgroundColor != nil) {
-                CGRect bgRect = CGRectMake(ctRect.origin.x + 4.0, baseY - descent - 2.0,
-                                           ctRect.size.width - 8.0, lineH + 4.0);
-                CGContextSetFillColorWithColor(ctx, cfg.codeBackgroundColor.CGColor);
-                CGContextFillRect(ctx, bgRect);
-            } else if (blkType == K93TextBlockBlockquote && cfg.accentColor != nil) {
-                CGRect barRect = CGRectMake(ctRect.origin.x + 8.0, baseY - descent - 2.0,
-                                            3.0, lineH + 4.0);
-                CGContextSetFillColorWithColor(ctx, [cfg.accentColor colorWithAlphaComponent:0.55].CGColor);
-                CGContextFillRect(ctx, barRect);
-            } else if (blkType == K93TextBlockHorizontalRule && cfg.mutedTextColor != nil) {
-                CGRect hrRect = CGRectMake(ctRect.origin.x + ctRect.size.width * 0.15,
-                                           baseY + ascent * 0.4,
-                                           ctRect.size.width * 0.70, 1.0);
-                CGContextSetFillColorWithColor(ctx, [cfg.mutedTextColor colorWithAlphaComponent:0.45].CGColor);
-                CGContextFillRect(ctx, hrRect);
-            }
+        CGFloat lineY = origins[i].y;
+        if (relY >= lineY - descent - 6.0 && relY <= lineY + ascent + 6.0) {
+            bestLine = i;
+            break;
         }
+        CGFloat mid = lineY + (ascent - descent) * 0.5;
+        CGFloat dist = fabs(relY - mid);
+        if (dist < bestDist) {
+            bestDist = dist;
+            bestLine = i;
+        }
+    }
 
-        if (highlights.count > 0) {
-            NSUInteger lineChStart = pageStartInChapter + (NSUInteger)lineRange.location;
-            NSUInteger lineChEnd = lineChStart + (NSUInteger)lineRange.length;
-
-            for (K93Highlight *hl in highlights) {
-                if (hl.chapterIndex != slice.chapterIndex || hl.charLength <= 0) continue;
-                NSUInteger hlStart = (NSUInteger)MAX(0, hl.charOffset);
-                NSUInteger hlEnd = hlStart + (NSUInteger)hl.charLength;
-                if (hlEnd <= pageStartInChapter || hlStart >= pageEndInChapter) continue;
-
-                NSUInteger ovStart = MAX(lineChStart, hlStart);
-                NSUInteger ovEnd = MIN(lineChEnd, hlEnd);
-                if (ovStart < ovEnd) {
-                    CFIndex relStart = (CFIndex)(ovStart - pageStartInChapter);
-                    CFIndex relEnd = (CFIndex)(ovEnd - pageStartInChapter);
-                    CGFloat x0 = CTLineGetOffsetForStringIndex(line, relStart, NULL);
-                    CGFloat x1 = CTLineGetOffsetForStringIndex(line, relEnd, NULL);
-                    CGRect hlRect = CGRectMake(baseX + x0, baseY - descent, fmax(2.0, x1 - x0), ascent + descent);
-                    UIColor *hlColor = K93ColorFromHex(hl.colorHex, (cfg.themeMode == K93ThemeModeNight) ? 0.35 : 0.45);
-                    CGContextSetFillColorWithColor(ctx, hlColor.CGColor);
-                    CGContextFillRect(ctx, hlRect);
+    NSString *matchedWord = nil;
+    if (bestLine >= 0) {
+        CTLineRef line = (CTLineRef)CFArrayGetValueAtIndex(lines, bestLine);
+        CGPoint localPt = CGPointMake(relX - origins[bestLine].x, 0.0);
+        CFIndex charIdx = CTLineGetStringIndexForPosition(line, localPt);
+        if (charIdx != kCFNotFound) {
+            NSUInteger idx = (NSUInteger)MAX(0, MIN((NSInteger)raw.length - 1, (NSInteger)charIdx));
+            NSCharacterSet *letters = [NSCharacterSet letterCharacterSet];
+            if (![letters characterIsMember:[raw characterAtIndex:idx]] && idx > 0) {
+                if ([letters characterIsMember:[raw characterAtIndex:idx - 1]]) {
+                    idx--;
+                }
+            }
+            if ([letters characterIsMember:[raw characterAtIndex:idx]]) {
+                NSUInteger start = idx;
+                while (start > 0) {
+                    unichar c = [raw characterAtIndex:start - 1];
+                    if ([letters characterIsMember:c] || c == '\'' || c == '-') {
+                        start--;
+                    } else {
+                        break;
+                    }
+                }
+                NSUInteger end = idx + 1;
+                while (end < raw.length) {
+                    unichar c = [raw characterAtIndex:end];
+                    if ([letters characterIsMember:c] || c == '\'' || c == '-') {
+                        end++;
+                    } else {
+                        break;
+                    }
+                }
+                NSString *candidate = [raw substringWithRange:NSMakeRange(start, end - start)];
+                NSCharacterSet *trim = [NSCharacterSet characterSetWithCharactersInString:@"'-"];
+                candidate = [candidate stringByTrimmingCharactersInSet:trim];
+                if (candidate.length >= 2) {
+                    matchedWord = candidate;
                 }
             }
         }
     }
 
-    CTFrameDraw(frame, ctx);
+    free(origins);
+    return matchedWord;
+}
 
-    for (CFIndex i = 0; i < lineCount && origins != NULL; i++) {
-        CTLineRef line = (CTLineRef)CFArrayGetValueAtIndex(lines, i);
-        CFArrayRef runs = CTLineGetGlyphRuns(line);
-        CFIndex runCount = CFArrayGetCount(runs);
+- (NSString *)wordAtPoint:(CGPoint)point
+            inPageAtIndex:(NSInteger)globalPageIndex
+                   bounds:(CGRect)bounds {
+    K93TextLayoutConfig *cfg = self.layoutConfig;
+    K93PageSlice *slice = [self pageSliceAtIndex:globalPageIndex];
+    if (!cfg || !slice) return nil;
 
-        for (CFIndex r = 0; r < runCount; r++) {
-            CTRunRef run = (CTRunRef)CFArrayGetValueAtIndex(runs, r);
-            NSDictionary *attrs = (__bridge NSDictionary *)CTRunGetAttributes(run);
-            K93ImageAttachmentInfo *info = attrs[kK93ImageInfoAttr];
-            if (info == nil) continue;
+    NSAttributedString *chapterAttr = [self attributedStringForChapter:slice.chapterIndex];
+    if (!chapterAttr || slice.attributedRange.location >= chapterAttr.length) return nil;
 
-            CGFloat ascent = 0, descent = 0, leading = 0;
-            double runWidth = CTRunGetTypographicBounds(run, CFRangeMake(0, 0), &ascent, &descent, &leading);
-            CFRange runRange = CTRunGetStringRange(run);
-            CGFloat xOff = CTLineGetOffsetForStringIndex(line, runRange.location, NULL);
+    NSUInteger clampedLen = MIN(slice.attributedRange.length, chapterAttr.length - slice.attributedRange.location);
+    if (clampedLen == 0) return nil;
+    NSAttributedString *pageAttr = [chapterAttr attributedSubstringFromRange:NSMakeRange(slice.attributedRange.location, clampedLen)];
 
-            CGRect imgRect = CGRectMake(ctRect.origin.x + origins[i].x + xOff,
-                                        ctRect.origin.y + origins[i].y - descent,
-                                        (CGFloat)runWidth,
-                                        ascent + descent);
+    CGRect leftRect = CGRectZero;
+    CGRect rightRect = CGRectZero;
+    NSInteger colCount = 1;
+    [self columnRectsForBounds:bounds config:cfg outLeftRect:&leftRect outRightRect:&rightRect outColumnCount:&colCount];
 
-            UIImage *img = [self inlineImageForInfo:info];
-            if (img != nil && img.CGImage != NULL) {
-                CGContextDrawImage(ctx, imgRect, img.CGImage);
-            } else {
-                CGContextSetStrokeColorWithColor(ctx, cfg.mutedTextColor.CGColor);
-                CGContextStrokeRect(ctx, CGRectInset(imgRect, 1.0, 1.0));
-            }
+    CGRect leftCTRect = CGRectMake(leftRect.origin.x,
+                                   bounds.size.height - CGRectGetMaxY(leftRect),
+                                   leftRect.size.width,
+                                   leftRect.size.height);
+
+    CGPathRef leftPath = CGPathCreateWithRect(leftCTRect, NULL);
+    CTFramesetterRef framesetter = CTFramesetterCreateWithAttributedString((__bridge CFAttributedStringRef)pageAttr);
+    CTFrameRef leftFrame = CTFramesetterCreateFrame(framesetter, CFRangeMake(0, 0), leftPath, NULL);
+
+    NSString *matched = nil;
+    if (colCount == 2 && !CGRectIsEmpty(rightRect) && point.x >= CGRectGetMinX(rightRect) - 24.0) {
+        CFRange leftVis = CTFrameGetVisibleStringRange(leftFrame);
+        CFIndex rightStart = leftVis.length;
+        if (rightStart > 0 && rightStart < (CFIndex)pageAttr.length) {
+            CGRect rightCTRect = CGRectMake(rightRect.origin.x,
+                                            bounds.size.height - CGRectGetMaxY(rightRect),
+                                            rightRect.size.width,
+                                            rightRect.size.height);
+            CGPathRef rightPath = CGPathCreateWithRect(rightCTRect, NULL);
+            CTFrameRef rightFrame = CTFramesetterCreateFrame(framesetter, CFRangeMake(rightStart, 0), rightPath, NULL);
+            matched = K93ExtractWordFromFrameAtPoint(rightFrame, rightCTRect, pageAttr.string, point, bounds.size.height);
+            if (rightFrame != NULL) CFRelease(rightFrame);
+            if (rightPath != NULL) CGPathRelease(rightPath);
         }
+    } else {
+        matched = K93ExtractWordFromFrameAtPoint(leftFrame, leftCTRect, pageAttr.string, point, bounds.size.height);
     }
 
-    if (origins != NULL) free(origins);
-    CFRelease(frame);
-    CFRelease(framesetter);
-    CGPathRelease(path);
-    CGContextRestoreGState(ctx);
+    if (leftFrame != NULL) CFRelease(leftFrame);
+    if (framesetter != NULL) CFRelease(framesetter);
+    if (leftPath != NULL) CGPathRelease(leftPath);
+    return matched;
 }
 
 - (UIImage *)renderPageToImageAtIndex:(NSInteger)globalPageIndex
@@ -1729,7 +2288,7 @@ static UIColor *K93ColorFromHex(NSString *hex, CGFloat alpha) {
                         if (block.listOrdinal > 0) {
                             [text appendFormat:@"%ld. ", (long)block.listOrdinal];
                         } else {
-                            [text appendString:@"• "];
+                            [text appendString:@"- "];
                         }
                     }
                     [text appendString:block.text];

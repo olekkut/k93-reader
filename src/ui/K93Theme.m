@@ -3,18 +3,32 @@
 NSString * const K93ThemeDidChangeNotification = @"K93ThemeDidChangeNotification";
 static NSString * const kK93GlobalThemeDefaultsKey = @"K93GlobalThemeMode";
 
-static UIColor *k93_rgb(CGFloat r, CGFloat g, CGFloat b, CGFloat a) {
-    return [UIColor colorWithRed:r / 255.0 green:g / 255.0 blue:b / 255.0 alpha:a];
+static UIColor *k93_hex(uint32_t rgb, CGFloat alpha) {
+    CGFloat r = (CGFloat)((rgb >> 16) & 0xFF) / 255.0;
+    CGFloat g = (CGFloat)((rgb >> 8) & 0xFF) / 255.0;
+    CGFloat b = (CGFloat)(rgb & 0xFF) / 255.0;
+    return [UIColor colorWithRed:r green:g blue:b alpha:alpha];
 }
 
 @interface K93Theme ()
 @property (nonatomic, assign, readwrite) K93ThemeMode mode;
 @property (nonatomic, copy, readwrite) NSString *displayName;
+@property (nonatomic, copy, readwrite) NSString *shortDisplayName;
+
+@property (nonatomic, strong, readwrite) UIColor *canvasColor;
+@property (nonatomic, strong, readwrite) UIColor *elevatedColor;
+@property (nonatomic, strong, readwrite) UIColor *elevatedSurface95Color;
+@property (nonatomic, strong, readwrite) UIColor *hairlineColor;
+@property (nonatomic, strong, readwrite) UIColor *inkColor;
+@property (nonatomic, strong, readwrite) UIColor *mutedColor;
+@property (nonatomic, strong, readwrite) UIColor *accentColor;
+@property (nonatomic, copy, readwrite) NSArray<UIColor *> *highlightColors;
+@property (nonatomic, copy, readwrite) NSArray<NSString *> *highlightColorHexes;
+
 @property (nonatomic, strong, readwrite) UIColor *backgroundColor;
 @property (nonatomic, strong, readwrite) UIColor *surfaceColor;
 @property (nonatomic, strong, readwrite) UIColor *textColor;
 @property (nonatomic, strong, readwrite) UIColor *secondaryTextColor;
-@property (nonatomic, strong, readwrite) UIColor *accentColor;
 @property (nonatomic, strong, readwrite) UIColor *borderColor;
 @property (nonatomic, strong, readwrite) UIColor *chromeBackgroundColor;
 @property (nonatomic, strong, readwrite) UIColor *codeBackgroundColor;
@@ -26,111 +40,125 @@ static UIColor *k93_rgb(CGFloat r, CGFloat g, CGFloat b, CGFloat a) {
 @property (nonatomic, strong, readwrite) UIColor *libraryChipSelectedColor;
 @property (nonatomic, strong, readwrite) UIColor *libraryChipSelectedTextColor;
 @property (nonatomic, strong, readwrite) UIColor *progressTrackColor;
-@property (nonatomic, assign, readwrite) UIBlurEffectStyle blurEffectStyle;
 
 @property (nonatomic, assign, readwrite) UIStatusBarStyle statusBarStyle;
 @property (nonatomic, assign, readwrite) BOOL isDark;
+@property (nonatomic, assign, readwrite) BOOL isLightTheme;
 @end
 
 @implementation K93Theme
+
+static K93Theme *k93_makeTheme(K93ThemeMode mode,
+                               NSString *displayName,
+                               NSString *shortName,
+                               uint32_t canvasHex,
+                               uint32_t elevatedHex,
+                               uint32_t hairlineHex,
+                               uint32_t inkHex,
+                               uint32_t mutedHex,
+                               uint32_t accentHex,
+                               uint32_t codeBgHex,
+                               uint32_t chipBgHex,
+                               uint32_t chipSelHex,
+                               uint32_t chipSelTextHex,
+                               const uint32_t hlHex[4],
+                               NSArray<NSString *> *hlHexStrings,
+                               BOOL isLightTheme) {
+    K93Theme *t = [[K93Theme alloc] init];
+    t.mode = mode;
+    t.displayName = displayName;
+    t.shortDisplayName = shortName;
+
+    t.canvasColor = k93_hex(canvasHex, 1.0);
+    t.elevatedColor = k93_hex(elevatedHex, 1.0);
+    t.elevatedSurface95Color = k93_hex(elevatedHex, 0.95);
+    t.hairlineColor = k93_hex(hairlineHex, 1.0);
+    t.inkColor = k93_hex(inkHex, 1.0);
+    t.mutedColor = k93_hex(mutedHex, 1.0);
+    t.accentColor = k93_hex(accentHex, 1.0);
+
+    NSArray<UIColor *> *hls = @[
+        k93_hex(hlHex[0], 1.0),
+        k93_hex(hlHex[1], 1.0),
+        k93_hex(hlHex[2], 1.0),
+        k93_hex(hlHex[3], 1.0)
+    ];
+    t.highlightColors = hls;
+    t.highlightColorHexes = hlHexStrings;
+
+    /* Backwards-compatible aliases */
+    t.backgroundColor = t.canvasColor;
+    t.surfaceColor = t.elevatedColor;
+    t.textColor = t.inkColor;
+    t.secondaryTextColor = t.mutedColor;
+    t.borderColor = t.hairlineColor;
+    t.chromeBackgroundColor = t.elevatedSurface95Color;
+    t.codeBackgroundColor = k93_hex(codeBgHex, 1.0);
+    t.highlightColor = hls[0];
+
+    t.libraryBackgroundColor = t.canvasColor;
+    t.libraryCardColor = t.elevatedColor;
+    t.libraryChipBackgroundColor = k93_hex(chipBgHex, 1.0);
+    t.libraryChipSelectedColor = k93_hex(chipSelHex, 1.0);
+    t.libraryChipSelectedTextColor = k93_hex(chipSelTextHex, 1.0);
+    t.progressTrackColor = t.hairlineColor;
+
+    t.isLightTheme = isLightTheme;
+    t.isDark = !isLightTheme;
+    t.statusBarStyle = isLightTheme ? UIStatusBarStyleDefault : UIStatusBarStyleLightContent;
+    return t;
+}
 
 + (instancetype)themeForMode:(K93ThemeMode)mode {
     static NSArray<K93Theme *> *cached = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        /* 0: Day Paper (Apple Books warm ivory) */
-        K93Theme *day = [[K93Theme alloc] init];
-        day.mode = K93ThemeModeDay;
-        day.displayName = @"Day";
-        day.backgroundColor = k93_rgb(252, 251, 248, 1.0);
-        day.surfaceColor = k93_rgb(255, 255, 255, 1.0);
-        day.textColor = k93_rgb(29, 29, 31, 1.0);
-        day.secondaryTextColor = k93_rgb(110, 110, 115, 1.0);
-        day.accentColor = k93_rgb(26, 102, 214, 1.0);
-        day.borderColor = k93_rgb(222, 219, 212, 1.0);
-        day.chromeBackgroundColor = k93_rgb(248, 246, 242, 0.94);
-        day.codeBackgroundColor = k93_rgb(240, 238, 232, 1.0);
-        day.highlightColor = k93_rgb(255, 228, 122, 0.55);
-        day.libraryBackgroundColor = k93_rgb(247, 245, 240, 1.0);      /* #F7F5F0 */
-        day.libraryCardColor = k93_rgb(255, 255, 255, 1.0);
-        day.libraryChipBackgroundColor = k93_rgb(235, 232, 224, 1.0);
-        day.libraryChipSelectedColor = k93_rgb(29, 29, 31, 1.0);
-        day.libraryChipSelectedTextColor = k93_rgb(255, 255, 255, 1.0);
-        day.progressTrackColor = k93_rgb(228, 224, 216, 1.0);
-        day.blurEffectStyle = UIBlurEffectStyleLight;
-        day.statusBarStyle = UIStatusBarStyleDefault;
-        day.isDark = NO;
+        /* 0: Day Paper (Canvas #F7F5F0, Elevated #FAF8F4, Hairline #DDD9D0, Ink #1E1D1B, Muted #5E5B55, Accent #2E5A78) */
+        const uint32_t dayHL[4] = { 0xF5E18C, 0xBFE3C0, 0xBDD7EE, 0xF2C4C4 };
+        K93Theme *day = k93_makeTheme(
+            K93ThemeModeDay, @"Day Paper", @"Day",
+            0xF7F5F0, 0xFAF8F4, 0xDDD9D0, 0x1E1D1B, 0x5E5B55, 0x2E5A78,
+            0xEFECE4, 0xEAE6DD, 0x2E5A78, 0xFAF8F4,
+            dayHL, @[@"#F5E18C", @"#BFE3C0", @"#BDD7EE", @"#F2C4C4"],
+            YES);
 
-        /* 1: Warm Sepia */
-        K93Theme *sepia = [[K93Theme alloc] init];
-        sepia.mode = K93ThemeModeSepia;
-        sepia.displayName = @"Sepia";
-        sepia.backgroundColor = k93_rgb(245, 236, 216, 1.0);
-        sepia.surfaceColor = k93_rgb(251, 244, 228, 1.0);
-        sepia.textColor = k93_rgb(64, 45, 28, 1.0);
-        sepia.secondaryTextColor = k93_rgb(130, 104, 76, 1.0);
-        sepia.accentColor = k93_rgb(164, 88, 34, 1.0);
-        sepia.borderColor = k93_rgb(218, 202, 176, 1.0);
-        sepia.chromeBackgroundColor = k93_rgb(240, 228, 204, 0.94);
-        sepia.codeBackgroundColor = k93_rgb(233, 220, 194, 1.0);
-        sepia.highlightColor = k93_rgb(242, 201, 102, 0.55);
-        sepia.libraryBackgroundColor = k93_rgb(243, 235, 217, 1.0);
-        sepia.libraryCardColor = k93_rgb(251, 245, 231, 1.0);
-        sepia.libraryChipBackgroundColor = k93_rgb(232, 219, 195, 1.0);
-        sepia.libraryChipSelectedColor = k93_rgb(138, 74, 28, 1.0);
-        sepia.libraryChipSelectedTextColor = k93_rgb(255, 250, 242, 1.0);
-        sepia.progressTrackColor = k93_rgb(220, 205, 180, 1.0);
-        sepia.blurEffectStyle = UIBlurEffectStyleLight;
-        sepia.statusBarStyle = UIStatusBarStyleDefault;
-        sepia.isDark = NO;
+        /* 1: Warm Sepia (Canvas #F0E6D2, Elevated #F4ECDC, Hairline #D7C9B0, Ink #2D241C, Muted #6E5E4E, Accent #7A4B2A) */
+        const uint32_t sepiaHL[4] = { 0xEAD278, 0xB9D8B4, 0xB3CCE0, 0xE5B5B2 };
+        K93Theme *sepia = k93_makeTheme(
+            K93ThemeModeSepia, @"Warm Sepia", @"Sepia",
+            0xF0E6D2, 0xF4ECDC, 0xD7C9B0, 0x2D241C, 0x6E5E4E, 0x7A4B2A,
+            0xE6DAC2, 0xE4D7BE, 0x7A4B2A, 0xF4ECDC,
+            sepiaHL, @[@"#EAD278", @"#B9D8B4", @"#B3CCE0", @"#E5B5B2"],
+            YES);
 
-        /* 2: E-Ink High Contrast */
-        K93Theme *eink = [[K93Theme alloc] init];
-        eink.mode = K93ThemeModeEInk;
-        eink.displayName = @"E-Ink";
-        eink.backgroundColor = k93_rgb(255, 255, 255, 1.0);
-        eink.surfaceColor = k93_rgb(255, 255, 255, 1.0);
-        eink.textColor = k93_rgb(0, 0, 0, 1.0);
-        eink.secondaryTextColor = k93_rgb(72, 72, 72, 1.0);
-        eink.accentColor = k93_rgb(0, 0, 0, 1.0);
-        eink.borderColor = k93_rgb(176, 176, 176, 1.0);
-        eink.chromeBackgroundColor = k93_rgb(255, 255, 255, 0.98);
-        eink.codeBackgroundColor = k93_rgb(242, 242, 242, 1.0);
-        eink.highlightColor = k93_rgb(208, 208, 208, 0.65);
-        eink.libraryBackgroundColor = k93_rgb(255, 255, 255, 1.0);
-        eink.libraryCardColor = k93_rgb(255, 255, 255, 1.0);
-        eink.libraryChipBackgroundColor = k93_rgb(238, 238, 238, 1.0);
-        eink.libraryChipSelectedColor = k93_rgb(0, 0, 0, 1.0);
-        eink.libraryChipSelectedTextColor = k93_rgb(255, 255, 255, 1.0);
-        eink.progressTrackColor = k93_rgb(218, 218, 218, 1.0);
-        eink.blurEffectStyle = UIBlurEffectStyleLight;
-        eink.statusBarStyle = UIStatusBarStyleDefault;
-        eink.isDark = NO;
+        /* 2: E-Ink Matte (Canvas #E6E4DE, Elevated #ECEAE4, Hairline #C9C6BE, Ink #1A1A1A, Muted #555450, Accent #222222) */
+        const uint32_t einkHL[4] = { 0xD4D2CA, 0xC2C8BE, 0xBEC6CE, 0xD2C0BE };
+        K93Theme *eink = k93_makeTheme(
+            K93ThemeModeEInk, @"E-Ink Matte", @"E-Ink",
+            0xE6E4DE, 0xECEAE4, 0xC9C6BE, 0x1A1A1A, 0x555450, 0x222222,
+            0xDCDAD3, 0xDAD8D0, 0x222222, 0xECEAE4,
+            einkHL, @[@"#D4D2CA", @"#C2C8BE", @"#BEC6CE", @"#D2C0BE"],
+            YES);
 
-        /* 3: Night Slate Dark */
-        K93Theme *night = [[K93Theme alloc] init];
-        night.mode = K93ThemeModeNight;
-        night.displayName = @"Night";
-        night.backgroundColor = k93_rgb(18, 20, 24, 1.0);
-        night.surfaceColor = k93_rgb(28, 31, 37, 1.0);
-        night.textColor = k93_rgb(220, 218, 212, 1.0);
-        night.secondaryTextColor = k93_rgb(144, 149, 160, 1.0);
-        night.accentColor = k93_rgb(102, 162, 255, 1.0);
-        night.borderColor = k93_rgb(52, 56, 66, 1.0);
-        night.chromeBackgroundColor = k93_rgb(22, 24, 29, 0.94);
-        night.codeBackgroundColor = k93_rgb(34, 38, 46, 1.0);
-        night.highlightColor = k93_rgb(184, 148, 46, 0.45);
-        night.libraryBackgroundColor = k93_rgb(20, 22, 26, 1.0);       /* #14161A */
-        night.libraryCardColor = k93_rgb(30, 33, 40, 1.0);
-        night.libraryChipBackgroundColor = k93_rgb(40, 44, 54, 1.0);
-        night.libraryChipSelectedColor = k93_rgb(102, 162, 255, 1.0);
-        night.libraryChipSelectedTextColor = k93_rgb(14, 16, 20, 1.0);
-        night.progressTrackColor = k93_rgb(46, 50, 60, 1.0);
-        night.blurEffectStyle = UIBlurEffectStyleDark;
-        night.statusBarStyle = UIStatusBarStyleLightContent;
-        night.isDark = YES;
+        /* 3: Night IPS Slate (Canvas #16181C, Elevated #1E2127, Hairline #2C3038, Ink #C8CCD2, Muted #888E99, Accent #7BA8C7) */
+        const uint32_t nightHL[4] = { 0x4D4524, 0x26422C, 0x243B4F, 0x4D2A2E };
+        K93Theme *night = k93_makeTheme(
+            K93ThemeModeNight, @"Night IPS", @"Night",
+            0x16181C, 0x1E2127, 0x2C3038, 0xC8CCD2, 0x888E99, 0x7BA8C7,
+            0x232730, 0x262A33, 0x7BA8C7, 0x16181C,
+            nightHL, @[@"#4D4524", @"#26422C", @"#243B4F", @"#4D2A2E"],
+            NO);
 
-        cached = @[day, sepia, eink, night];
+        /* 4: Warm Night (Canvas #181715, Elevated #211F1C, Hairline #302D28, Ink #CBC4B8, Muted #8E877D, Accent #C49A6C) */
+        const uint32_t warmNightHL[4] = { 0x4D4322, 0x294028, 0x26394A, 0x4B292B };
+        K93Theme *warmNight = k93_makeTheme(
+            K93ThemeModeWarmNight, @"Warm Night", @"Warm",
+            0x181715, 0x211F1C, 0x302D28, 0xCBC4B8, 0x8E877D, 0xC49A6C,
+            0x26231F, 0x2A2722, 0xC49A6C, 0x181715,
+            warmNightHL, @[@"#4D4322", @"#294028", @"#26394A", @"#4B292B"],
+            NO);
+
+        cached = @[day, sepia, eink, night, warmNight];
     });
 
     NSInteger idx = (NSInteger)mode;
@@ -145,20 +173,25 @@ static UIColor *k93_rgb(CGFloat r, CGFloat g, CGFloat b, CGFloat a) {
         [self themeForMode:K93ThemeModeDay],
         [self themeForMode:K93ThemeModeSepia],
         [self themeForMode:K93ThemeModeEInk],
-        [self themeForMode:K93ThemeModeNight]
+        [self themeForMode:K93ThemeModeNight],
+        [self themeForMode:K93ThemeModeWarmNight]
     ];
 }
 
 + (K93ThemeMode)savedGlobalThemeMode {
     NSInteger raw = [[NSUserDefaults standardUserDefaults] integerForKey:kK93GlobalThemeDefaultsKey];
-    if (raw < K93ThemeModeDay || raw > K93ThemeModeNight) {
+    if (raw < K93ThemeModeDay || raw > K93ThemeModeWarmNight) {
         return K93ThemeModeDay;
     }
     return (K93ThemeMode)raw;
 }
 
 + (void)setSavedGlobalThemeMode:(K93ThemeMode)mode {
-    [[NSUserDefaults standardUserDefaults] setInteger:(NSInteger)mode forKey:kK93GlobalThemeDefaultsKey];
+    NSInteger clamped = (NSInteger)mode;
+    if (clamped < K93ThemeModeDay || clamped > K93ThemeModeWarmNight) {
+        clamped = K93ThemeModeDay;
+    }
+    [[NSUserDefaults standardUserDefaults] setInteger:clamped forKey:kK93GlobalThemeDefaultsKey];
     [[NSNotificationCenter defaultCenter] postNotificationName:K93ThemeDidChangeNotification object:nil];
 }
 
@@ -166,14 +199,19 @@ static UIColor *k93_rgb(CGFloat r, CGFloat g, CGFloat b, CGFloat a) {
     return [self themeForMode:[self savedGlobalThemeMode]];
 }
 
+- (UIColor *)elevatedColorWithAlpha:(CGFloat)alpha {
+    CGFloat clamped = MAX(0.0, MIN(1.0, alpha));
+    return [self.elevatedColor colorWithAlphaComponent:clamped];
+}
+
 - (void)applyToTextLayoutConfig:(K93TextLayoutConfig *)config {
     if (!config) return;
     config.themeMode = self.mode;
-    config.textColor = self.textColor;
-    config.backgroundColor = self.backgroundColor;
+    config.textColor = self.inkColor;
+    config.backgroundColor = self.canvasColor;
     config.accentColor = self.accentColor;
     config.codeBackgroundColor = self.codeBackgroundColor;
-    config.mutedTextColor = self.secondaryTextColor;
+    config.mutedTextColor = self.mutedColor;
 }
 
 @end

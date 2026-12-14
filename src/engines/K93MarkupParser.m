@@ -456,4 +456,193 @@ static BOOL K93IsHorizontalRuleLine(NSString *trimmed) {
     return doc;
 }
 
+#pragma mark - Fast Lazy Chunked Loaders (v0.3.0)
+
+static NSArray<NSValue *> *K93SplitTextByteRanges(const uint8_t *buf, size_t len, size_t targetChunkBytes) {
+    NSMutableArray<NSValue *> *ranges = [NSMutableArray array];
+    size_t pos = 0;
+    while (pos < len) {
+        size_t rem = len - pos;
+        if (rem <= targetChunkBytes) {
+            [ranges addObject:[NSValue valueWithRange:NSMakeRange(pos, rem)]];
+            break;
+        }
+        size_t target = pos + targetChunkBytes;
+        size_t searchEnd = MIN(len, target + 4096);
+        size_t splitAt = target;
+        /* Prefer double newline paragraph break */
+        BOOL found = NO;
+        for (size_t i = target; i + 1 < searchEnd; i++) {
+            if (buf[i] == '\n' && (buf[i + 1] == '\n' || (buf[i + 1] == '\r' && i + 2 < searchEnd && buf[i + 2] == '\n'))) {
+                splitAt = i + 1;
+                found = YES;
+                break;
+            }
+        }
+        if (!found) {
+            for (size_t i = target; i < searchEnd; i++) {
+                if (buf[i] == '\n') {
+                    splitAt = i + 1;
+                    break;
+                }
+            }
+        }
+        while (splitAt < len && (buf[splitAt] & 0xC0u) == 0x80u) splitAt++;
+        if (splitAt <= pos) splitAt = MIN(len, pos + targetChunkBytes);
+        [ranges addObject:[NSValue valueWithRange:NSMakeRange(pos, splitAt - pos)]];
+        pos = splitAt;
+    }
+    return ranges;
+}
+
++ (K93TextDocument *)parseMarkdownAtPath:(NSString *)filePath targetChapter:(NSInteger)targetChapter error:(NSError **)error {
+    NSData *data = [NSData dataWithContentsOfFile:filePath options:NSDataReadingMappedIfSafe error:error];
+    if (data == nil) return nil;
+    if (data.length <= 65536U) {
+        return [self parseMarkdownAtPath:filePath error:error];
+    }
+
+    NSString *fallbackTitle = [[filePath.lastPathComponent stringByDeletingPathExtension]
+                               stringByReplacingOccurrencesOfString:@"_" withString:@" "];
+    NSArray<NSValue *> *ranges = K93SplitTextByteRanges((const uint8_t *)data.bytes, data.length, 32768U);
+    if (ranges.count == 0) return [self parseMarkdownAtPath:filePath error:error];
+
+    NSInteger clampedTarget = MAX(0, MIN(targetChapter, (NSInteger)ranges.count - 1));
+    NSMutableArray<K93TextChapter *> *chapters = [NSMutableArray arrayWithCapacity:ranges.count];
+    NSMutableArray<K93TOCItem *> *toc = [NSMutableArray arrayWithCapacity:ranges.count];
+    NSString *docTitle = fallbackTitle.length > 0 ? fallbackTitle : @"Markdown";
+
+    for (NSUInteger i = 0; i < ranges.count; i++) {
+        NSRange r = ranges[i].rangeValue;
+        K93TextChapter *ch = [[K93TextChapter alloc] init];
+        ch.index = (NSInteger)i;
+        ch.title = (i == 0) ? docTitle : [NSString stringWithFormat:@"Part %lu", (unsigned long)(i + 1)];
+        ch.estimatedCharCount = MAX((NSUInteger)128, r.length);
+        if ((NSInteger)i == clampedTarget) {
+            @autoreleasepool {
+                NSString *sliceText = [self decodeTextDataWithUTF8OrWin1250:[data subdataWithRange:r]];
+                K93TextDocument *subDoc = [self parseMarkdownString:sliceText title:ch.title];
+                NSMutableArray<K93TextBlock *> *merged = [NSMutableArray array];
+                for (K93TextChapter *sc in subDoc.chapters) {
+                    if (sc.blocks.count > 0) [merged addObjectsFromArray:sc.blocks];
+                }
+                if (i == 0 && subDoc.title.length > 0) {
+                    docTitle = subDoc.title;
+                    ch.title = subDoc.title;
+                }
+                ch.blocks = merged;
+                ch.isLoaded = YES;
+            }
+        } else {
+            ch.blocks = @[];
+            ch.isLoaded = NO;
+        }
+        [chapters addObject:ch];
+
+        K93TOCItem *item = [[K93TOCItem alloc] init];
+        item.title = ch.title;
+        item.chapterIndex = ch.index;
+        item.pageIndex = -1;
+        [toc addObject:item];
+    }
+
+    K93TextDocument *doc = [[K93TextDocument alloc] init];
+    doc.filePath = filePath;
+    doc.title = docTitle;
+    doc.author = @"";
+    doc.chapters = chapters;
+    doc.tableOfContents = toc;
+
+    NSArray<NSValue *> *rangesCopy = [ranges copy];
+    doc.chapterLoader = ^NSArray<K93TextBlock *> *(NSInteger chIdx) {
+        if (chIdx < 0 || (NSUInteger)chIdx >= rangesCopy.count) return @[];
+        @autoreleasepool {
+            NSRange r = rangesCopy[(NSUInteger)chIdx].rangeValue;
+            if (r.location >= data.length) return @[];
+            NSUInteger clen = MIN(r.length, data.length - r.location);
+            NSString *sliceText = [K93MarkupParser decodeTextDataWithUTF8OrWin1250:[data subdataWithRange:NSMakeRange(r.location, clen)]];
+            K93TextDocument *subDoc = [K93MarkupParser parseMarkdownString:sliceText title:@""];
+            NSMutableArray<K93TextBlock *> *merged = [NSMutableArray array];
+            for (K93TextChapter *sc in subDoc.chapters) {
+                if (sc.blocks.count > 0) [merged addObjectsFromArray:sc.blocks];
+            }
+            return merged;
+        }
+    };
+    return doc;
+}
+
++ (K93TextDocument *)parsePlainTextAtPath:(NSString *)filePath targetChapter:(NSInteger)targetChapter error:(NSError **)error {
+    NSData *data = [NSData dataWithContentsOfFile:filePath options:NSDataReadingMappedIfSafe error:error];
+    if (data == nil) return nil;
+    if (data.length <= 65536U) {
+        return [self parsePlainTextAtPath:filePath error:error];
+    }
+
+    NSString *fallbackTitle = [[filePath.lastPathComponent stringByDeletingPathExtension]
+                               stringByReplacingOccurrencesOfString:@"_" withString:@" "];
+    NSArray<NSValue *> *ranges = K93SplitTextByteRanges((const uint8_t *)data.bytes, data.length, 32768U);
+    if (ranges.count == 0) return [self parsePlainTextAtPath:filePath error:error];
+
+    NSInteger clampedTarget = MAX(0, MIN(targetChapter, (NSInteger)ranges.count - 1));
+    NSMutableArray<K93TextChapter *> *chapters = [NSMutableArray arrayWithCapacity:ranges.count];
+    NSMutableArray<K93TOCItem *> *toc = [NSMutableArray arrayWithCapacity:ranges.count];
+    NSString *docTitle = fallbackTitle.length > 0 ? fallbackTitle : @"Text Document";
+
+    for (NSUInteger i = 0; i < ranges.count; i++) {
+        NSRange r = ranges[i].rangeValue;
+        K93TextChapter *ch = [[K93TextChapter alloc] init];
+        ch.index = (NSInteger)i;
+        ch.title = (i == 0) ? docTitle : [NSString stringWithFormat:@"Part %lu", (unsigned long)(i + 1)];
+        ch.estimatedCharCount = MAX((NSUInteger)128, r.length);
+        if ((NSInteger)i == clampedTarget) {
+            @autoreleasepool {
+                NSString *sliceText = [self decodeTextDataWithUTF8OrWin1250:[data subdataWithRange:r]];
+                K93TextDocument *subDoc = [self parsePlainTextString:sliceText title:ch.title];
+                NSMutableArray<K93TextBlock *> *merged = [NSMutableArray array];
+                for (K93TextChapter *sc in subDoc.chapters) {
+                    if (sc.blocks.count > 0) [merged addObjectsFromArray:sc.blocks];
+                }
+                ch.blocks = merged;
+                ch.isLoaded = YES;
+            }
+        } else {
+            ch.blocks = @[];
+            ch.isLoaded = NO;
+        }
+        [chapters addObject:ch];
+
+        K93TOCItem *item = [[K93TOCItem alloc] init];
+        item.title = ch.title;
+        item.chapterIndex = ch.index;
+        item.pageIndex = -1;
+        [toc addObject:item];
+    }
+
+    K93TextDocument *doc = [[K93TextDocument alloc] init];
+    doc.filePath = filePath;
+    doc.title = docTitle;
+    doc.author = @"";
+    doc.chapters = chapters;
+    doc.tableOfContents = toc;
+
+    NSArray<NSValue *> *rangesCopy = [ranges copy];
+    doc.chapterLoader = ^NSArray<K93TextBlock *> *(NSInteger chIdx) {
+        if (chIdx < 0 || (NSUInteger)chIdx >= rangesCopy.count) return @[];
+        @autoreleasepool {
+            NSRange r = rangesCopy[(NSUInteger)chIdx].rangeValue;
+            if (r.location >= data.length) return @[];
+            NSUInteger clen = MIN(r.length, data.length - r.location);
+            NSString *sliceText = [K93MarkupParser decodeTextDataWithUTF8OrWin1250:[data subdataWithRange:NSMakeRange(r.location, clen)]];
+            K93TextDocument *subDoc = [K93MarkupParser parsePlainTextString:sliceText title:@""];
+            NSMutableArray<K93TextBlock *> *merged = [NSMutableArray array];
+            for (K93TextChapter *sc in subDoc.chapters) {
+                if (sc.blocks.count > 0) [merged addObjectsFromArray:sc.blocks];
+            }
+            return merged;
+        }
+    };
+    return doc;
+}
+
 @end

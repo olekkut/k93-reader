@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """
-Host x86_64 Unit Test Suite for K93Reader v0.2.0 (Gate 2 Verification).
+Host x86_64 Unit Test Suite for K93Reader v0.3.0 (Gate 2 Verification).
 
 Compiles and runs all portable C modules under `-std=c99 -Wall -Wextra -Werror`
 (serialized with `flock /tmp/k93-reader-build.lock`), tests synthetic fixtures for
 every format (FB2, FB2.ZIP, MOBI PalmDOC + HuffCDIC + DRM, RTF Win1251 + 2.5MB \\pict,
-HTML, DOCX, TextEncoding, EPUB, CBZ, partialMD5, multipart, SQLite3), and
+HTML, DOCX, TextEncoding, EPUB, CBZ, partialMD5, multipart, SQLite3 v1->v2), and
 automatically exercises any real test books present in
-an optional user library directory via `K93_REAL_BOOKS_DIR` (read-only, never copied).
+an optional `K93_REAL_BOOKS_DIR` (read-only, never copied).
 """
 
 import hashlib
@@ -19,10 +19,11 @@ import sys
 import tempfile
 from pathlib import Path
 
+HOME = Path.home()
 REPO = Path(__file__).resolve().parent.parent
 SAMPLES = Path(os.environ.get("K93_SAMPLES_DIR", str(REPO / "build" / "sample-books")))
-REAL_BOOKS = Path(os.environ.get("K93_REAL_BOOKS_DIR", "")) if os.environ.get("K93_REAL_BOOKS_DIR") else Path("/nonexistent-optional-real-books")
-DJVU_HOST = Path(os.environ.get("K93_DJVU_HOST_DIR", str(Path.home() / "ios-toolchain" / "libs" / "djvulibre-host")))
+REAL_BOOKS = Path(os.environ.get("K93_REAL_BOOKS_DIR", "/nonexistent-optional-real-books"))
+DJVU_HOST = Path(os.environ.get("K93_DJVU_HOST_DIR", str(HOME / "ios-toolchain" / "libs" / "djvulibre-host")))
 BUILD_LOCK = "/tmp/k93-reader-build.lock"
 
 sys.path.insert(0, str(REPO / "tests"))
@@ -120,11 +121,11 @@ def verify_partial_md5_against_python(bin_path: Path, tmp_dir: Path):
     )
 
 
-def verify_sqlite_schema_py(db_path: Path):
+def verify_sqlite_schema_py(db_path: Path, label: str = "fresh"):
     conn = sqlite3.connect(str(db_path))
     cur = conn.cursor()
     user_ver = cur.execute("PRAGMA user_version").fetchone()[0]
-    assert user_ver >= 1, f"Expected PRAGMA user_version >= 1, got {user_ver}"
+    assert user_ver == 2, f"Expected PRAGMA user_version == 2, got {user_ver}"
 
     tables = {
         row[0]
@@ -132,16 +133,14 @@ def verify_sqlite_schema_py(db_path: Path):
             "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
         ).fetchall()
     }
-    print(f"SQLite schema v{user_ver} tables: {sorted(tables)}")
-    assert len(tables) >= 3, f"Expected >= 3 core tables, found {tables}"
-    assert "books" in tables, f"Missing 'books' table in {tables}"
-    assert any("bookmark" in t for t in tables), f"Missing bookmarks table in {tables}"
-    assert any("highlight" in t for t in tables), f"Missing highlights table in {tables}"
+    print(f"SQLite schema v{user_ver} ({label}) tables: {sorted(tables)}")
+    expected_tables = {"book_settings", "bookmarks", "books", "chapter_cache", "highlights", "schema_meta"}
+    assert expected_tables.issubset(tables), f"Missing tables: {expected_tables - tables}"
 
     integ = cur.execute("PRAGMA integrity_check").fetchone()[0]
     assert integ == "ok", f"SQLite integrity_check failed: {integ}"
     conn.close()
-    print(f"PASS: sqlite3 schema inspection (v{user_ver}, {len(tables)} tables, integrity=ok)")
+    print(f"PASS: sqlite3 schema inspection ({label}: v{user_ver}, {len(tables)} tables, integrity=ok)")
 
 
 def discover_real_books() -> dict[str, list[Path]]:
@@ -253,9 +252,11 @@ def main():
             [REPO / "src/engines", REPO / "tests/include"],
             extra_libs=[sqlite_lib],
         )
-        test_db = tmp_dir / "test_library.sqlite"
-        print(run_cmd([str(sql_bin), str(test_db)]).stdout.strip())
-        verify_sqlite_schema_py(test_db)
+        test_db_fresh = tmp_dir / "test_library_fresh.sqlite"
+        test_db_upgrade = tmp_dir / "test_library_upgrade.sqlite"
+        print(run_cmd([str(sql_bin), str(test_db_fresh), str(test_db_upgrade)]).stdout.strip())
+        verify_sqlite_schema_py(test_db_fresh, "v0->v2")
+        verify_sqlite_schema_py(test_db_upgrade, "v1->v2")
         suites_passed += 1
 
         # 6. K93TextEncodingCore (UTF-8/16, Win1251, KOI8-R, Win1250, XML/HTML meta + real HTML/FB2)
@@ -297,7 +298,7 @@ def main():
             print(run_cmd(mobi_args).stdout.strip())
             suites_passed += 1
 
-        # 8. K93RTFCore (64KB streaming + Win1251 + \uN/\uc2 + 2.5MB \pict skip + real RTFs incl. 10.5MB Dante)
+        # 8. K93RTFCore (64KB streaming + Win1251 + \uN/\uc2 + 2.5MB \pict skip + real RTFs)
         rtf_src = REPO / "src/engines/K93RTFCore.c"
         if rtf_src.exists():
             rtf_bin = tmp_dir / "test_rtf_core"

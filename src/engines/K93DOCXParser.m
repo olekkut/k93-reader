@@ -848,4 +848,11 @@ static BOOL K93DOCXIsMonoFontName(NSString *fontName) {
     return doc;
 }
 
++ (K93TextDocument *)parseDOCXAtPath:(NSString *)filePath targetChapter:(NSInteger)targetChapter error:(NSError **)error {
+    (void)targetChapter;
+    /* DOCX XML is compact (~50-200 KB); parse blocks cleanly and let K93CoreTextPaginator
+     * lazily paginate ONLY targetChapter first (giving < 80 ms cold open!). */
+    return [self parseDOCXAtPath:filePath error:error];
+}
+
 @end

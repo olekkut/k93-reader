@@ -13,12 +13,25 @@
 #endif
 
 static const NSUInteger kK93DjVuMaxCachePages   = 2;
+static const NSUInteger kK93DjVuMaxPreheatPages = 2;
 static const NSUInteger kK93DjVuMaxCacheBytes   = 16 * 1024 * 1024; /* Strict < 16 MB bitmap budget for 512 MB iPad 2 */
+static const NSUInteger kK93DjVuMaxPreheatBytes = 12 * 1024 * 1024; /* Strict 2-page 1x neighbor budget */
 #if HAVE_DJVULIBRE
 static const unsigned long kK93DjVuInternalCacheBytes = 8 * 1024 * 1024; /* Bound DjVuLibre internal decoded page cache */
 static const CGFloat    kK93DjVuMaxBitmapDim    = 2048.0;
 static const NSInteger  kK93DjVuMaxTileDim      = 1024;
 #endif
+
+static NSUInteger K93DjVuImageByteCost(UIImage *image) {
+    if (!image) return 0;
+    CGImageRef cg = image.CGImage;
+    if (cg != NULL) {
+        return (NSUInteger)(CGImageGetBytesPerRow(cg) * CGImageGetHeight(cg));
+    }
+    CGFloat w = fmax(1.0, image.size.width * fmax(1.0, image.scale));
+    CGFloat h = fmax(1.0, image.size.height * fmax(1.0, image.scale));
+    return (NSUInteger)(w * h * 4.0);
+}
 
 @interface K93DjVuCacheEntry : NSObject
 @property (nonatomic, copy) NSString *key;
@@ -27,6 +40,20 @@ static const NSInteger  kK93DjVuMaxTileDim      = 1024;
 @end
 
 @implementation K93DjVuCacheEntry
+@end
+
+@interface K93DjVuPreheatEntry : NSObject
+@property (nonatomic, assign) NSInteger pageIndex;
+@property (nonatomic, assign) NSInteger viewportW;
+@property (nonatomic, assign) NSInteger viewportH;
+@property (nonatomic, assign) K93PDFCropMode cropMode;
+@property (nonatomic, assign) K93ThemeMode theme;
+@property (nonatomic, assign) CGRect cropRect;
+@property (nonatomic, strong) UIImage *image;
+@property (nonatomic, assign) NSUInteger byteCost;
+@end
+
+@implementation K93DjVuPreheatEntry
 @end
 
 @interface K93DjVuPageMetrics : NSObject
@@ -48,8 +75,13 @@ static const NSInteger  kK93DjVuMaxTileDim      = 1024;
 #endif
     dispatch_queue_t _djvuQueue;
     dispatch_queue_t _cacheQueue;
+    dispatch_queue_t _preheatQueue;
+    dispatch_group_t _preheatGroup;
+    uint64_t _preheatGeneration;
     NSMutableArray<K93DjVuCacheEntry *> *_lruCache;
     NSUInteger _cachedBytes;
+    NSMutableArray<K93DjVuPreheatEntry *> *_preheatCache;
+    NSUInteger _preheatBytes;
     NSMutableDictionary<NSNumber *, K93DjVuPageMetrics *> *_metricsCache;
     NSMutableDictionary<NSNumber *, NSValue *> *_perPageCropCache;
     BOOL _hasOddEvenCrop;
@@ -222,7 +254,12 @@ static NSString *K93DjVuStringFromUTF8(const char *s) {
 
     _djvuQueue = dispatch_queue_create("org.olekkut.k93reader.djvu", DISPATCH_QUEUE_SERIAL);
     _cacheQueue = dispatch_queue_create("org.olekkut.k93reader.djvu.cache", DISPATCH_QUEUE_SERIAL);
+    _preheatQueue = dispatch_queue_create("org.olekkut.k93reader.djvu.preheat", DISPATCH_QUEUE_SERIAL);
+    dispatch_set_target_queue(_preheatQueue, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0));
+    _preheatGroup = dispatch_group_create();
+    _preheatGeneration = 1;
     _lruCache = [NSMutableArray arrayWithCapacity:kK93DjVuMaxCachePages + 1];
+    _preheatCache = [NSMutableArray arrayWithCapacity:kK93DjVuMaxPreheatPages + 1];
     _metricsCache = [NSMutableDictionary dictionary];
     _perPageCropCache = [NSMutableDictionary dictionary];
 
@@ -238,6 +275,11 @@ static NSString *K93DjVuStringFromUTF8(const char *s) {
 
 - (void)dealloc {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
+    _preheatGeneration++;
+    [_preheatCache removeAllObjects];
+    _preheatBytes = 0;
+    [_lruCache removeAllObjects];
+    _cachedBytes = 0;
 #if HAVE_DJVULIBRE
     if (_activePage != NULL) {
         ddjvu_page_release(_activePage);
@@ -270,8 +312,15 @@ static NSString *K93DjVuStringFromUTF8(const char *s) {
 - (void)clearCache {
     if (_cacheQueue) {
         dispatch_sync(_cacheQueue, ^{
+            self->_preheatGeneration++;
+            [self->_preheatCache removeAllObjects];
+            self->_preheatBytes = 0;
             [self->_lruCache removeAllObjects];
             self->_cachedBytes = 0;
+            [self->_perPageCropCache removeAllObjects];
+            self->_hasOddEvenCrop = NO;
+            self->_oddCropRect = CGRectZero;
+            self->_evenCropRect = CGRectZero;
         });
     }
 #if HAVE_DJVULIBRE
@@ -444,7 +493,10 @@ static NSString *K93DjVuStringFromUTF8(const char *s) {
         return nil;
     }
     NSNumber *key = @(pageIndex);
-    K93DjVuPageMetrics *cached = _metricsCache[key];
+    __block K93DjVuPageMetrics *cached = nil;
+    dispatch_sync(_cacheQueue, ^{
+        cached = self->_metricsCache[key];
+    });
     if (cached != nil) {
         return cached;
     }
@@ -463,15 +515,17 @@ static NSString *K93DjVuStringFromUTF8(const char *s) {
         K93DjVuPageMetrics *m = [[K93DjVuPageMetrics alloc] init];
         m.size = CGSizeMake((CGFloat)info.width, (CGFloat)info.height);
         m.dpi = (info.dpi > 0) ? (NSInteger)info.dpi : 300;
-        if (_metricsCache.count > 512) {
-            [_metricsCache removeAllObjects];
-        }
-        _metricsCache[key] = m;
+        dispatch_sync(_cacheQueue, ^{
+            if (self->_metricsCache.count > 512) {
+                [self->_metricsCache removeAllObjects];
+            }
+            self->_metricsCache[key] = m;
+        });
         return m;
     }
 
     /* Fallback: decode page directly to query dimensions */
-    ddjvu_page_t *page = [self decodedPageLocked:pageIndex];
+    ddjvu_page_t *page = [self decodedPageLocked:pageIndex cancelCheck:nil];
     if (page == NULL) return nil;
 
     int pw = ddjvu_page_get_width(page);
@@ -482,12 +536,17 @@ static NSString *K93DjVuStringFromUTF8(const char *s) {
     K93DjVuPageMetrics *m = [[K93DjVuPageMetrics alloc] init];
     m.size = CGSizeMake((CGFloat)pw, (CGFloat)ph);
     m.dpi = (dpi > 0) ? (NSInteger)dpi : 300;
-    _metricsCache[key] = m;
+    dispatch_sync(_cacheQueue, ^{
+        self->_metricsCache[key] = m;
+    });
     return m;
 }
 
-- (ddjvu_page_t *)decodedPageLocked:(NSInteger)pageIndex {
+- (ddjvu_page_t *)decodedPageLocked:(NSInteger)pageIndex cancelCheck:(nullable BOOL (^)(void))cancelCheck {
     if (_document == NULL || pageIndex < 0 || pageIndex >= _pageCount) {
+        return NULL;
+    }
+    if (cancelCheck && cancelCheck()) {
         return NULL;
     }
     if (_activePage != NULL && _activePageIndex == pageIndex) {
@@ -505,12 +564,16 @@ static NSString *K93DjVuStringFromUTF8(const char *s) {
 
     int guard = 0;
     while (!ddjvu_page_decoding_done(page) && guard < 5000) {
+        if (cancelCheck && cancelCheck()) {
+            ddjvu_page_release(page);
+            return NULL;
+        }
         K93DjVuPumpMessages(_context, YES);
         guard++;
     }
     K93DjVuPumpMessages(_context, NO);
 
-    if (ddjvu_page_decoding_error(page)) {
+    if (ddjvu_page_decoding_error(page) || (cancelCheck && cancelCheck())) {
         ddjvu_page_release(page);
         return NULL;
     }
@@ -518,6 +581,48 @@ static NSString *K93DjVuStringFromUTF8(const char *s) {
     _activePage = page;
     _activePageIndex = pageIndex;
     return _activePage;
+}
+
+/*
+ * Decodes a temporary ddjvu_page_t for background pre-heat WITHOUT evicting _activePage
+ * (so active CATiledLayer tile draws on currentPage never suffer cache thrash).
+ * If outMustRelease is YES, caller must call ddjvu_page_release() when done.
+ */
+- (ddjvu_page_t *)acquirePageForPreheatLocked:(NSInteger)pageIndex
+                                  cancelCheck:(nullable BOOL (^)(void))cancelCheck
+                               outMustRelease:(BOOL *)outMustRelease {
+    if (outMustRelease) *outMustRelease = NO;
+    if (_document == NULL || pageIndex < 0 || pageIndex >= _pageCount) {
+        return NULL;
+    }
+    if (cancelCheck && cancelCheck()) {
+        return NULL;
+    }
+    if (_activePage != NULL && _activePageIndex == pageIndex) {
+        return _activePage;
+    }
+
+    ddjvu_page_t *page = ddjvu_page_create_by_pageno(_document, (int)pageIndex);
+    if (page == NULL) return NULL;
+
+    int guard = 0;
+    while (!ddjvu_page_decoding_done(page) && guard < 5000) {
+        if (cancelCheck && cancelCheck()) {
+            ddjvu_page_release(page);
+            return NULL;
+        }
+        K93DjVuPumpMessages(_context, YES);
+        guard++;
+    }
+    K93DjVuPumpMessages(_context, NO);
+
+    if (ddjvu_page_decoding_error(page) || (cancelCheck && cancelCheck())) {
+        ddjvu_page_release(page);
+        return NULL;
+    }
+
+    if (outMustRelease) *outMustRelease = YES;
+    return page;
 }
 
 #endif /* HAVE_DJVULIBRE */
@@ -529,6 +634,13 @@ static NSString *K93DjVuStringFromUTF8(const char *s) {
     (void)pageIndex;
     return CGSizeZero;
 #else
+    if (pageIndex < 0 || pageIndex >= _pageCount) return CGSizeZero;
+    __block K93DjVuPageMetrics *cached = nil;
+    dispatch_sync(_cacheQueue, ^{
+        cached = self->_metricsCache[@(pageIndex)];
+    });
+    if (cached != nil) return cached.size;
+
     __block CGSize sz = CGSizeZero;
     dispatch_sync(_djvuQueue, ^{
         K93DjVuPageMetrics *m = [self metricsForPageLocked:pageIndex];
@@ -543,6 +655,13 @@ static NSString *K93DjVuStringFromUTF8(const char *s) {
     (void)pageIndex;
     return 300;
 #else
+    if (pageIndex < 0 || pageIndex >= _pageCount) return 300;
+    __block K93DjVuPageMetrics *cached = nil;
+    dispatch_sync(_cacheQueue, ^{
+        cached = self->_metricsCache[@(pageIndex)];
+    });
+    if (cached != nil) return cached.dpi;
+
     __block NSInteger dpi = 300;
     dispatch_sync(_djvuQueue, ^{
         K93DjVuPageMetrics *m = [self metricsForPageLocked:pageIndex];
@@ -558,6 +677,25 @@ static NSString *K93DjVuStringFromUTF8(const char *s) {
     return CGRectMake(0.0, 0.0, sz.width, sz.height);
 }
 
++ (CGSize)targetSizeForCropRect:(CGRect)cropRect
+                     inViewport:(CGSize)viewportSize
+                       cropMode:(K93PDFCropMode)cropMode {
+    if (viewportSize.width < 1.0 || viewportSize.height < 1.0) {
+        return CGSizeZero;
+    }
+    CGFloat aspect = (cropRect.size.height > 0.5 && cropRect.size.width > 0.5)
+        ? (cropRect.size.width / cropRect.size.height)
+        : 0.75;
+    if (cropMode == K93PDFCropModeFitWidth) {
+        CGFloat fitH = viewportSize.width / fmax(0.1, aspect);
+        return CGSizeMake(viewportSize.width, fitH);
+    }
+    if (viewportSize.width / viewportSize.height > aspect) {
+        return CGSizeMake(viewportSize.height * aspect, viewportSize.height);
+    }
+    return CGSizeMake(viewportSize.width, viewportSize.width / fmax(0.1, aspect));
+}
+
 #if HAVE_DJVULIBRE
 
 - (CGRect)fullRectForPageLocked:(NSInteger)pageIndex {
@@ -566,9 +704,13 @@ static NSString *K93DjVuStringFromUTF8(const char *s) {
     return CGRectMake(0.0, 0.0, m.size.width, m.size.height);
 }
 
-- (CGRect)computeTightCropBoxForPageLocked:(NSInteger)pageIndex {
+- (CGRect)computeTightCropBoxForPageLocked:(NSInteger)pageIndex
+                               usingPage:(nullable ddjvu_page_t *)providedPage {
     NSNumber *key = @(pageIndex);
-    NSValue *cached = _perPageCropCache[key];
+    __block NSValue *cached = nil;
+    dispatch_sync(_cacheQueue, ^{
+        cached = self->_perPageCropCache[key];
+    });
     if (cached != nil) {
         return [cached CGRectValue];
     }
@@ -576,7 +718,7 @@ static NSString *K93DjVuStringFromUTF8(const char *s) {
     CGRect fullRect = [self fullRectForPageLocked:pageIndex];
     if (CGRectIsEmpty(fullRect)) return CGRectZero;
 
-    ddjvu_page_t *page = [self decodedPageLocked:pageIndex];
+    ddjvu_page_t *page = providedPage ? providedPage : [self decodedPageLocked:pageIndex cancelCheck:nil];
     if (page == NULL || _grayFormat == NULL) return fullRect;
 
     /* Fast ~180px wide 8-bit grayscale scan (~45 KB RAM) */
@@ -640,15 +782,25 @@ static NSString *K93DjVuStringFromUTF8(const char *s) {
         }
     }
 
-    if (_perPageCropCache.count > 256) {
-        [_perPageCropCache removeAllObjects];
-    }
-    _perPageCropCache[key] = [NSValue valueWithCGRect:result];
+    dispatch_sync(_cacheQueue, ^{
+        if (self->_perPageCropCache.count > 256) {
+            [self->_perPageCropCache removeAllObjects];
+        }
+        self->_perPageCropCache[key] = [NSValue valueWithCGRect:result];
+    });
     return result;
 }
 
+- (CGRect)computeTightCropBoxForPageLocked:(NSInteger)pageIndex {
+    return [self computeTightCropBoxForPageLocked:pageIndex usingPage:NULL];
+}
+
 - (void)ensureOddEvenCropLocked {
-    if (_hasOddEvenCrop || _pageCount <= 0) return;
+    __block BOOL alreadyComputed = NO;
+    dispatch_sync(_cacheQueue, ^{
+        alreadyComputed = self->_hasOddEvenCrop;
+    });
+    if (alreadyComputed || _pageCount <= 0) return;
 
     CGRect oddUnion = CGRectNull;
     CGRect evenUnion = CGRectNull;
@@ -679,24 +831,35 @@ static NSString *K93DjVuStringFromUTF8(const char *s) {
         oddUnion = (_pageCount > 1) ? [self computeTightCropBoxForPageLocked:1] : evenUnion;
     }
 
-    _evenCropRect = evenUnion;
-    _oddCropRect = oddUnion;
-    _hasOddEvenCrop = YES;
+    dispatch_sync(_cacheQueue, ^{
+        self->_evenCropRect = evenUnion;
+        self->_oddCropRect = oddUnion;
+        self->_hasOddEvenCrop = YES;
+    });
 }
 
-- (CGRect)autoCropBoxForPageLocked:(NSInteger)pageIndex mode:(K93PDFCropMode)cropMode {
+- (CGRect)autoCropBoxForPageLocked:(NSInteger)pageIndex
+                              mode:(K93PDFCropMode)cropMode
+                         usingPage:(nullable ddjvu_page_t *)providedPage {
     CGRect fullRect = [self fullRectForPageLocked:pageIndex];
     if (CGRectIsEmpty(fullRect)) return CGRectZero;
 
     if (cropMode == K93PDFCropModeAutoCrop) {
-        return [self computeTightCropBoxForPageLocked:pageIndex];
+        return [self computeTightCropBoxForPageLocked:pageIndex usingPage:providedPage];
     } else if (cropMode == K93PDFCropModeAutoCropOddEven) {
         [self ensureOddEvenCropLocked];
-        CGRect parityRect = ((pageIndex % 2) == 0) ? _evenCropRect : _oddCropRect;
+        __block CGRect parityRect = CGRectZero;
+        dispatch_sync(_cacheQueue, ^{
+            parityRect = ((pageIndex % 2) == 0) ? self->_evenCropRect : self->_oddCropRect;
+        });
         CGRect clipped = CGRectIntersection(parityRect, fullRect);
         return CGRectIsEmpty(clipped) ? fullRect : clipped;
     }
     return fullRect;
+}
+
+- (CGRect)autoCropBoxForPageLocked:(NSInteger)pageIndex mode:(K93PDFCropMode)cropMode {
+    return [self autoCropBoxForPageLocked:pageIndex mode:cropMode usingPage:NULL];
 }
 
 #endif /* HAVE_DJVULIBRE */
@@ -707,6 +870,38 @@ static NSString *K93DjVuStringFromUTF8(const char *s) {
     (void)cropMode;
     return CGRectZero;
 #else
+    if (pageIndex < 0 || pageIndex >= _pageCount) return CGRectZero;
+    /* Fast lock-free-of-decode path: return cached Auto-Crop / metrics without waiting on _djvuQueue */
+    __block BOOL cacheHit = NO;
+    __block CGRect cachedRect = CGRectZero;
+    dispatch_sync(_cacheQueue, ^{
+        if (cropMode == K93PDFCropModeAutoCrop) {
+            NSValue *v = self->_perPageCropCache[@(pageIndex)];
+            if (v != nil) {
+                cachedRect = [v CGRectValue];
+                cacheHit = YES;
+            }
+        } else if (cropMode == K93PDFCropModeAutoCropOddEven) {
+            K93DjVuPageMetrics *m = self->_metricsCache[@(pageIndex)];
+            if (self->_hasOddEvenCrop && m != nil && m.size.width > 1.0 && m.size.height > 1.0) {
+                CGRect fullRect = CGRectMake(0.0, 0.0, m.size.width, m.size.height);
+                CGRect parityRect = ((pageIndex % 2) == 0) ? self->_evenCropRect : self->_oddCropRect;
+                CGRect clipped = CGRectIntersection(parityRect, fullRect);
+                cachedRect = CGRectIsEmpty(clipped) ? fullRect : clipped;
+                cacheHit = YES;
+            }
+        } else {
+            K93DjVuPageMetrics *m = self->_metricsCache[@(pageIndex)];
+            if (m != nil && m.size.width > 1.0 && m.size.height > 1.0) {
+                cachedRect = CGRectMake(0.0, 0.0, m.size.width, m.size.height);
+                cacheHit = YES;
+            }
+        }
+    });
+    if (cacheHit) {
+        return cachedRect;
+    }
+
     __block CGRect result = CGRectZero;
     dispatch_sync(_djvuQueue, ^{
         result = [self autoCropBoxForPageLocked:pageIndex mode:cropMode];
@@ -785,15 +980,18 @@ static NSString *K93DjVuStringFromUTF8(const char *s) {
  * while only allocating `outW * outH * 4` bytes (typically <= 1 MB for 512x512 tiles).
  */
 - (nullable CGImageRef)createCGImageLockedForPage:(NSInteger)pageIndex
+                                        usingPage:(nullable ddjvu_page_t *)providedPage
                                           subRect:(CGRect)subRect
                                        pixelWidth:(NSInteger)outW
                                       pixelHeight:(NSInteger)outH
                                             theme:(K93ThemeMode)theme
+                                      cancelCheck:(nullable BOOL (^)(void))cancelCheck
                                       outByteCost:(NSUInteger *)outByteCost CF_RETURNS_RETAINED {
     if (_document == NULL || _rgbaFormat == NULL || pageIndex < 0 || pageIndex >= _pageCount) {
         return NULL;
     }
     if (outW <= 0 || outH <= 0) return NULL;
+    if (cancelCheck && cancelCheck()) return NULL;
 
     CGRect fullRect = [self fullRectForPageLocked:pageIndex];
     if (CGRectIsEmpty(fullRect)) return NULL;
@@ -806,8 +1004,9 @@ static NSString *K93DjVuStringFromUTF8(const char *s) {
         return NULL;
     }
 
-    ddjvu_page_t *page = [self decodedPageLocked:pageIndex];
+    ddjvu_page_t *page = providedPage ? providedPage : [self decodedPageLocked:pageIndex cancelCheck:cancelCheck];
     if (page == NULL) return NULL;
+    if (cancelCheck && cancelCheck()) return NULL;
 
     double sx = (double)outW / (double)clampedSub.size.width;
     double sy = (double)outH / (double)clampedSub.size.height;
@@ -868,10 +1067,12 @@ static NSString *K93DjVuStringFromUTF8(const char *s) {
 }
 
 - (nullable UIImage *)renderPageLocked:(NSInteger)pageIndex
+                             usingPage:(nullable ddjvu_page_t *)providedPage
                               cropRect:(CGRect)cropRect
                             targetSize:(CGSize)targetSize
                                  scale:(CGFloat)scale
                                  theme:(K93ThemeMode)theme
+                           cancelCheck:(nullable BOOL (^)(void))cancelCheck
                            outByteCost:(NSUInteger *)outByteCost {
     CGRect fullRect = [self fullRectForPageLocked:pageIndex];
     if (CGRectIsEmpty(fullRect)) return nil;
@@ -900,16 +1101,34 @@ static NSString *K93DjVuStringFromUTF8(const char *s) {
     NSInteger h = MAX(1, (NSInteger)llround(pxH));
 
     CGImageRef cgImg = [self createCGImageLockedForPage:pageIndex
+                                              usingPage:providedPage
                                                 subRect:cropRect
                                              pixelWidth:w
                                             pixelHeight:h
                                                   theme:theme
+                                            cancelCheck:cancelCheck
                                             outByteCost:outByteCost];
     if (cgImg == NULL) return nil;
 
     UIImage *img = [UIImage imageWithCGImage:cgImg scale:effScale orientation:UIImageOrientationUp];
     CGImageRelease(cgImg);
     return img;
+}
+
+- (nullable UIImage *)renderPageLocked:(NSInteger)pageIndex
+                              cropRect:(CGRect)cropRect
+                            targetSize:(CGSize)targetSize
+                                 scale:(CGFloat)scale
+                                 theme:(K93ThemeMode)theme
+                           outByteCost:(NSUInteger *)outByteCost {
+    return [self renderPageLocked:pageIndex
+                        usingPage:NULL
+                         cropRect:cropRect
+                       targetSize:targetSize
+                            scale:scale
+                            theme:theme
+                      cancelCheck:nil
+                      outByteCost:outByteCost];
 }
 
 #endif /* HAVE_DJVULIBRE */
@@ -919,18 +1138,34 @@ static NSString *K93DjVuStringFromUTF8(const char *s) {
                                normalizedTile:(CGRect)normalizedTile
                                     pixelSize:(CGSize)pixelSize
                                         theme:(K93ThemeMode)theme CF_RETURNS_RETAINED {
+    return [self createTileImageForPage:pageIndex
+                               cropRect:cropRect
+                         normalizedTile:normalizedTile
+                              pixelSize:pixelSize
+                                  theme:theme
+                            cancelCheck:nil];
+}
+
+- (nullable CGImageRef)createTileImageForPage:(NSInteger)pageIndex
+                                     cropRect:(CGRect)cropRect
+                               normalizedTile:(CGRect)normalizedTile
+                                    pixelSize:(CGSize)pixelSize
+                                        theme:(K93ThemeMode)theme
+                                  cancelCheck:(nullable BOOL (^)(void))cancelCheck CF_RETURNS_RETAINED {
 #if !HAVE_DJVULIBRE
-    (void)pageIndex; (void)cropRect; (void)normalizedTile; (void)pixelSize; (void)theme;
+    (void)pageIndex; (void)cropRect; (void)normalizedTile; (void)pixelSize; (void)theme; (void)cancelCheck;
     return NULL;
 #else
     if (pageIndex < 0 || pageIndex >= _pageCount) return NULL;
     if (normalizedTile.size.width <= 0.0 || normalizedTile.size.height <= 0.0) return NULL;
+    if (cancelCheck && cancelCheck()) return NULL;
 
     NSInteger pxW = MAX(1, MIN(kK93DjVuMaxTileDim, (NSInteger)llround(pixelSize.width)));
     NSInteger pxH = MAX(1, MIN(kK93DjVuMaxTileDim, (NSInteger)llround(pixelSize.height)));
 
     __block CGImageRef result = NULL;
     dispatch_sync(_djvuQueue, ^{
+        if (cancelCheck && cancelCheck()) return;
         CGRect baseCrop = cropRect;
         if (CGRectIsEmpty(baseCrop)) {
             baseCrop = [self fullRectForPageLocked:pageIndex];
@@ -943,10 +1178,12 @@ static NSString *K93DjVuStringFromUTF8(const char *s) {
                                 normalizedTile.size.height * baseCrop.size.height);
 
         result = [self createCGImageLockedForPage:pageIndex
+                                        usingPage:NULL
                                           subRect:sub
                                        pixelWidth:pxW
                                       pixelHeight:pxH
                                             theme:theme
+                                      cancelCheck:cancelCheck
                                       outByteCost:NULL];
     });
     return result;
@@ -996,6 +1233,325 @@ static NSString *K93DjVuStringFromUTF8(const char *s) {
 #endif
 }
 
+- (nullable UIImage *)renderUnderlayForPage:(NSInteger)pageIndex
+                                   cropRect:(CGRect)cropRect
+                                 targetSize:(CGSize)targetSize
+                                      theme:(K93ThemeMode)theme {
+#if !HAVE_DJVULIBRE
+    (void)pageIndex; (void)cropRect; (void)targetSize; (void)theme;
+    return nil;
+#else
+    if (pageIndex < 0 || pageIndex >= _pageCount) return nil;
+    __block UIImage *img = nil;
+    dispatch_sync(_djvuQueue, ^{
+        img = [self renderPageLocked:pageIndex
+                            cropRect:cropRect
+                          targetSize:targetSize
+                               scale:1.0
+                               theme:theme
+                         outByteCost:NULL];
+    });
+    return img;
+#endif
+}
+
+#pragma mark - Background (page±1) Pre-Heat & Strict 2-Page LRU Cache
+
+- (BOOL)isGenerationCurrent:(uint64_t)generation {
+    if (!_cacheQueue) return NO;
+    __block BOOL current = NO;
+    dispatch_sync(_cacheQueue, ^{
+        current = (self->_preheatGeneration == generation);
+    });
+    return current;
+}
+
+- (void)storePreheatEntryLocked:(K93DjVuPreheatEntry *)entry {
+    if (!entry || !entry.image || entry.byteCost > kK93DjVuMaxPreheatBytes) {
+        return;
+    }
+    for (NSUInteger i = 0; i < _preheatCache.count; i++) {
+        if (_preheatCache[i].pageIndex == entry.pageIndex) {
+            NSUInteger oldCost = _preheatCache[i].byteCost;
+            _preheatBytes = (_preheatBytes >= oldCost) ? (_preheatBytes - oldCost) : 0;
+            [_preheatCache removeObjectAtIndex:i];
+            break;
+        }
+    }
+    while (_preheatCache.count >= kK93DjVuMaxPreheatPages ||
+           (_preheatBytes + entry.byteCost > kK93DjVuMaxPreheatBytes && _preheatCache.count > 0)) {
+        K93DjVuPreheatEntry *evict = _preheatCache[0];
+        _preheatBytes = (_preheatBytes >= evict.byteCost) ? (_preheatBytes - evict.byteCost) : 0;
+        [_preheatCache removeObjectAtIndex:0];
+    }
+    while (_lruCache.count > 0 && (_cachedBytes + _preheatBytes + entry.byteCost > kK93DjVuMaxCacheBytes)) {
+        K93DjVuCacheEntry *evict = _lruCache[0];
+        _cachedBytes = (_cachedBytes >= evict.byteCost) ? (_cachedBytes - evict.byteCost) : 0;
+        [_lruCache removeObjectAtIndex:0];
+    }
+    [_preheatCache addObject:entry];
+    _preheatBytes += entry.byteCost;
+}
+
+- (void)cancelPendingPreheat {
+    if (!_cacheQueue) return;
+    dispatch_sync(_cacheQueue, ^{
+        self->_preheatGeneration++;
+    });
+}
+
+- (nullable UIImage *)preheatedUnderlayForPage:(NSInteger)pageIndex
+                                  viewportSize:(CGSize)viewportSize
+                                      cropMode:(K93PDFCropMode)cropMode
+                                         theme:(K93ThemeMode)theme
+                                   outCropRect:(nullable CGRect *)outCropRect {
+    if (!_cacheQueue || pageIndex < 0 || pageIndex >= _pageCount ||
+        viewportSize.width < 1.0 || viewportSize.height < 1.0) {
+        return nil;
+    }
+    NSInteger vw = (NSInteger)llround(viewportSize.width);
+    NSInteger vh = (NSInteger)llround(viewportSize.height);
+
+    __block UIImage *foundImg = nil;
+    __block CGRect foundCrop = CGRectZero;
+    dispatch_sync(_cacheQueue, ^{
+        for (NSUInteger i = 0; i < self->_preheatCache.count; i++) {
+            K93DjVuPreheatEntry *e = self->_preheatCache[i];
+            if (e.pageIndex == pageIndex &&
+                labs(e.viewportW - vw) <= 1 &&
+                labs(e.viewportH - vh) <= 1 &&
+                e.cropMode == cropMode &&
+                e.theme == theme) {
+                foundImg = e.image;
+                foundCrop = e.cropRect;
+                if (i != self->_preheatCache.count - 1) {
+                    [self->_preheatCache removeObjectAtIndex:i];
+                    [self->_preheatCache addObject:e];
+                }
+                break;
+            }
+        }
+    });
+    if (foundImg != nil && outCropRect != NULL) {
+        *outCropRect = foundCrop;
+    }
+    return foundImg;
+}
+
+- (void)seedPreheatUnderlay:(UIImage *)image
+                   cropRect:(CGRect)cropRect
+                    forPage:(NSInteger)pageIndex
+               viewportSize:(CGSize)viewportSize
+                   cropMode:(K93PDFCropMode)cropMode
+                      theme:(K93ThemeMode)theme {
+    if (!_cacheQueue || !image || pageIndex < 0 || pageIndex >= _pageCount ||
+        viewportSize.width < 1.0 || viewportSize.height < 1.0) {
+        return;
+    }
+    K93DjVuPreheatEntry *entry = [[K93DjVuPreheatEntry alloc] init];
+    entry.pageIndex = pageIndex;
+    entry.viewportW = (NSInteger)llround(viewportSize.width);
+    entry.viewportH = (NSInteger)llround(viewportSize.height);
+    entry.cropMode = cropMode;
+    entry.theme = theme;
+    entry.cropRect = cropRect;
+    entry.image = image;
+    entry.byteCost = K93DjVuImageByteCost(image);
+
+    dispatch_sync(_cacheQueue, ^{
+        [self storePreheatEntryLocked:entry];
+    });
+}
+
+- (void)preheatNeighborsForPage:(NSInteger)pageIndex
+                   viewportSize:(CGSize)viewportSize
+                       cropMode:(K93PDFCropMode)cropMode
+                          theme:(K93ThemeMode)theme {
+#if !HAVE_DJVULIBRE
+    (void)pageIndex; (void)viewportSize; (void)cropMode; (void)theme;
+#else
+    if (!_cacheQueue || !_preheatQueue || _pageCount <= 1 ||
+        pageIndex < 0 || pageIndex >= _pageCount ||
+        viewportSize.width < 10.0 || viewportSize.height < 10.0) {
+        return;
+    }
+
+    NSInteger nextPage = (pageIndex + 1 < _pageCount) ? (pageIndex + 1) : -1;
+    NSInteger prevPage = (pageIndex - 1 >= 0) ? (pageIndex - 1) : -1;
+    NSInteger vw = (NSInteger)llround(viewportSize.width);
+    NSInteger vh = (NSInteger)llround(viewportSize.height);
+
+    __block uint64_t gen = 0;
+    __block BOOL needNext = (nextPage >= 0);
+    __block BOOL needPrev = (prevPage >= 0);
+
+    dispatch_sync(_cacheQueue, ^{
+        self->_preheatGeneration++;
+        gen = self->_preheatGeneration;
+
+        for (NSInteger i = (NSInteger)self->_preheatCache.count - 1; i >= 0; i--) {
+            K93DjVuPreheatEntry *e = self->_preheatCache[(NSUInteger)i];
+            BOOL isNeighbor = ((nextPage >= 0 && e.pageIndex == nextPage) ||
+                               (prevPage >= 0 && e.pageIndex == prevPage));
+            BOOL matchesParams = (labs(e.viewportW - vw) <= 1 &&
+                                  labs(e.viewportH - vh) <= 1 &&
+                                  e.cropMode == cropMode &&
+                                  e.theme == theme);
+            if (!isNeighbor || !matchesParams) {
+                self->_preheatBytes = (self->_preheatBytes >= e.byteCost)
+                    ? (self->_preheatBytes - e.byteCost) : 0;
+                [self->_preheatCache removeObjectAtIndex:(NSUInteger)i];
+            } else {
+                if (e.pageIndex == nextPage) needNext = NO;
+                if (e.pageIndex == prevPage) needPrev = NO;
+            }
+        }
+    });
+
+    if (!needNext && !needPrev) {
+        return;
+    }
+
+    __weak typeof(self) weakSelf = self;
+    dispatch_group_async(_preheatGroup, _preheatQueue, ^{
+        NSInteger targets[2];
+        NSInteger count = 0;
+        if (needNext && nextPage >= 0) targets[count++] = nextPage;
+        if (needPrev && prevPage >= 0) targets[count++] = prevPage;
+
+        for (NSInteger i = 0; i < count; i++) {
+            @autoreleasepool {
+                K93DjVuDocument *strongSelf = weakSelf;
+                if (!strongSelf || ![strongSelf isGenerationCurrent:gen]) {
+                    return;
+                }
+                NSInteger targetPage = targets[i];
+
+                BOOL (^isCancelled)(void) = ^BOOL {
+                    return ![strongSelf isGenerationCurrent:gen];
+                };
+
+                __block CGRect cropRect = CGRectZero;
+                __block UIImage *img = nil;
+                __block NSUInteger cost = 0;
+                __block BOOL cancelled = NO;
+
+                dispatch_sync(strongSelf->_djvuQueue, ^{
+                    if (isCancelled()) {
+                        cancelled = YES;
+                        return;
+                    }
+                    BOOL mustRelease = NO;
+                    ddjvu_page_t *tmpPage = [strongSelf acquirePageForPreheatLocked:targetPage
+                                                                        cancelCheck:isCancelled
+                                                                     outMustRelease:&mustRelease];
+                    if (isCancelled()) {
+                        if (mustRelease && tmpPage != NULL) ddjvu_page_release(tmpPage);
+                        cancelled = YES;
+                        return;
+                    }
+                    if (tmpPage == NULL) {
+                        return;
+                    }
+
+                    cropRect = [strongSelf autoCropBoxForPageLocked:targetPage
+                                                               mode:cropMode
+                                                          usingPage:tmpPage];
+                    if (!CGRectIsEmpty(cropRect) && !isCancelled()) {
+                        CGSize targetSize = [K93DjVuDocument targetSizeForCropRect:cropRect
+                                                                        inViewport:viewportSize
+                                                                          cropMode:cropMode];
+                        if (targetSize.width >= 1.0 && targetSize.height >= 1.0) {
+                            img = [strongSelf renderPageLocked:targetPage
+                                                     usingPage:tmpPage
+                                                      cropRect:cropRect
+                                                    targetSize:targetSize
+                                                         scale:1.0
+                                                         theme:theme
+                                                   cancelCheck:isCancelled
+                                                   outByteCost:&cost];
+                        }
+                    }
+
+                    if (mustRelease) {
+                        ddjvu_page_release(tmpPage);
+                    }
+                    if (isCancelled()) {
+                        img = nil;
+                        cancelled = YES;
+                    }
+                });
+
+                if (cancelled) {
+                    return;
+                }
+                if (img == nil || CGRectIsEmpty(cropRect)) {
+                    continue;
+                }
+
+                K93DjVuPreheatEntry *entry = [[K93DjVuPreheatEntry alloc] init];
+                entry.pageIndex = targetPage;
+                entry.viewportW = vw;
+                entry.viewportH = vh;
+                entry.cropMode = cropMode;
+                entry.theme = theme;
+                entry.cropRect = cropRect;
+                entry.image = img;
+                entry.byteCost = (cost > 0) ? cost : K93DjVuImageByteCost(img);
+
+                dispatch_sync(strongSelf->_cacheQueue, ^{
+                    if (strongSelf->_preheatGeneration != gen) {
+                        return;
+                    }
+                    [strongSelf storePreheatEntryLocked:entry];
+                });
+            }
+        }
+    });
+#endif
+}
+
+- (NSUInteger)preheatCacheCount {
+    if (!_cacheQueue) return 0;
+    __block NSUInteger count = 0;
+    dispatch_sync(_cacheQueue, ^{
+        count = self->_preheatCache.count;
+    });
+    return count;
+}
+
+- (NSUInteger)preheatCacheBytes {
+    if (!_cacheQueue) return 0;
+    __block NSUInteger bytes = 0;
+    dispatch_sync(_cacheQueue, ^{
+        bytes = self->_preheatBytes;
+    });
+    return bytes;
+}
+
+- (BOOL)hasPreheatedPage:(NSInteger)pageIndex {
+    if (!_cacheQueue) return NO;
+    __block BOOL found = NO;
+    dispatch_sync(_cacheQueue, ^{
+        for (K93DjVuPreheatEntry *e in self->_preheatCache) {
+            if (e.pageIndex == pageIndex) {
+                found = YES;
+                break;
+            }
+        }
+    });
+    return found;
+}
+
+- (BOOL)waitForPreheatWithTimeout:(NSTimeInterval)timeout {
+    if (!_preheatGroup) return YES;
+    if (timeout <= 0.0) {
+        return (dispatch_group_wait(_preheatGroup, DISPATCH_TIME_NOW) == 0);
+    }
+    int64_t ns = (int64_t)(timeout * (double)NSEC_PER_SEC);
+    return (dispatch_group_wait(_preheatGroup, dispatch_time(DISPATCH_TIME_NOW, ns)) == 0);
+}
+
 - (void)prerenderPageAsync:(NSInteger)pageIndex
                 targetSize:(CGSize)targetSize
                      scale:(CGFloat)scale
@@ -1006,22 +1562,36 @@ static NSString *K93DjVuStringFromUTF8(const char *s) {
 #else
     if (pageIndex < 0 || pageIndex >= _pageCount) return;
     __weak typeof(self) weakSelf = self;
-    dispatch_async(_djvuQueue, ^{
+    dispatch_async(_preheatQueue, ^{
         K93DjVuDocument *strongSelf = weakSelf;
         if (!strongSelf) return;
-        CGRect cropRect = [strongSelf autoCropBoxForPageLocked:pageIndex mode:cropMode];
-        if (CGRectIsEmpty(cropRect)) return;
-        NSString *key = [strongSelf cacheKeyForPage:pageIndex cropRect:cropRect targetSize:targetSize scale:scale theme:theme];
-        if ([strongSelf cachedImageForKey:key] != nil) return;
-
-        NSUInteger cost = 0;
-        UIImage *img = [strongSelf renderPageLocked:pageIndex
-                                           cropRect:cropRect
-                                         targetSize:targetSize
-                                              scale:scale
-                                              theme:theme
-                                        outByteCost:&cost];
-        if (img != nil) {
+        __block CGRect cropRect = CGRectZero;
+        __block UIImage *img = nil;
+        __block NSUInteger cost = 0;
+        __block NSString *key = nil;
+        dispatch_sync(strongSelf->_djvuQueue, ^{
+            BOOL mustRelease = NO;
+            ddjvu_page_t *tmpPage = [strongSelf acquirePageForPreheatLocked:pageIndex
+                                                                cancelCheck:nil
+                                                             outMustRelease:&mustRelease];
+            if (tmpPage == NULL) return;
+            cropRect = [strongSelf autoCropBoxForPageLocked:pageIndex mode:cropMode usingPage:tmpPage];
+            if (!CGRectIsEmpty(cropRect)) {
+                key = [strongSelf cacheKeyForPage:pageIndex cropRect:cropRect targetSize:targetSize scale:scale theme:theme];
+                if ([strongSelf cachedImageForKey:key] == nil) {
+                    img = [strongSelf renderPageLocked:pageIndex
+                                             usingPage:tmpPage
+                                              cropRect:cropRect
+                                            targetSize:targetSize
+                                                 scale:scale
+                                                 theme:theme
+                                           cancelCheck:nil
+                                           outByteCost:&cost];
+                }
+            }
+            if (mustRelease) ddjvu_page_release(tmpPage);
+        });
+        if (img != nil && key != nil) {
             [strongSelf storeImage:img byteCost:cost forKey:key];
         }
     });

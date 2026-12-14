@@ -1,6 +1,11 @@
 #import "K93LibraryViewController.h"
 #import "K93LibraryManager.h"
+#import "K93Database.h"
 #import "K93Theme.h"
+#import "K93BookCoverGenerator.h"
+#import "K93BookDetailsViewController.h"
+#import "K93DiagnosticsViewController.h"
+#import "K93WiFiTransferViewController.h"
 #import "K93PDFReaderViewController.h"
 #if defined(HAVE_DJVULIBRE) && HAVE_DJVULIBRE
 #import "K93DjVuReaderViewController.h"
@@ -12,20 +17,51 @@
 #import "K93KoSyncClient.h"
 #import "K93HTTPClient.h"
 
-static UIColor *k93_badgeColorForFormat(K93BookFormat format) {
-    switch (format) {
-        case K93BookFormatEPUB: return [UIColor colorWithRed:0.18 green:0.46 blue:0.78 alpha:1.0];
-        case K93BookFormatPDF:  return [UIColor colorWithRed:0.76 green:0.22 blue:0.20 alpha:1.0];
-        case K93BookFormatDjVu: return [UIColor colorWithRed:0.09 green:0.52 blue:0.56 alpha:1.0];
-        case K93BookFormatFB2:  return [UIColor colorWithRed:0.82 green:0.46 blue:0.12 alpha:1.0];
-        case K93BookFormatMOBI: return [UIColor colorWithRed:0.26 green:0.30 blue:0.70 alpha:1.0];
-        case K93BookFormatRTF:  return [UIColor colorWithRed:0.58 green:0.34 blue:0.20 alpha:1.0];
-        case K93BookFormatHTML: return [UIColor colorWithRed:0.84 green:0.32 blue:0.26 alpha:1.0];
-        case K93BookFormatDOCX: return [UIColor colorWithRed:0.14 green:0.34 blue:0.64 alpha:1.0];
-        case K93BookFormatCBZ:  return [UIColor colorWithRed:0.56 green:0.28 blue:0.72 alpha:1.0];
-        case K93BookFormatMD:   return [UIColor colorWithRed:0.18 green:0.56 blue:0.40 alpha:1.0];
-        case K93BookFormatTXT:  return [UIColor colorWithRed:0.45 green:0.47 blue:0.50 alpha:1.0];
-        default:                return [UIColor darkGrayColor];
+#import <math.h>
+
+typedef NS_ENUM(NSInteger, K93LibraryFilter) {
+    K93LibraryFilterAll    = 0,
+    K93LibraryFilterPDF    = 1,
+    K93LibraryFilterDjVu   = 2,
+    K93LibraryFilterEPUB   = 3,
+    K93LibraryFilterFB2    = 4,
+    K93LibraryFilterMOBI   = 5,
+    K93LibraryFilterRTF    = 6,
+    K93LibraryFilterCBZ    = 7,
+    K93LibraryFilterWebDoc = 8
+};
+
+static NSArray<NSString *> *k93_filterChipTitles(void) {
+    return @[@"All", @"PDF", @"DjVu", @"EPUB", @"FB2", @"MOBI", @"RTF", @"CBZ", @"Web/Doc"];
+}
+
+static BOOL k93_bookMatchesFilter(K93Book *book, K93LibraryFilter filter) {
+    if (!book) return NO;
+    switch (filter) {
+        case K93LibraryFilterAll:    return YES;
+        case K93LibraryFilterPDF:    return (book.format == K93BookFormatPDF);
+        case K93LibraryFilterDjVu:   return (book.format == K93BookFormatDjVu);
+        case K93LibraryFilterEPUB:   return (book.format == K93BookFormatEPUB);
+        case K93LibraryFilterFB2:    return (book.format == K93BookFormatFB2);
+        case K93LibraryFilterMOBI:   return (book.format == K93BookFormatMOBI);
+        case K93LibraryFilterRTF:    return (book.format == K93BookFormatRTF);
+        case K93LibraryFilterCBZ:    return (book.format == K93BookFormatCBZ);
+        case K93LibraryFilterWebDoc:
+            return (book.format == K93BookFormatTXT ||
+                    book.format == K93BookFormatMD ||
+                    book.format == K93BookFormatHTML ||
+                    book.format == K93BookFormatDOCX);
+    }
+    return YES;
+}
+
+static K93SortOrder k93_sortOrderForSegmentIndex(NSInteger idx) {
+    switch (idx) {
+        case 0: return K93SortOrderRecent;
+        case 1: return K93SortOrderTitle;
+        case 2: return K93SortOrderAuthor;
+        case 3: return K93SortOrderSize;
+        default: return K93SortOrderRecent;
     }
 }
 
@@ -35,18 +71,331 @@ static NSString *k93_formatFileSize(int64_t bytes) {
     return [NSString stringWithFormat:@"%.2f MB", (double)bytes / (1024.0 * 1024.0)];
 }
 
-#pragma mark - Grid Card Cell
+static NSString *k93_progressSummaryForBook(K93Book *book) {
+    if (!book) return @"";
+    NSInteger pct = (NSInteger)llround(MAX(0.0, MIN(1.0, book.progress)) * 100.0);
+    if (book.totalPages > 0 && (book.lastOpened > 0.0 || book.progress > 0.0 || book.currentPage > 0)) {
+        NSInteger dispPage = MIN(book.totalPages, MAX(1, book.currentPage + 1));
+        if (book.currentChapter > 0 && book.format != K93BookFormatPDF && book.format != K93BookFormatDjVu && book.format != K93BookFormatCBZ) {
+            return [NSString stringWithFormat:@"%ld%% · Ch. %ld · Page %ld / %ld",
+                    (long)pct, (long)(book.currentChapter + 1), (long)dispPage, (long)book.totalPages];
+        }
+        return [NSString stringWithFormat:@"%ld%% · Page %ld of %ld",
+                (long)pct, (long)dispPage, (long)book.totalPages];
+    }
+    if (book.progress > 0.0) {
+        if (book.currentChapter > 0) {
+            return [NSString stringWithFormat:@"%ld%% · Chapter %ld",
+                    (long)pct, (long)(book.currentChapter + 1)];
+        }
+        return [NSString stringWithFormat:@"%ld%% read", (long)pct];
+    }
+    if (book.lastOpened > 0.0) {
+        return @"Opened · Page 1";
+    }
+    return [NSString stringWithFormat:@"New · %@", k93_formatFileSize(book.fileSize)];
+}
 
-@interface K93BookGridCell : UICollectionViewCell
-@property (nonatomic, strong) UIImageView *coverView;
-@property (nonatomic, strong) UILabel *fallbackCoverTitle;
+#pragma mark - Lightweight CoreGraphics Template Nav Icons
+
+static UIImage *k93_gridOrListIcon(BOOL showGridIcon) {
+    CGSize sz = CGSizeMake(20.0, 20.0);
+    UIGraphicsBeginImageContextWithOptions(sz, NO, 0.0);
+    [[UIColor blackColor] setFill];
+    if (showGridIcon) {
+        CGFloat s = 7.0;
+        [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(2.0, 2.0, s, s) cornerRadius:1.5] fill];
+        [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(11.0, 2.0, s, s) cornerRadius:1.5] fill];
+        [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(2.0, 11.0, s, s) cornerRadius:1.5] fill];
+        [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(11.0, 11.0, s, s) cornerRadius:1.5] fill];
+    } else {
+        for (NSInteger i = 0; i < 3; i++) {
+            CGFloat y = 3.5 + i * 5.5;
+            [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(2.0, y, 3.0, 2.5) cornerRadius:1.0] fill];
+            [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(7.0, y, 11.0, 2.5) cornerRadius:1.0] fill];
+        }
+    }
+    UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return [img imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+}
+
+static UIImage *k93_infoCircleIcon(void) {
+    CGSize sz = CGSizeMake(20.0, 20.0);
+    UIGraphicsBeginImageContextWithOptions(sz, NO, 0.0);
+    [[UIColor blackColor] setStroke];
+    [[UIColor blackColor] setFill];
+    UIBezierPath *circle = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(1.5, 1.5, 17.0, 17.0)];
+    circle.lineWidth = 1.5;
+    [circle stroke];
+    [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(9.0, 5.2, 2.0, 2.0)] fill];
+    [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(9.1, 8.8, 1.8, 6.2) cornerRadius:0.9] fill];
+    UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return [img imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+}
+
+static UIImage *k93_themeModeIcon(BOOL isDark) {
+    CGSize sz = CGSizeMake(20.0, 20.0);
+    UIGraphicsBeginImageContextWithOptions(sz, NO, 0.0);
+    [[UIColor blackColor] setStroke];
+    [[UIColor blackColor] setFill];
+    if (isDark) {
+        /* Sun icon (tap to switch to Light) */
+        UIBezierPath *sun = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(6.0, 6.0, 8.0, 8.0)];
+        sun.lineWidth = 1.5;
+        [sun stroke];
+        for (NSInteger i = 0; i < 8; i++) {
+            CGFloat angle = (CGFloat)i * (CGFloat)M_PI / 4.0f;
+            CGFloat cx = 10.0, cy = 10.0;
+            UIBezierPath *ray = [UIBezierPath bezierPath];
+            [ray moveToPoint:CGPointMake(cx + cosf((float)angle) * 6.2f, cy + sinf((float)angle) * 6.2f)];
+            [ray addLineToPoint:CGPointMake(cx + cosf((float)angle) * 8.6f, cy + sinf((float)angle) * 8.6f)];
+            ray.lineWidth = 1.4;
+            ray.lineCapStyle = kCGLineCapRound;
+            [ray stroke];
+        }
+    } else {
+        /* Crescent moon icon (tap to switch to Night) */
+        UIBezierPath *moon = [UIBezierPath bezierPath];
+        [moon addArcWithCenter:CGPointMake(10.5, 10.0) radius:7.2 startAngle:0.75 endAngle:(CGFloat)(M_PI * 2.0 - 1.15) clockwise:YES];
+        [moon addArcWithCenter:CGPointMake(13.8, 8.6) radius:5.8 startAngle:(CGFloat)(M_PI * 1.48) endAngle:(CGFloat)(M_PI * 0.62) clockwise:NO];
+        [moon closePath];
+        moon.lineWidth = 1.4;
+        [moon stroke];
+    }
+    UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return [img imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+}
+
+#pragma mark - Continue Reading Hero Banner View
+
+@interface K93ContinueReadingView : UIView
+@property (nonatomic, strong) UIView *cardView;
+@property (nonatomic, strong) UIView *coverShadowView;
+@property (nonatomic, strong) UIImageView *coverImageView;
+@property (nonatomic, strong) UILabel *eyebrowLabel;
 @property (nonatomic, strong) UILabel *formatPill;
 @property (nonatomic, strong) UILabel *titleLabel;
 @property (nonatomic, strong) UILabel *authorLabel;
 @property (nonatomic, strong) UIView *progressTrack;
 @property (nonatomic, strong) UIView *progressFill;
+@property (nonatomic, strong) UILabel *progressInfoLabel;
+@property (nonatomic, strong) UIButton *resumeButton;
+@property (nonatomic, assign) double progressValue;
+@property (nonatomic, copy, nullable) NSString *representedPath;
+@property (nonatomic, copy, nullable) void (^onResumeTapped)(void);
+- (void)configureWithBook:(K93Book *)book theme:(K93Theme *)theme;
+@end
+
+@implementation K93ContinueReadingView
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.backgroundColor = [UIColor clearColor];
+
+        _cardView = [[UIView alloc] initWithFrame:CGRectZero];
+        _cardView.layer.cornerRadius = 12.0;
+        _cardView.layer.borderWidth = 1.0 / [UIScreen mainScreen].scale;
+        _cardView.layer.shadowColor = [UIColor blackColor].CGColor;
+        _cardView.layer.shadowOffset = CGSizeMake(0.0, 3.0);
+        _cardView.layer.shadowRadius = 8.0;
+        [self addSubview:_cardView];
+
+        UITapGestureRecognizer *cardTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleResumeTap)];
+        [_cardView addGestureRecognizer:cardTap];
+
+        _coverShadowView = [[UIView alloc] initWithFrame:CGRectZero];
+        _coverShadowView.backgroundColor = [UIColor clearColor];
+        _coverShadowView.layer.shadowColor = [UIColor blackColor].CGColor;
+        _coverShadowView.layer.shadowOffset = CGSizeMake(0.0, 3.0);
+        _coverShadowView.layer.shadowRadius = 6.0;
+        [_cardView addSubview:_coverShadowView];
+
+        _coverImageView = [[UIImageView alloc] initWithFrame:CGRectZero];
+        _coverImageView.contentMode = UIViewContentModeScaleAspectFill;
+        _coverImageView.clipsToBounds = YES;
+        _coverImageView.layer.cornerRadius = 6.0;
+        _coverImageView.layer.borderWidth = 1.0 / [UIScreen mainScreen].scale;
+        [_coverShadowView addSubview:_coverImageView];
+
+        _eyebrowLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+        _eyebrowLabel.font = [UIFont fontWithName:@"HelveticaNeue-Medium" size:10.5] ?: [UIFont boldSystemFontOfSize:10.5];
+        _eyebrowLabel.text = @"CONTINUE READING";
+        [_cardView addSubview:_eyebrowLabel];
+
+        _formatPill = [[UILabel alloc] initWithFrame:CGRectZero];
+        _formatPill.font = [UIFont boldSystemFontOfSize:9.5];
+        _formatPill.textColor = [UIColor whiteColor];
+        _formatPill.textAlignment = NSTextAlignmentCenter;
+        _formatPill.layer.cornerRadius = 4.0;
+        _formatPill.clipsToBounds = YES;
+        [_cardView addSubview:_formatPill];
+
+        _titleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+        _titleLabel.font = [UIFont fontWithName:@"Georgia-Bold" size:18.0] ?: [UIFont boldSystemFontOfSize:18.0];
+        _titleLabel.numberOfLines = 2;
+        _titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+        [_cardView addSubview:_titleLabel];
+
+        _authorLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+        _authorLabel.font = [UIFont systemFontOfSize:13.5];
+        _authorLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+        [_cardView addSubview:_authorLabel];
+
+        _progressTrack = [[UIView alloc] initWithFrame:CGRectZero];
+        _progressTrack.layer.cornerRadius = 2.5;
+        _progressTrack.clipsToBounds = YES;
+        [_cardView addSubview:_progressTrack];
+
+        _progressFill = [[UIView alloc] initWithFrame:CGRectZero];
+        _progressFill.layer.cornerRadius = 2.5;
+        [_progressTrack addSubview:_progressFill];
+
+        _progressInfoLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+        _progressInfoLabel.font = [UIFont systemFontOfSize:12.0];
+        _progressInfoLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+        [_cardView addSubview:_progressInfoLabel];
+
+        _resumeButton = [UIButton buttonWithType:UIButtonTypeSystem];
+        _resumeButton.titleLabel.font = [UIFont boldSystemFontOfSize:14.0];
+        [_resumeButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+        _resumeButton.layer.cornerRadius = 18.0;
+        _resumeButton.clipsToBounds = YES;
+        [_resumeButton addTarget:self action:@selector(handleResumeTap) forControlEvents:UIControlEventTouchUpInside];
+        [_cardView addSubview:_resumeButton];
+    }
+    return self;
+}
+
+- (void)handleResumeTap {
+    if (self.onResumeTapped) {
+        self.onResumeTapped();
+    }
+}
+
+- (void)configureWithBook:(K93Book *)book theme:(K93Theme *)theme {
+    if (!book || !theme) return;
+    self.representedPath = book.filePath;
+    self.progressValue = MAX(0.0, MIN(1.0, book.progress));
+
+    self.cardView.backgroundColor = theme.libraryCardColor;
+    self.cardView.layer.borderColor = theme.borderColor.CGColor;
+    self.cardView.layer.shadowOpacity = theme.isDark ? 0.34f : 0.08f;
+
+    self.coverShadowView.layer.shadowOpacity = theme.isDark ? 0.45f : 0.20f;
+    self.coverImageView.layer.borderColor = theme.borderColor.CGColor;
+    self.coverImageView.backgroundColor = theme.libraryChipBackgroundColor;
+
+    BOOL hasStarted = (book.lastOpened > 0.0 || book.progress > 0.0);
+    self.eyebrowLabel.text = hasStarted ? @"CONTINUE READING" : @"READY TO READ";
+    self.eyebrowLabel.textColor = theme.accentColor;
+
+    self.formatPill.text = K93BookFormatBadgeTitle(book.format);
+    self.formatPill.backgroundColor = [K93BookCoverGenerator badgeColorForFormat:book.format];
+
+    self.titleLabel.text = book.title.length > 0 ? book.title : book.fileName;
+    self.titleLabel.textColor = theme.textColor;
+
+    self.authorLabel.text = book.author.length > 0 ? book.author : k93_formatFileSize(book.fileSize);
+    self.authorLabel.textColor = theme.secondaryTextColor;
+
+    self.progressTrack.backgroundColor = theme.progressTrackColor;
+    self.progressFill.backgroundColor = theme.accentColor;
+    self.progressInfoLabel.text = k93_progressSummaryForBook(book);
+    self.progressInfoLabel.textColor = theme.secondaryTextColor;
+
+    self.resumeButton.backgroundColor = theme.accentColor;
+    [self.resumeButton setTitle:(hasStarted ? @"Resume" : @"Read") forState:UIControlStateNormal];
+
+    [self setNeedsLayout];
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat w = CGRectGetWidth(self.bounds);
+    CGFloat h = CGRectGetHeight(self.bounds);
+    if (w < 40.0 || h < 40.0) return;
+
+    CGFloat sideInset = 16.0;
+    CGRect cardRect = CGRectMake(sideInset, 12.0, w - sideInset * 2.0, h - 18.0);
+    self.cardView.frame = cardRect;
+    self.cardView.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:self.cardView.bounds cornerRadius:12.0].CGPath;
+
+    CGFloat cw = CGRectGetWidth(cardRect);
+    CGFloat ch = CGRectGetHeight(cardRect);
+
+    /* Crisp 2:3 cover thumbnail inside hero card */
+    CGFloat coverH = MAX(72.0, ch - 28.0);
+    CGFloat coverW = floor(coverH * (2.0 / 3.0));
+    self.coverShadowView.frame = CGRectMake(16.0, floor((ch - coverH) * 0.5), coverW, coverH);
+    self.coverImageView.frame = self.coverShadowView.bounds;
+    self.coverShadowView.layer.shadowPath =
+        [UIBezierPath bezierPathWithRoundedRect:self.coverShadowView.bounds cornerRadius:6.0].CGPath;
+
+    CGFloat textX = CGRectGetMaxX(self.coverShadowView.frame) + 18.0;
+    BOOL wide = (cw >= 520.0);
+    CGFloat btnW = wide ? 116.0 : 92.0;
+    CGFloat btnH = 36.0;
+    CGFloat rightEdge = cw - 18.0;
+
+    self.resumeButton.frame = CGRectMake(rightEdge - btnW, floor((ch - btnH) * 0.5), btnW, btnH);
+
+    CGFloat contentW = MAX(100.0, CGRectGetMinX(self.resumeButton.frame) - textX - 16.0);
+    CGFloat topY = 14.0;
+
+    self.eyebrowLabel.frame = CGRectMake(textX, topY, 134.0, 15.0);
+    self.formatPill.frame = CGRectMake(textX + 136.0, topY - 1.0, 44.0, 17.0);
+
+    self.titleLabel.frame = CGRectMake(textX, topY + 20.0, contentW, 44.0);
+    self.authorLabel.frame = CGRectMake(textX, topY + 65.0, contentW, 18.0);
+
+    CGFloat barY = ch - 34.0;
+    CGFloat barW = MIN(contentW, 340.0);
+    self.progressTrack.frame = CGRectMake(textX, barY, barW, 5.0);
+    CGFloat fillW = (self.progressValue > 0.0) ? MAX(4.0, barW * (CGFloat)self.progressValue) : 0.0;
+    self.progressFill.frame = CGRectMake(0.0, 0.0, MIN(barW, fillW), 5.0);
+
+    self.progressInfoLabel.frame = CGRectMake(textX, barY + 9.0, contentW, 16.0);
+}
+
+@end
+
+@interface K93ContinueReadingHeaderView : UICollectionReusableView
+@property (nonatomic, strong) K93ContinueReadingView *heroView;
+@end
+
+@implementation K93ContinueReadingHeaderView
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.backgroundColor = [UIColor clearColor];
+        _heroView = [[K93ContinueReadingView alloc] initWithFrame:self.bounds];
+        _heroView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        [self addSubview:_heroView];
+    }
+    return self;
+}
+
+@end
+
+#pragma mark - Modern 2:3 Grid Card Cell (Zero Scroll Jank)
+
+@interface K93BookGridCell : UICollectionViewCell
+@property (nonatomic, strong) UIView *coverShadowView;
+@property (nonatomic, strong) UIImageView *coverView;
+@property (nonatomic, strong) UILabel *formatPill;
+@property (nonatomic, strong) UILabel *titleLabel;
+@property (nonatomic, strong) UILabel *authorLabel;
+@property (nonatomic, strong) UIView *progressTrack;
+@property (nonatomic, strong) UIView *progressFill;
+@property (nonatomic, strong) UILabel *percentLabel;
 @property (nonatomic, assign) double progressValue;
 @property (nonatomic, copy) NSString *representedPath;
+- (void)applyTheme:(K93Theme *)theme;
 @end
 
 @implementation K93BookGridCell
@@ -54,84 +403,119 @@ static NSString *k93_formatFileSize(int64_t bytes) {
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
     if (self) {
-        self.contentView.backgroundColor = [UIColor whiteColor];
-        self.contentView.layer.cornerRadius = 8.0;
-        self.contentView.layer.borderWidth = 0.75;
-        self.contentView.layer.borderColor = [UIColor colorWithWhite:0.84 alpha:1.0].CGColor;
-        self.contentView.clipsToBounds = YES;
+        self.backgroundColor = [UIColor clearColor];
+        self.contentView.backgroundColor = [UIColor clearColor];
+        self.contentView.clipsToBounds = NO;
+
+        /* Rasterized shadow wrapper around exact 2:3 book cover */
+        _coverShadowView = [[UIView alloc] initWithFrame:CGRectZero];
+        _coverShadowView.backgroundColor = [UIColor clearColor];
+        _coverShadowView.layer.shadowColor = [UIColor blackColor].CGColor;
+        _coverShadowView.layer.shadowOffset = CGSizeMake(0.0, 3.0);
+        _coverShadowView.layer.shadowRadius = 6.0;
+        [self.contentView addSubview:_coverShadowView];
 
         _coverView = [[UIImageView alloc] initWithFrame:CGRectZero];
         _coverView.contentMode = UIViewContentModeScaleAspectFill;
         _coverView.clipsToBounds = YES;
-        _coverView.backgroundColor = [UIColor colorWithRed:0.93 green:0.91 blue:0.87 alpha:1.0];
-        [self.contentView addSubview:_coverView];
-
-        _fallbackCoverTitle = [[UILabel alloc] initWithFrame:CGRectZero];
-        _fallbackCoverTitle.font = [UIFont fontWithName:@"Georgia-Bold" size:13.0] ?: [UIFont boldSystemFontOfSize:13.0];
-        _fallbackCoverTitle.textColor = [UIColor colorWithWhite:0.25 alpha:1.0];
-        _fallbackCoverTitle.textAlignment = NSTextAlignmentCenter;
-        _fallbackCoverTitle.numberOfLines = 4;
-        [self.contentView addSubview:_fallbackCoverTitle];
+        _coverView.layer.cornerRadius = 6.0;
+        _coverView.layer.borderWidth = 1.0 / [UIScreen mainScreen].scale;
+        [_coverShadowView addSubview:_coverView];
 
         _formatPill = [[UILabel alloc] initWithFrame:CGRectZero];
-        _formatPill.font = [UIFont boldSystemFontOfSize:10.0];
+        _formatPill.font = [UIFont boldSystemFontOfSize:9.5];
         _formatPill.textColor = [UIColor whiteColor];
         _formatPill.textAlignment = NSTextAlignmentCenter;
         _formatPill.layer.cornerRadius = 4.0;
         _formatPill.clipsToBounds = YES;
-        [self.contentView addSubview:_formatPill];
+        [_coverView addSubview:_formatPill];
 
         _titleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-        _titleLabel.font = [UIFont boldSystemFontOfSize:13.0];
-        _titleLabel.textColor = [UIColor colorWithWhite:0.12 alpha:1.0];
+        _titleLabel.font = [UIFont fontWithName:@"HelveticaNeue-Medium" size:13.0] ?: [UIFont boldSystemFontOfSize:13.0];
         _titleLabel.numberOfLines = 2;
+        _titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
         [self.contentView addSubview:_titleLabel];
 
         _authorLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-        _authorLabel.font = [UIFont systemFontOfSize:11.0];
-        _authorLabel.textColor = [UIColor colorWithWhite:0.45 alpha:1.0];
+        _authorLabel.font = [UIFont systemFontOfSize:11.5];
         _authorLabel.lineBreakMode = NSLineBreakByTruncatingTail;
         [self.contentView addSubview:_authorLabel];
 
         _progressTrack = [[UIView alloc] initWithFrame:CGRectZero];
-        _progressTrack.backgroundColor = [UIColor colorWithWhite:0.88 alpha:1.0];
-        _progressTrack.layer.cornerRadius = 2.0;
+        _progressTrack.layer.cornerRadius = 1.75;
+        _progressTrack.clipsToBounds = YES;
         [self.contentView addSubview:_progressTrack];
 
         _progressFill = [[UIView alloc] initWithFrame:CGRectZero];
-        _progressFill.backgroundColor = [UIColor colorWithRed:0.16 green:0.42 blue:0.78 alpha:1.0];
-        _progressFill.layer.cornerRadius = 2.0;
+        _progressFill.layer.cornerRadius = 1.75;
         [_progressTrack addSubview:_progressFill];
+
+        _percentLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+        _percentLabel.font = [UIFont systemFontOfSize:10.0];
+        _percentLabel.textAlignment = NSTextAlignmentRight;
+        [self.contentView addSubview:_percentLabel];
     }
     return self;
+}
+
+- (void)applyTheme:(K93Theme *)theme {
+    self.coverShadowView.layer.shadowOpacity = theme.isDark ? 0.45f : 0.16f;
+    self.coverView.layer.borderColor = theme.borderColor.CGColor;
+    self.coverView.backgroundColor = theme.libraryCardColor;
+    self.titleLabel.textColor = theme.textColor;
+    self.authorLabel.textColor = theme.secondaryTextColor;
+    self.progressTrack.backgroundColor = theme.progressTrackColor;
+    self.progressFill.backgroundColor = theme.accentColor;
+    self.percentLabel.textColor = theme.secondaryTextColor;
+}
+
+- (void)prepareForReuse {
+    [super prepareForReuse];
+    self.representedPath = @"";
+    self.coverView.image = nil;
+    self.progressValue = 0.0;
 }
 
 - (void)layoutSubviews {
     [super layoutSubviews];
     CGFloat w = CGRectGetWidth(self.contentView.bounds);
     CGFloat h = CGRectGetHeight(self.contentView.bounds);
-    CGFloat coverH = floor(h * 0.68);
+    CGFloat coverH = floor(w * 1.5); /* Exact 2:3 book cover proportions */
+    if (coverH > h - 56.0) {
+        coverH = MAX(60.0, h - 56.0);
+    }
 
-    self.coverView.frame = CGRectMake(0.0, 0.0, w, coverH);
-    self.fallbackCoverTitle.frame = CGRectInset(self.coverView.frame, 10.0, 14.0);
-    self.formatPill.frame = CGRectMake(w - 52.0, 8.0, 44.0, 18.0);
+    self.coverShadowView.frame = CGRectMake(0.0, 0.0, w, coverH);
+    self.coverView.frame = self.coverShadowView.bounds;
+    self.coverShadowView.layer.shadowPath =
+        [UIBezierPath bezierPathWithRoundedRect:self.coverShadowView.bounds cornerRadius:6.0].CGPath;
 
-    CGFloat pad = 8.0;
-    self.titleLabel.frame = CGRectMake(pad, coverH + 5.0, w - pad * 2.0, 32.0);
-    self.authorLabel.frame = CGRectMake(pad, coverH + 38.0, w - pad * 2.0, 15.0);
+    self.formatPill.frame = CGRectMake(w - 46.0, coverH - 24.0, 40.0, 17.0);
 
-    CGFloat barY = h - 10.0;
-    CGFloat barW = w - pad * 2.0;
-    self.progressTrack.frame = CGRectMake(pad, barY, barW, 4.0);
+    CGFloat metaY = coverH + 7.0;
+    self.titleLabel.frame = CGRectMake(1.0, metaY, w - 2.0, 32.0);
+    self.authorLabel.frame = CGRectMake(1.0, metaY + 33.0, w - 2.0, 15.0);
+
+    CGFloat barY = h - 9.0;
+    BOOL showPct = (self.progressValue > 0.005);
+    self.percentLabel.hidden = !showPct;
+    CGFloat pctW = showPct ? 30.0 : 0.0;
+    CGFloat barW = MAX(20.0, w - pctW - (showPct ? 6.0 : 2.0));
+    self.progressTrack.frame = CGRectMake(1.0, barY, barW, 3.5);
     CGFloat clamped = (CGFloat)MAX(0.0, MIN(1.0, self.progressValue));
-    self.progressFill.frame = CGRectMake(0.0, 0.0, barW * clamped, 4.0);
+    CGFloat fillW = (clamped > 0.0) ? MAX(3.5, barW * clamped) : 0.0;
+    self.progressFill.frame = CGRectMake(0.0, 0.0, MIN(barW, fillW), 3.5);
+    if (showPct) {
+        self.percentLabel.frame = CGRectMake(w - pctW, barY - 4.5, pctW, 12.0);
+    }
 }
 
 @end
 
-#pragma mark - List Row Cell
+#pragma mark - Clean List Row Cell
 
 @interface K93BookListCell : UITableViewCell
+@property (nonatomic, strong) UIView *thumbShadowView;
 @property (nonatomic, strong) UIImageView *thumbView;
 @property (nonatomic, strong) UILabel *titleLabel;
 @property (nonatomic, strong) UILabel *subtitleLabel;
@@ -141,6 +525,7 @@ static NSString *k93_formatFileSize(int64_t bytes) {
 @property (nonatomic, strong) UILabel *progressLabel;
 @property (nonatomic, assign) double progressValue;
 @property (nonatomic, copy) NSString *representedPath;
+- (void)applyTheme:(K93Theme *)theme;
 @end
 
 @implementation K93BookListCell
@@ -148,21 +533,27 @@ static NSString *k93_formatFileSize(int64_t bytes) {
 - (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)reuseIdentifier {
     self = [super initWithStyle:style reuseIdentifier:reuseIdentifier];
     if (self) {
+        _thumbShadowView = [[UIView alloc] initWithFrame:CGRectZero];
+        _thumbShadowView.backgroundColor = [UIColor clearColor];
+        _thumbShadowView.layer.shadowColor = [UIColor blackColor].CGColor;
+        _thumbShadowView.layer.shadowOffset = CGSizeMake(0.0, 2.0);
+        _thumbShadowView.layer.shadowRadius = 3.5;
+        [self.contentView addSubview:_thumbShadowView];
+
         _thumbView = [[UIImageView alloc] initWithFrame:CGRectZero];
         _thumbView.contentMode = UIViewContentModeScaleAspectFill;
         _thumbView.clipsToBounds = YES;
-        _thumbView.layer.cornerRadius = 4.0;
-        _thumbView.backgroundColor = [UIColor colorWithRed:0.93 green:0.91 blue:0.87 alpha:1.0];
-        [self.contentView addSubview:_thumbView];
+        _thumbView.layer.cornerRadius = 4.5;
+        _thumbView.layer.borderWidth = 1.0 / [UIScreen mainScreen].scale;
+        [_thumbShadowView addSubview:_thumbView];
 
         _titleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-        _titleLabel.font = [UIFont boldSystemFontOfSize:15.0];
+        _titleLabel.font = [UIFont fontWithName:@"HelveticaNeue-Medium" size:15.5] ?: [UIFont boldSystemFontOfSize:15.5];
         _titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
         [self.contentView addSubview:_titleLabel];
 
         _subtitleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
         _subtitleLabel.font = [UIFont systemFontOfSize:13.0];
-        _subtitleLabel.textColor = [UIColor grayColor];
         _subtitleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
         [self.contentView addSubview:_subtitleLabel];
 
@@ -175,22 +566,44 @@ static NSString *k93_formatFileSize(int64_t bytes) {
         [self.contentView addSubview:_formatPill];
 
         _progressTrack = [[UIView alloc] initWithFrame:CGRectZero];
-        _progressTrack.backgroundColor = [UIColor colorWithWhite:0.88 alpha:1.0];
-        _progressTrack.layer.cornerRadius = 2.0;
+        _progressTrack.layer.cornerRadius = 1.75;
+        _progressTrack.clipsToBounds = YES;
         [self.contentView addSubview:_progressTrack];
 
         _progressFill = [[UIView alloc] initWithFrame:CGRectZero];
-        _progressFill.backgroundColor = [UIColor colorWithRed:0.16 green:0.42 blue:0.78 alpha:1.0];
-        _progressFill.layer.cornerRadius = 2.0;
+        _progressFill.layer.cornerRadius = 1.75;
         [_progressTrack addSubview:_progressFill];
 
         _progressLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-        _progressLabel.font = [UIFont systemFontOfSize:11.0];
-        _progressLabel.textColor = [UIColor grayColor];
+        _progressLabel.font = [UIFont systemFontOfSize:11.5];
         _progressLabel.textAlignment = NSTextAlignmentRight;
         [self.contentView addSubview:_progressLabel];
     }
     return self;
+}
+
+- (void)applyTheme:(K93Theme *)theme {
+    self.backgroundColor = theme.libraryCardColor;
+    self.contentView.backgroundColor = theme.libraryCardColor;
+    self.thumbShadowView.layer.shadowOpacity = theme.isDark ? 0.42f : 0.16f;
+    self.thumbView.layer.borderColor = theme.borderColor.CGColor;
+    self.thumbView.backgroundColor = theme.libraryBackgroundColor;
+    self.titleLabel.textColor = theme.textColor;
+    self.subtitleLabel.textColor = theme.secondaryTextColor;
+    self.progressTrack.backgroundColor = theme.progressTrackColor;
+    self.progressFill.backgroundColor = theme.accentColor;
+    self.progressLabel.textColor = theme.secondaryTextColor;
+
+    UIView *selBg = [[UIView alloc] init];
+    selBg.backgroundColor = theme.libraryChipBackgroundColor;
+    self.selectedBackgroundView = selBg;
+}
+
+- (void)prepareForReuse {
+    [super prepareForReuse];
+    self.representedPath = @"";
+    self.thumbView.image = nil;
+    self.progressValue = 0.0;
 }
 
 - (void)layoutSubviews {
@@ -198,21 +611,29 @@ static NSString *k93_formatFileSize(int64_t bytes) {
     CGFloat w = CGRectGetWidth(self.contentView.bounds);
     CGFloat h = CGRectGetHeight(self.contentView.bounds);
 
-    self.thumbView.frame = CGRectMake(14.0, 8.0, 44.0, h - 16.0);
-    CGFloat textX = 70.0;
+    /* Exact 2:3 list cover thumbnail */
+    CGFloat thumbH = h - 18.0;
+    CGFloat thumbW = floor(thumbH * (2.0 / 3.0));
+    self.thumbShadowView.frame = CGRectMake(16.0, 9.0, thumbW, thumbH);
+    self.thumbView.frame = self.thumbShadowView.bounds;
+    self.thumbShadowView.layer.shadowPath =
+        [UIBezierPath bezierPathWithRoundedRect:self.thumbShadowView.bounds cornerRadius:4.5].CGPath;
+
+    CGFloat textX = CGRectGetMaxX(self.thumbShadowView.frame) + 14.0;
     CGFloat rightEdge = w - 16.0;
 
-    self.formatPill.frame = CGRectMake(rightEdge - 46.0, 12.0, 46.0, 18.0);
-    self.progressLabel.frame = CGRectMake(rightEdge - 46.0, h - 22.0, 46.0, 14.0);
+    self.formatPill.frame = CGRectMake(rightEdge - 48.0, 14.0, 48.0, 18.0);
+    self.progressLabel.frame = CGRectMake(rightEdge - 56.0, h - 25.0, 56.0, 15.0);
 
-    CGFloat titleW = MAX(80.0, rightEdge - textX - 56.0);
-    self.titleLabel.frame = CGRectMake(textX, 10.0, titleW, 20.0);
-    self.subtitleLabel.frame = CGRectMake(textX, 32.0, titleW, 17.0);
+    CGFloat titleW = MAX(80.0, rightEdge - textX - 58.0);
+    self.titleLabel.frame = CGRectMake(textX, 12.0, titleW, 21.0);
+    self.subtitleLabel.frame = CGRectMake(textX, 35.0, titleW, 18.0);
 
-    CGFloat barW = MAX(80.0, rightEdge - textX - 54.0);
-    self.progressTrack.frame = CGRectMake(textX, h - 16.0, barW, 4.0);
+    CGFloat barW = MAX(80.0, rightEdge - textX - 66.0);
+    self.progressTrack.frame = CGRectMake(textX, h - 19.0, barW, 3.5);
     CGFloat clamped = (CGFloat)MAX(0.0, MIN(1.0, self.progressValue));
-    self.progressFill.frame = CGRectMake(0.0, 0.0, barW * clamped, 4.0);
+    CGFloat fillW = (clamped > 0.0) ? MAX(3.5, barW * clamped) : 0.0;
+    self.progressFill.frame = CGRectMake(0.0, 0.0, MIN(barW, fillW), 3.5);
 }
 
 @end
@@ -221,23 +642,36 @@ static NSString *k93_formatFileSize(int64_t bytes) {
 
 @interface K93LibraryViewController () <UICollectionViewDataSource, UICollectionViewDelegate,
                                         UICollectionViewDelegateFlowLayout, UITableViewDataSource,
-                                        UITableViewDelegate, UISearchBarDelegate>
-@property (nonatomic, strong) NSArray<K93Book *> *books;
+                                        UITableViewDelegate, UISearchBarDelegate,
+                                        K93BookDetailsViewControllerDelegate,
+                                        K93WiFiTransferViewControllerDelegate>
+@property (nonatomic, strong) NSArray<K93Book *> *allBooks;
+@property (nonatomic, strong) NSArray<K93Book *> *filteredBooks;
+@property (nonatomic, strong, nullable) K93Book *continueReadingBook;
 @property (nonatomic, assign) K93SortOrder sortOrder;
+@property (nonatomic, assign) K93LibraryFilter activeFilter;
 @property (nonatomic, copy) NSString *searchQuery;
 @property (nonatomic, assign) BOOL isGridMode;
+@property (nonatomic, strong) K93Theme *currentTheme;
 
 @property (nonatomic, strong) UIView *controlsBar;
+@property (nonatomic, strong) UIView *controlsDivider;
 @property (nonatomic, strong) UISearchBar *searchBar;
 @property (nonatomic, strong) UISegmentedControl *sortControl;
+@property (nonatomic, strong) UIScrollView *chipsScrollView;
+@property (nonatomic, strong) NSArray<UIButton *> *chipButtons;
+
 @property (nonatomic, strong) UICollectionView *collectionView;
 @property (nonatomic, strong) UITableView *tableView;
+@property (nonatomic, strong) K93ContinueReadingView *tableHeroView;
 @property (nonatomic, strong) UILabel *emptyLabel;
 
 @property (nonatomic, strong) UIBarButtonItem *layoutToggleItem;
+@property (nonatomic, strong) UIBarButtonItem *themeToggleItem;
 @property (nonatomic, strong) UIBarButtonItem *wifiItem;
 @property (nonatomic, strong, nullable) K93WiFiServer *wifiServer;
-@property (nonatomic, strong) dispatch_queue_t coverQueue;
+@property (nonatomic, strong) dispatch_queue_t coverGenQueue;
+@property (nonatomic, weak, nullable) K93BookDetailsViewController *presentedDetailsVC;
 @end
 
 @implementation K93LibraryViewController
@@ -245,12 +679,15 @@ static NSString *k93_formatFileSize(int64_t bytes) {
 - (instancetype)init {
     self = [super initWithNibName:nil bundle:nil];
     if (self) {
-        _books = @[];
+        _allBooks = @[];
+        _filteredBooks = @[];
         _sortOrder = K93SortOrderRecent;
+        _activeFilter = K93LibraryFilterAll;
         _searchQuery = @"";
         _isGridMode = YES;
-        _coverQueue = dispatch_queue_create("org.olekkut.k93reader.ui.covers", DISPATCH_QUEUE_CONCURRENT);
-        self.title = @"K93Reader";
+        _currentTheme = [K93Theme currentGlobalTheme];
+        _coverGenQueue = dispatch_queue_create("org.olekkut.k93reader.ui.covergen", DISPATCH_QUEUE_CONCURRENT);
+        self.title = @"Library";
     }
     return self;
 }
@@ -260,25 +697,38 @@ static NSString *k93_formatFileSize(int64_t bytes) {
     [self.wifiServer stop];
 }
 
+- (UIStatusBarStyle)preferredStatusBarStyle {
+    return self.currentTheme.statusBarStyle;
+}
+
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.view.backgroundColor = [UIColor colorWithRed:0.96 green:0.95 blue:0.93 alpha:1.0];
+    self.automaticallyAdjustsScrollViewInsets = NO;
 
-    /* Navigation bar controls: Grid/List, Wi-Fi Transfer, OPDS, Sync */
-    self.layoutToggleItem = [[UIBarButtonItem alloc] initWithTitle:@"List"
+    /* Navigation bar controls: Grid/List, Refresh, Diagnostics | Wi-Fi, OPDS, Sync, Theme */
+    self.layoutToggleItem = [[UIBarButtonItem alloc] initWithImage:k93_gridOrListIcon(NO)
                                                              style:UIBarButtonItemStylePlain
                                                             target:self
                                                             action:@selector(toggleLayoutMode)];
+    self.layoutToggleItem.accessibilityLabel = @"Switch to List View";
+
     UIBarButtonItem *rescanItem =
         [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh
                                                       target:self
                                                       action:@selector(reloadLibraryFromDisk)];
-    self.navigationItem.leftBarButtonItems = @[self.layoutToggleItem, rescanItem];
+
+    UIBarButtonItem *diagItem = [[UIBarButtonItem alloc] initWithImage:k93_infoCircleIcon()
+                                                                 style:UIBarButtonItemStylePlain
+                                                                target:self
+                                                                action:@selector(openDiagnosticsSheet)];
+    diagItem.accessibilityLabel = @"About and Diagnostics";
+
+    self.navigationItem.leftBarButtonItems = @[self.layoutToggleItem, rescanItem, diagItem];
 
     self.wifiItem = [[UIBarButtonItem alloc] initWithTitle:@"Wi-Fi"
                                                      style:UIBarButtonItemStylePlain
                                                     target:self
-                                                    action:@selector(toggleWiFiTransfer)];
+                                                    action:@selector(openWiFiTransferModal)];
     UIBarButtonItem *opdsItem = [[UIBarButtonItem alloc] initWithTitle:@"OPDS"
                                                                  style:UIBarButtonItemStylePlain
                                                                 target:self
@@ -287,12 +737,20 @@ static NSString *k93_formatFileSize(int64_t bytes) {
                                                                  style:UIBarButtonItemStylePlain
                                                                 target:self
                                                                 action:@selector(openKoSyncSettings)];
-    self.navigationItem.rightBarButtonItems = @[self.wifiItem, opdsItem, syncItem];
+    self.themeToggleItem = [[UIBarButtonItem alloc] initWithImage:k93_themeModeIcon(self.currentTheme.isDark)
+                                                            style:UIBarButtonItemStylePlain
+                                                           target:self
+                                                           action:@selector(toggleLightDarkTheme)];
+    self.themeToggleItem.accessibilityLabel = @"Toggle Light or Dark Theme";
 
-    /* Search + Sort controls strip */
+    self.navigationItem.rightBarButtonItems = @[self.themeToggleItem, self.wifiItem, opdsItem, syncItem];
+
+    /* Top Search + Sort + Horizontal Format Filter Chips bar */
     self.controlsBar = [[UIView alloc] initWithFrame:CGRectZero];
-    self.controlsBar.backgroundColor = [UIColor colorWithRed:0.94 green:0.93 blue:0.90 alpha:1.0];
     [self.view addSubview:self.controlsBar];
+
+    self.controlsDivider = [[UIView alloc] initWithFrame:CGRectZero];
+    [self.controlsBar addSubview:self.controlsDivider];
 
     self.searchBar = [[UISearchBar alloc] initWithFrame:CGRectZero];
     self.searchBar.placeholder = @"Search title, author, filename...";
@@ -300,45 +758,80 @@ static NSString *k93_formatFileSize(int64_t bytes) {
     self.searchBar.delegate = self;
     [self.controlsBar addSubview:self.searchBar];
 
-    self.sortControl = [[UISegmentedControl alloc] initWithItems:@[@"Recent", @"Title", @"Author", @"Format"]];
+    self.sortControl = [[UISegmentedControl alloc] initWithItems:@[@"Recent", @"Title", @"Author", @"Size"]];
     self.sortControl.selectedSegmentIndex = 0;
     [self.sortControl addTarget:self action:@selector(sortChanged:) forControlEvents:UIControlEventValueChanged];
     [self.controlsBar addSubview:self.sortControl];
 
-    /* Grid View (UICollectionView) */
+    self.chipsScrollView = [[UIScrollView alloc] initWithFrame:CGRectZero];
+    self.chipsScrollView.showsHorizontalScrollIndicator = NO;
+    self.chipsScrollView.showsVerticalScrollIndicator = NO;
+    self.chipsScrollView.alwaysBounceHorizontal = YES;
+    [self.controlsBar addSubview:self.chipsScrollView];
+
+    NSArray<NSString *> *chipTitles = k93_filterChipTitles();
+    NSMutableArray<UIButton *> *buttons = [NSMutableArray arrayWithCapacity:chipTitles.count];
+    for (NSUInteger i = 0; i < chipTitles.count; i++) {
+        UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
+        btn.tag = (NSInteger)i;
+        [btn setTitle:chipTitles[i] forState:UIControlStateNormal];
+        btn.titleLabel.font = [UIFont fontWithName:@"HelveticaNeue-Medium" size:12.5] ?: [UIFont boldSystemFontOfSize:12.5];
+        btn.layer.cornerRadius = 14.0;
+        btn.layer.borderWidth = 1.0 / [UIScreen mainScreen].scale;
+        btn.clipsToBounds = YES;
+        [btn addTarget:self action:@selector(filterChipTapped:) forControlEvents:UIControlEventTouchUpInside];
+        [self.chipsScrollView addSubview:btn];
+        [buttons addObject:btn];
+    }
+    self.chipButtons = buttons;
+
+    /* Grid View (UICollectionView with Continue Reading section header) */
     UICollectionViewFlowLayout *flow = [[UICollectionViewFlowLayout alloc] init];
-    flow.minimumInteritemSpacing = 14.0;
-    flow.minimumLineSpacing = 18.0;
-    flow.sectionInset = UIEdgeInsetsMake(16.0, 16.0, 20.0, 16.0);
+    flow.minimumInteritemSpacing = 18.0;
+    flow.minimumLineSpacing = 22.0;
+    flow.sectionInset = UIEdgeInsetsMake(16.0, 18.0, 26.0, 18.0);
 
     self.collectionView = [[UICollectionView alloc] initWithFrame:CGRectZero collectionViewLayout:flow];
     self.collectionView.backgroundColor = [UIColor clearColor];
+    self.collectionView.alwaysBounceVertical = YES;
+    self.collectionView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
     self.collectionView.dataSource = self;
     self.collectionView.delegate = self;
     [self.collectionView registerClass:[K93BookGridCell class] forCellWithReuseIdentifier:@"BookGridCell"];
-    UILongPressGestureRecognizer *lp =
+    [self.collectionView registerClass:[K93ContinueReadingHeaderView class]
+            forSupplementaryViewOfKind:UICollectionElementKindSectionHeader
+                   withReuseIdentifier:@"ContinueReadingHeader"];
+    UILongPressGestureRecognizer *gridLP =
         [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleGridLongPress:)];
-    [self.collectionView addGestureRecognizer:lp];
+    [self.collectionView addGestureRecognizer:gridLP];
     [self.view addSubview:self.collectionView];
 
-    /* List View (UITableView) */
+    /* List View (UITableView with Continue Reading tableHeaderView) */
     self.tableView = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
     self.tableView.backgroundColor = [UIColor clearColor];
+    self.tableView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
     self.tableView.dataSource = self;
     self.tableView.delegate = self;
-    self.tableView.rowHeight = 76.0;
+    self.tableView.rowHeight = 84.0;
     self.tableView.tableFooterView = [[UIView alloc] initWithFrame:CGRectZero];
     self.tableView.hidden = YES;
     [self.tableView registerClass:[K93BookListCell class] forCellReuseIdentifier:@"BookListCell"];
+    UILongPressGestureRecognizer *listLP =
+        [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleListLongPress:)];
+    [self.tableView addGestureRecognizer:listLP];
     [self.view addSubview:self.tableView];
+
+    self.tableHeroView = [[K93ContinueReadingView alloc] initWithFrame:CGRectMake(0.0, 0.0, 768.0, 152.0)];
+    __weak typeof(self) weakSelf = self;
+    self.tableHeroView.onResumeTapped = ^{
+        [weakSelf openBook:weakSelf.continueReadingBook];
+    };
 
     /* Empty state label */
     self.emptyLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-    self.emptyLabel.text = @"No books found.\nTap Wi-Fi or OPDS above to transfer EPUB, PDF, DjVu, FB2, MOBI, RTF, HTML, DOCX, CBZ, MD, or TXT books.";
     self.emptyLabel.textAlignment = NSTextAlignmentCenter;
     self.emptyLabel.numberOfLines = 0;
-    self.emptyLabel.font = [UIFont systemFontOfSize:16.0];
-    self.emptyLabel.textColor = [UIColor grayColor];
+    self.emptyLabel.font = [UIFont systemFontOfSize:15.5];
     self.emptyLabel.hidden = YES;
     [self.view addSubview:self.emptyLabel];
 
@@ -346,13 +839,25 @@ static NSString *k93_formatFileSize(int64_t bytes) {
                                              selector:@selector(handleLibraryChangedNotification:)
                                                  name:K93LibraryDidChangeNotification
                                                object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(handleThemeChangedNotification:)
+                                                 name:K93ThemeDidChangeNotification
+                                               object:nil];
 
+    [self applyTheme:[K93Theme currentGlobalTheme]];
+
+    /* Non-blocking launch: load existing SQLite rows immediately, then scan delta in background */
+    [self reloadBooksFromDatabase];
     [self reloadLibraryFromDisk];
 }
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     [self.navigationController setNavigationBarHidden:NO animated:animated];
+    K93Theme *latest = [K93Theme currentGlobalTheme];
+    if (latest.mode != self.currentTheme.mode) {
+        [self applyTheme:latest];
+    }
     [self reloadBooksFromDatabase];
 }
 
@@ -363,41 +868,230 @@ static NSString *k93_formatFileSize(int64_t bytes) {
     CGFloat topY = self.topLayoutGuide.length;
 
     BOOL wide = (w >= 680.0);
-    CGFloat barH = wide ? 52.0 : 92.0;
+    CGFloat topRowH = wide ? 50.0 : 88.0;
+    CGFloat chipsH = 40.0;
+    CGFloat barH = topRowH + chipsH;
     self.controlsBar.frame = CGRectMake(0.0, topY, w, barH);
+    CGFloat hairline = 1.0 / [UIScreen mainScreen].scale;
+    self.controlsDivider.frame = CGRectMake(0.0, barH - hairline, w, hairline);
 
     if (wide) {
-        CGFloat sortW = 300.0;
-        self.searchBar.frame = CGRectMake(8.0, 4.0, w - sortW - 28.0, 44.0);
-        self.sortControl.frame = CGRectMake(w - sortW - 14.0, 11.0, sortW, 30.0);
+        CGFloat sortW = 304.0;
+        self.searchBar.frame = CGRectMake(10.0, 3.0, w - sortW - 32.0, 44.0);
+        self.sortControl.frame = CGRectMake(w - sortW - 16.0, 10.0, sortW, 30.0);
     } else {
         self.searchBar.frame = CGRectMake(8.0, 2.0, w - 16.0, 44.0);
-        self.sortControl.frame = CGRectMake(14.0, 52.0, w - 28.0, 30.0);
+        self.sortControl.frame = CGRectMake(14.0, 50.0, w - 28.0, 30.0);
     }
+
+    self.chipsScrollView.frame = CGRectMake(0.0, topRowH, w, chipsH);
+    [self layoutChipButtons];
 
     CGRect bodyFrame = CGRectMake(0.0, topY + barH, w, MAX(0.0, h - topY - barH));
     self.collectionView.frame = bodyFrame;
     self.tableView.frame = bodyFrame;
-    self.emptyLabel.frame = CGRectInset(bodyFrame, 40.0, 40.0);
+    self.emptyLabel.frame = CGRectInset(bodyFrame, 44.0, 44.0);
+
+    [self updateTableHeroHeaderForWidth:w];
     [self.collectionView.collectionViewLayout invalidateLayout];
 }
 
-#pragma mark - Data Loading
+- (void)layoutChipButtons {
+    CGFloat x = 16.0;
+    CGFloat y = 5.0;
+    CGFloat chipH = 28.0;
+    for (UIButton *btn in self.chipButtons) {
+        NSString *title = [btn titleForState:UIControlStateNormal] ?: @"";
+        CGSize textSize = [title sizeWithAttributes:@{ NSFontAttributeName: btn.titleLabel.font }];
+        CGFloat chipW = ceil(textSize.width) + 26.0;
+        btn.frame = CGRectMake(x, y, chipW, chipH);
+        x += chipW + 8.0;
+    }
+    self.chipsScrollView.contentSize = CGSizeMake(x + 8.0, CGRectGetHeight(self.chipsScrollView.bounds));
+}
+
+#pragma mark - Theme Styling
+
+- (void)applyTheme:(K93Theme *)theme {
+    self.currentTheme = theme ?: [K93Theme currentGlobalTheme];
+
+    self.view.backgroundColor = self.currentTheme.libraryBackgroundColor;
+    self.controlsBar.backgroundColor = self.currentTheme.libraryBackgroundColor;
+    self.controlsDivider.backgroundColor = self.currentTheme.borderColor;
+    self.tableView.separatorColor = self.currentTheme.borderColor;
+    self.emptyLabel.textColor = self.currentTheme.secondaryTextColor;
+
+    /* Navigation bar appearance */
+    if (self.navigationController) {
+        UINavigationBar *bar = self.navigationController.navigationBar;
+        bar.barStyle = self.currentTheme.isDark ? UIBarStyleBlack : UIBarStyleDefault;
+        bar.barTintColor = self.currentTheme.libraryCardColor;
+        bar.tintColor = self.currentTheme.accentColor;
+        bar.translucent = YES;
+        UIFont *titleFont = [UIFont fontWithName:@"Georgia-Bold" size:18.5] ?: [UIFont boldSystemFontOfSize:18.5];
+        bar.titleTextAttributes = @{
+            NSForegroundColorAttributeName: self.currentTheme.textColor,
+            NSFontAttributeName: titleFont
+        };
+    }
+
+    self.themeToggleItem.image = k93_themeModeIcon(self.currentTheme.isDark);
+    self.sortControl.tintColor = self.currentTheme.accentColor;
+
+    self.searchBar.barStyle = self.currentTheme.isDark ? UIBarStyleBlack : UIBarStyleDefault;
+    self.searchBar.tintColor = self.currentTheme.accentColor;
+    self.searchBar.keyboardAppearance = self.currentTheme.isDark ? UIKeyboardAppearanceDark : UIKeyboardAppearanceDefault;
+    [self styleSearchBarTextField];
+
+    [self updateChipAppearance];
+    [self updateHeroBannerContent];
+    [self.collectionView reloadData];
+    [self.tableView reloadData];
+    [self setNeedsStatusBarAppearanceUpdate];
+}
+
+- (void)styleSearchBarTextField {
+    for (UIView *sub in self.searchBar.subviews) {
+        for (UIView *inner in sub.subviews) {
+            if ([inner isKindOfClass:[UITextField class]]) {
+                UITextField *tf = (UITextField *)inner;
+                tf.textColor = self.currentTheme.textColor;
+                tf.backgroundColor = self.currentTheme.libraryChipBackgroundColor;
+                if (tf.placeholder.length > 0) {
+                    tf.attributedPlaceholder = [[NSAttributedString alloc] initWithString:tf.placeholder
+                                                                               attributes:@{ NSForegroundColorAttributeName: self.currentTheme.secondaryTextColor }];
+                }
+            }
+        }
+    }
+}
+
+- (void)updateChipAppearance {
+    for (UIButton *btn in self.chipButtons) {
+        BOOL selected = (btn.tag == (NSInteger)self.activeFilter);
+        if (selected) {
+            btn.backgroundColor = self.currentTheme.libraryChipSelectedColor;
+            [btn setTitleColor:self.currentTheme.libraryChipSelectedTextColor forState:UIControlStateNormal];
+            btn.layer.borderColor = self.currentTheme.libraryChipSelectedColor.CGColor;
+        } else {
+            btn.backgroundColor = self.currentTheme.libraryChipBackgroundColor;
+            [btn setTitleColor:self.currentTheme.textColor forState:UIControlStateNormal];
+            btn.layer.borderColor = self.currentTheme.borderColor.CGColor;
+        }
+    }
+}
+
+- (void)handleThemeChangedNotification:(NSNotification *)note {
+    (void)note;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self applyTheme:[K93Theme currentGlobalTheme]];
+    });
+}
+
+- (void)toggleLightDarkTheme {
+    K93ThemeMode nextMode = self.currentTheme.isDark ? K93ThemeModeDay : K93ThemeModeNight;
+    [K93Theme setSavedGlobalThemeMode:nextMode];
+    [self applyTheme:[K93Theme themeForMode:nextMode]];
+}
+
+#pragma mark - Data Loading & Filtering
 
 - (void)reloadLibraryFromDisk {
     __weak typeof(self) weakSelf = self;
     [[K93LibraryManager sharedManager] scanLibraryAsyncWithCompletion:^(NSArray<K93Book *> *books) {
         (void)books;
-        [weakSelf reloadBooksFromDatabase];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf reloadBooksFromDatabase];
+        });
     }];
 }
 
 - (void)reloadBooksFromDatabase {
-    self.books = [[K93LibraryManager sharedManager] booksSortedBy:self.sortOrder
-                                                      searchQuery:self.searchQuery] ?: @[];
-    self.emptyLabel.hidden = (self.books.count > 0);
+    K93LibraryManager *mgr = [K93LibraryManager sharedManager];
+
+    /* Unfiltered recent list to power Continue Reading hero banner */
+    NSArray<K93Book *> *recentAll = [mgr booksSortedBy:K93SortOrderRecent searchQuery:@""] ?: @[];
+    self.allBooks = recentAll;
+
+    /* Pick most recently opened book (fallback to newest book so hero banner is ready immediately) */
+    K93Book *hero = nil;
+    for (K93Book *b in recentAll) {
+        if (b.lastOpened > 0.0) {
+            if (!hero || b.lastOpened > hero.lastOpened) {
+                hero = b;
+            }
+        }
+    }
+    if (!hero && recentAll.count > 0) {
+        hero = recentAll.firstObject;
+    }
+    self.continueReadingBook = hero;
+
+    /* Sorted + search-filtered list, then format chip filter */
+    NSArray<K93Book *> *queried = [mgr booksSortedBy:self.sortOrder searchQuery:self.searchQuery] ?: @[];
+    if (self.activeFilter == K93LibraryFilterAll) {
+        self.filteredBooks = queried;
+    } else {
+        NSMutableArray<K93Book *> *matched = [NSMutableArray arrayWithCapacity:queried.count];
+        for (K93Book *b in queried) {
+            if (k93_bookMatchesFilter(b, self.activeFilter)) {
+                [matched addObject:b];
+            }
+        }
+        self.filteredBooks = matched;
+    }
+
+    if (self.filteredBooks.count == 0) {
+        if (self.allBooks.count == 0) {
+            self.emptyLabel.text = @"Your library is empty.\nTap Wi-Fi or OPDS above to add EPUB, PDF, DjVu, FB2, MOBI, RTF, CBZ, DOCX, HTML, MD, or TXT books.";
+        } else if (self.searchQuery.length > 0) {
+            self.emptyLabel.text = [NSString stringWithFormat:@"No books match \"%@\".", self.searchQuery];
+        } else {
+            NSString *chipName = k93_filterChipTitles()[(NSUInteger)self.activeFilter];
+            self.emptyLabel.text = [NSString stringWithFormat:@"No %@ books in your library.", chipName];
+        }
+        self.emptyLabel.hidden = NO;
+    } else {
+        self.emptyLabel.hidden = YES;
+    }
+
+    [self updateHeroBannerContent];
+    [self updateTableHeroHeaderForWidth:CGRectGetWidth(self.view.bounds)];
+    [self.collectionView.collectionViewLayout invalidateLayout];
     [self.collectionView reloadData];
     [self.tableView reloadData];
+}
+
+- (BOOL)shouldShowContinueReadingHero {
+    return (self.continueReadingBook != nil &&
+            self.allBooks.count > 0 &&
+            self.searchQuery.length == 0 &&
+            self.activeFilter == K93LibraryFilterAll);
+}
+
+- (void)updateHeroBannerContent {
+    if (![self shouldShowContinueReadingHero] || !self.continueReadingBook) return;
+    K93Book *hero = self.continueReadingBook;
+    [self.tableHeroView configureWithBook:hero theme:self.currentTheme];
+    __weak typeof(self) weakSelf = self;
+    [self loadCoverForBook:hero
+                targetSize:CGSizeMake(160.0, 240.0)
+                   intoView:self.tableHeroView.coverImageView
+             pathValidator:^BOOL(NSString *path) {
+                 return [weakSelf.tableHeroView.representedPath isEqualToString:path];
+             }];
+}
+
+- (void)updateTableHeroHeaderForWidth:(CGFloat)width {
+    if ([self shouldShowContinueReadingHero]) {
+        CGFloat w = MAX(320.0, width);
+        self.tableHeroView.frame = CGRectMake(0.0, 0.0, w, 152.0);
+        if (self.tableView.tableHeaderView != self.tableHeroView) {
+            self.tableView.tableHeaderView = self.tableHeroView;
+        }
+    } else if (self.tableView.tableHeaderView != nil) {
+        self.tableView.tableHeaderView = nil;
+    }
 }
 
 - (void)handleLibraryChangedNotification:(NSNotification *)note {
@@ -407,22 +1101,85 @@ static NSString *k93_formatFileSize(int64_t bytes) {
     });
 }
 
+#pragma mark - Async Cover Loading + Typographic Fallback
+
+- (void)loadCoverForBook:(K93Book *)book
+              targetSize:(CGSize)targetSize
+                intoView:(UIImageView *)imageView
+           pathValidator:(BOOL (^)(NSString *path))validator {
+    if (!book || !imageView) return;
+    NSString *targetPath = [book.filePath copy] ?: @"";
+    CGSize genSize = CGSizeMake(round(targetSize.width * 0.5), round(targetSize.height * 0.5));
+    if (genSize.width < 44.0) genSize = targetSize;
+
+    /* Instant cache hit from typographic cover generator to prevent blank flash */
+    UIImage *cachedGen = [[K93BookCoverGenerator sharedGenerator] cachedCoverImageForBook:book size:genSize];
+    if (cachedGen) {
+        imageView.image = cachedGen;
+    }
+
+    __weak typeof(self) weakSelf = self;
+    __weak UIImageView *weakImageView = imageView;
+    [[K93LibraryManager sharedManager] coverImageForBook:book
+                                              targetSize:targetSize
+                                              completion:^(UIImage * _Nullable embeddedImg) {
+        if (embeddedImg) {
+            dispatch_block_t applyEmbedded = ^{
+                UIImageView *iv = weakImageView;
+                if (iv && validator && validator(targetPath)) {
+                    iv.image = embeddedImg;
+                }
+            };
+            if ([NSThread isMainThread]) {
+                applyEmbedded();
+            } else {
+                dispatch_async(dispatch_get_main_queue(), applyEmbedded);
+            }
+            return;
+        }
+
+        /* Coverless book: generate & cache crisp typographic book-spine cover off main thread */
+        if (cachedGen) return;
+        dispatch_queue_t q = weakSelf.coverGenQueue;
+        if (!q) return;
+        dispatch_async(q, ^{
+            UIImage *generated = [[K93BookCoverGenerator sharedGenerator] coverImageForBook:book size:genSize];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                UIImageView *iv = weakImageView;
+                if (iv && validator && validator(targetPath)) {
+                    iv.image = generated;
+                }
+            });
+        });
+    }];
+}
+
 #pragma mark - Actions
 
 - (void)toggleLayoutMode {
     self.isGridMode = !self.isGridMode;
     self.collectionView.hidden = !self.isGridMode;
     self.tableView.hidden = self.isGridMode;
-    self.layoutToggleItem.title = self.isGridMode ? @"List" : @"Grid";
+    self.layoutToggleItem.image = k93_gridOrListIcon(!self.isGridMode);
+    self.layoutToggleItem.accessibilityLabel = self.isGridMode ? @"Switch to List View" : @"Switch to Grid View";
     if (self.isGridMode) {
         [self.collectionView reloadData];
     } else {
+        [self updateTableHeroHeaderForWidth:CGRectGetWidth(self.view.bounds)];
         [self.tableView reloadData];
     }
 }
 
 - (void)sortChanged:(UISegmentedControl *)sender {
-    self.sortOrder = (K93SortOrder)sender.selectedSegmentIndex;
+    self.sortOrder = k93_sortOrderForSegmentIndex(sender.selectedSegmentIndex);
+    [self reloadBooksFromDatabase];
+}
+
+- (void)filterChipTapped:(UIButton *)sender {
+    K93LibraryFilter nextFilter = (K93LibraryFilter)sender.tag;
+    if (nextFilter == self.activeFilter) return;
+    self.activeFilter = nextFilter;
+    [self updateChipAppearance];
     [self reloadBooksFromDatabase];
 }
 
@@ -453,109 +1210,229 @@ static NSString *k93_formatFileSize(int64_t bytes) {
     [self.navigationController pushViewController:readerVC animated:YES];
 }
 
-- (void)showBookInfoSheetForBook:(K93Book *)book sourceRect:(CGRect)sourceRect sourceView:(UIView *)sourceView {
+#pragma mark - Long-Press Action Sheet, Rename, Reset Progress, Details & Delete
+
+- (void)showBookActionSheetForBook:(K93Book *)book sourceRect:(CGRect)sourceRect sourceView:(UIView *)sourceView {
+    if (!book) return;
     NSString *fmt = K93BookFormatBadgeTitle(book.format);
-    NSString *msg = [NSString stringWithFormat:@"Author: %@\nFormat: %@ · Size: %@\nProgress: %.0f%%\nFile: %@",
-                     (book.author.length > 0 ? book.author : @"Unknown"),
+    NSString *msg = [NSString stringWithFormat:@"%@ · %@ · %@\n%@",
+                     (book.author.length > 0 ? book.author : @"Unknown Author"),
                      fmt,
                      k93_formatFileSize(book.fileSize),
-                     book.progress * 100.0,
-                     book.fileName ?: @""];
+                     k93_progressSummaryForBook(book)];
 
-    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:(book.title.length > 0 ? book.title : book.fileName)
-                                                                   message:msg
-                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+    UIAlertController *sheet =
+        [UIAlertController alertControllerWithTitle:(book.title.length > 0 ? book.title : book.fileName)
+                                            message:msg
+                                     preferredStyle:UIAlertControllerStyleActionSheet];
     __weak typeof(self) weakSelf = self;
     [sheet addAction:[UIAlertAction actionWithTitle:@"Open Book" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
         (void)a;
         [weakSelf openBook:book];
     }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Book Details" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        (void)a;
+        [weakSelf presentBookDetailsForBook:book];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Rename Display Title..." style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        (void)a;
+        [weakSelf promptRenameForBook:book fromPresenter:weakSelf];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Reset Reading Progress" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        (void)a;
+        [weakSelf confirmResetProgressForBook:book fromPresenter:weakSelf];
+    }]];
     [sheet addAction:[UIAlertAction actionWithTitle:@"Delete Book" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+        (void)a;
+        [weakSelf confirmDeleteForBook:book fromPresenter:weakSelf dismissDetailsOnDelete:NO];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+
+    sheet.popoverPresentationController.sourceView = sourceView;
+    sheet.popoverPresentationController.sourceRect = sourceRect;
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)presentBookDetailsForBook:(K93Book *)book {
+    if (!book) return;
+    K93BookDetailsViewController *details = [[K93BookDetailsViewController alloc] initWithBook:book
+                                                                                    coverImage:nil
+                                                                                         theme:self.currentTheme];
+    details.delegate = self;
+    self.presentedDetailsVC = details;
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:details];
+    nav.modalPresentationStyle = UIModalPresentationFormSheet;
+    [self presentViewController:nav animated:YES completion:nil];
+}
+
+- (void)promptRenameForBook:(K93Book *)book fromPresenter:(UIViewController *)presenter {
+    if (!book || !presenter) return;
+    UIAlertController *alert =
+        [UIAlertController alertControllerWithTitle:@"Rename Display Title"
+                                            message:@"Update the title displayed in your library (the underlying file is unchanged)."
+                                     preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"Book Title";
+        tf.text = book.title.length > 0 ? book.title : book.fileName;
+        tf.clearButtonMode = UITextFieldViewModeWhileEditing;
+        tf.autocapitalizationType = UITextAutocapitalizationTypeWords;
+    }];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Save" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        (void)a;
+        NSString *trimmed = [alert.textFields.firstObject.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (trimmed.length == 0) return;
+        [[K93LibraryManager sharedManager] renameBook:book toTitle:trimmed];
+        [weakSelf reloadBooksFromDatabase];
+        if (weakSelf.presentedDetailsVC && weakSelf.presentedDetailsVC.book.bookId == book.bookId) {
+            K93Book *refreshed = [[K93Database sharedDatabase] bookForId:book.bookId];
+            if (refreshed) {
+                [weakSelf.presentedDetailsVC refreshWithBook:refreshed];
+            }
+        }
+    }]];
+    [presenter presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)confirmResetProgressForBook:(K93Book *)book fromPresenter:(UIViewController *)presenter {
+    if (!book || !presenter) return;
+    NSString *title = book.title.length > 0 ? book.title : book.fileName;
+    UIAlertController *alert =
+        [UIAlertController alertControllerWithTitle:@"Reset Reading Progress?"
+                                            message:[NSString stringWithFormat:@"Reset \"%@\" back to Page 1 (0%%)? Bookmarks and highlights are kept.", title]
+                                     preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Reset" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+        (void)a;
+        [[K93LibraryManager sharedManager] resetProgressForBook:book];
+        [weakSelf reloadBooksFromDatabase];
+        if (weakSelf.presentedDetailsVC && weakSelf.presentedDetailsVC.book.bookId == book.bookId) {
+            K93Book *refreshed = [[K93Database sharedDatabase] bookForId:book.bookId];
+            if (refreshed) {
+                [weakSelf.presentedDetailsVC refreshWithBook:refreshed];
+            }
+        }
+    }]];
+    [presenter presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)confirmDeleteForBook:(K93Book *)book
+               fromPresenter:(UIViewController *)presenter
+      dismissDetailsOnDelete:(BOOL)dismissDetails {
+    if (!book || !presenter) return;
+    NSString *title = book.title.length > 0 ? book.title : book.fileName;
+    UIAlertController *alert =
+        [UIAlertController alertControllerWithTitle:@"Delete Book?"
+                                            message:[NSString stringWithFormat:@"Permanently delete \"%@\" (%@) from this iPad? This cannot be undone.",
+                                                     title, k93_formatFileSize(book.fileSize)]
+                                     preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Delete" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
         (void)a;
         NSError *err = nil;
         [[K93LibraryManager sharedManager] deleteBook:book error:&err];
         [weakSelf reloadBooksFromDatabase];
+        if (dismissDetails && weakSelf.presentedDetailsVC) {
+            [weakSelf.presentedDetailsVC dismissViewControllerAnimated:YES completion:nil];
+        }
     }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-    sheet.popoverPresentationController.sourceView = sourceView;
-    sheet.popoverPresentationController.sourceRect = sourceRect;
-    [self presentViewController:sheet animated:YES completion:nil];
+    [presenter presentViewController:alert animated:YES completion:nil];
 }
 
 - (void)handleGridLongPress:(UILongPressGestureRecognizer *)gr {
     if (gr.state != UIGestureRecognizerStateBegan) return;
     CGPoint pt = [gr locationInView:self.collectionView];
     NSIndexPath *ip = [self.collectionView indexPathForItemAtPoint:pt];
-    if (!ip || (NSUInteger)ip.item >= self.books.count) return;
+    if (!ip || (NSUInteger)ip.item >= self.filteredBooks.count) return;
     UICollectionViewCell *cell = [self.collectionView cellForItemAtIndexPath:ip];
-    [self showBookInfoSheetForBook:self.books[(NSUInteger)ip.item]
-                        sourceRect:(cell ? cell.bounds : CGRectMake(pt.x, pt.y, 1, 1))
-                        sourceView:(cell ?: self.collectionView)];
+    [self showBookActionSheetForBook:self.filteredBooks[(NSUInteger)ip.item]
+                          sourceRect:(cell ? cell.bounds : CGRectMake(pt.x, pt.y, 1.0, 1.0))
+                          sourceView:(cell ?: self.collectionView)];
 }
 
-- (void)toggleWiFiTransfer {
-    if (self.wifiServer && self.wifiServer.isRunning) {
-        NSString *urlStr = [self.wifiServer serverURLString];
-        UIAlertController *alert =
-            [UIAlertController alertControllerWithTitle:@"Wi-Fi Transfer Running"
-                                                message:[NSString stringWithFormat:@"Open in any browser on your LAN:\n\n%@\n\nUploads stream straight to /var/mobile/Documents/K93Reader/.", urlStr]
-                                         preferredStyle:UIAlertControllerStyleAlert];
-        __weak typeof(self) weakSelf = self;
-        [alert addAction:[UIAlertAction actionWithTitle:@"Keep Running" style:UIAlertActionStyleDefault handler:nil]];
-        [alert addAction:[UIAlertAction actionWithTitle:@"Stop Server" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
-            (void)a;
-            [weakSelf.wifiServer stop];
-            weakSelf.wifiServer = nil;
-            weakSelf.wifiItem.title = @"Wi-Fi";
-        }]];
-        [self presentViewController:alert animated:YES completion:nil];
-        return;
+- (void)handleListLongPress:(UILongPressGestureRecognizer *)gr {
+    if (gr.state != UIGestureRecognizerStateBegan) return;
+    CGPoint pt = [gr locationInView:self.tableView];
+    NSIndexPath *ip = [self.tableView indexPathForRowAtPoint:pt];
+    if (!ip || (NSUInteger)ip.row >= self.filteredBooks.count) return;
+    UITableViewCell *cell = [self.tableView cellForRowAtIndexPath:ip];
+    [self showBookActionSheetForBook:self.filteredBooks[(NSUInteger)ip.row]
+                          sourceRect:(cell ? cell.bounds : CGRectMake(pt.x, pt.y, 1.0, 1.0))
+                          sourceView:(cell ?: self.tableView)];
+}
+
+#pragma mark - K93BookDetailsViewControllerDelegate
+
+- (void)bookDetails:(K93BookDetailsViewController *)vc didRequestOpenBook:(K93Book *)book {
+    (void)vc;
+    [self openBook:book];
+}
+
+- (void)bookDetails:(K93BookDetailsViewController *)vc didRequestRenameBook:(K93Book *)book {
+    [self promptRenameForBook:book fromPresenter:vc];
+}
+
+- (void)bookDetails:(K93BookDetailsViewController *)vc didRequestResetProgressForBook:(K93Book *)book {
+    [self confirmResetProgressForBook:book fromPresenter:vc];
+}
+
+- (void)bookDetails:(K93BookDetailsViewController *)vc didRequestDeleteBook:(K93Book *)book {
+    [self confirmDeleteForBook:book fromPresenter:vc dismissDetailsOnDelete:YES];
+}
+
+#pragma mark - Wi-Fi Transfer, OPDS, KoSync & Diagnostics Modals
+
+- (void)openWiFiTransferModal {
+    UINavigationController *nav =
+        [K93WiFiTransferViewController modalNavigationControllerWithServer:self.wifiServer
+                                                                 themeMode:self.currentTheme.mode
+                                                                  delegate:self];
+    [self presentViewController:nav animated:YES completion:nil];
+}
+
+- (void)wifiTransferViewController:(K93WiFiTransferViewController *)controller
+              serverDidChangeState:(K93WiFiServer *)server {
+    (void)controller;
+    self.wifiServer = server.isRunning ? server : nil;
+    self.wifiItem.title = server.isRunning ? @"Wi-Fi ON" : @"Wi-Fi";
+}
+
+- (void)wifiTransferViewController:(K93WiFiTransferViewController *)controller
+              didReceiveBookAtPath:(nullable NSString *)filePath {
+    (void)controller;
+    if (filePath.length > 0) {
+        [[K93LibraryManager sharedManager] refreshBookAtPath:filePath];
+    } else {
+        [[K93LibraryManager sharedManager] scanLibraryAsyncWithCompletion:nil];
     }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self reloadBooksFromDatabase];
+    });
+}
 
-    NSString *rootDir = [K93LibraryManager sharedManager].rootDirectory;
-    K93WiFiServer *srv = [[K93WiFiServer alloc] initWithRootDirectory:rootDir];
-    __weak typeof(self) weakSelf = self;
-    srv.onBooksChanged = ^(NSString * _Nullable affectedPath) {
-        if (affectedPath.length > 0) {
-            [[K93LibraryManager sharedManager] refreshBookAtPath:affectedPath];
-        } else {
-            [[K93LibraryManager sharedManager] scanLibraryAsyncWithCompletion:nil];
-        }
-        [weakSelf reloadBooksFromDatabase];
-    };
-
-    NSError *err = nil;
-    if (![srv startOnPort:8080 error:&err]) {
-        UIAlertController *fail =
-            [UIAlertController alertControllerWithTitle:@"Wi-Fi Server Error"
-                                                message:err.localizedDescription ?: @"Unable to bind port 8080"
-                                         preferredStyle:UIAlertControllerStyleAlert];
-        [fail addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
-        [self presentViewController:fail animated:YES completion:nil];
-        return;
-    }
-
-    self.wifiServer = srv;
-    self.wifiItem.title = @"Wi-Fi ON";
-
-    NSString *urlStr = [srv serverURLString];
-    UIAlertController *alert =
-        [UIAlertController alertControllerWithTitle:@"Wi-Fi Book Transfer Active"
-                                            message:[NSString stringWithFormat:@"Open this address in a browser on your computer or phone:\n\n%@", urlStr]
-                                     preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"OK (Keep Running)" style:UIAlertActionStyleDefault handler:nil]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"Stop Server" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
-        (void)a;
-        [weakSelf.wifiServer stop];
-        weakSelf.wifiServer = nil;
-        weakSelf.wifiItem.title = @"Wi-Fi";
-    }]];
-    [self presentViewController:alert animated:YES completion:nil];
+- (void)wifiTransferViewControllerDidDismiss:(K93WiFiTransferViewController *)controller
+                          serverStillRunning:(BOOL)stillRunning {
+    self.wifiServer = stillRunning ? controller.wifiServer : nil;
+    self.wifiItem.title = stillRunning ? @"Wi-Fi ON" : @"Wi-Fi";
 }
 
 - (void)openOPDSCatalogs {
-    K93OPDSViewController *opds = [[K93OPDSViewController alloc] initWithCatalogList];
+    K93OPDSViewController *opds = [[K93OPDSViewController alloc] initWithCatalogListForThemeMode:self.currentTheme.mode];
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:opds];
+    nav.modalPresentationStyle = UIModalPresentationFormSheet;
+    [self presentViewController:nav animated:YES completion:nil];
+}
+
+- (void)openDiagnosticsSheet {
+    K93DiagnosticsViewController *diag = [[K93DiagnosticsViewController alloc] initWithTheme:self.currentTheme];
+    __weak typeof(self) weakSelf = self;
+    diag.onCachesCleared = ^{
+        [weakSelf reloadBooksFromDatabase];
+    };
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:diag];
     nav.modalPresentationStyle = UIModalPresentationFormSheet;
     [self presentViewController:nav animated:YES completion:nil];
 }
@@ -563,9 +1440,12 @@ static NSString *k93_formatFileSize(int64_t bytes) {
 - (void)openKoSyncSettings {
     K93KoSyncClient *sync = [K93KoSyncClient sharedClient];
     NSString *tlsInfo = [K93HTTPClient tlsBackendDescription];
+    NSString *statusLine = sync.lastSyncStatusMessage.length > 0
+        ? [NSString stringWithFormat:@"\nLast status: %@", sync.lastSyncStatusMessage]
+        : @"";
     UIAlertController *alert =
         [UIAlertController alertControllerWithTitle:@"KOReader Sync (kosync)"
-                                            message:[NSString stringWithFormat:@"TLS: %@\nEnter your kosync server URL, username, and password.", tlsInfo]
+                                            message:[NSString stringWithFormat:@"TLS: %@%@\nEnter your kosync server URL, username, and password.", tlsInfo, statusLine]
                                      preferredStyle:UIAlertControllerStyleAlert];
     [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
         tf.placeholder = @"https://sync.koreader.rocks";
@@ -584,12 +1464,27 @@ static NSString *k93_formatFileSize(int64_t bytes) {
         tf.placeholder = sync.passwordMD5.length > 0 ? @"Password (unchanged if blank)" : @"Password";
         tf.secureTextEntry = YES;
     }];
+    __weak typeof(self) weakSelf = self;
     [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
     [alert addAction:[UIAlertAction actionWithTitle:@"Save" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
         (void)a;
         [sync configureServerURL:alert.textFields[0].text
                         username:alert.textFields[1].text
                    plainPassword:alert.textFields[2].text];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Save & Test" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        (void)a;
+        [sync configureServerURL:alert.textFields[0].text
+                        username:alert.textFields[1].text
+                   plainPassword:alert.textFields[2].text];
+        [sync testConnectionWithCompletion:^(BOOL reachable, NSString *statusMessage) {
+            UIAlertController *res =
+                [UIAlertController alertControllerWithTitle:(reachable ? @"KoSync Connected" : @"KoSync Test Failed")
+                                                    message:statusMessage ?: @""
+                                             preferredStyle:UIAlertControllerStyleAlert];
+            [res addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+            [weakSelf presentViewController:res animated:YES completion:nil];
+        }];
     }]];
     [self presentViewController:alert animated:YES completion:nil];
 }
@@ -611,38 +1506,69 @@ static NSString *k93_formatFileSize(int64_t bytes) {
 - (NSInteger)collectionView:(UICollectionView *)collectionView numberOfItemsInSection:(NSInteger)section {
     (void)collectionView;
     (void)section;
-    return (NSInteger)self.books.count;
+    return (NSInteger)self.filteredBooks.count;
+}
+
+- (CGSize)collectionView:(UICollectionView *)collectionView
+                  layout:(UICollectionViewLayout *)collectionViewLayout
+referenceSizeForHeaderInSection:(NSInteger)section {
+    (void)collectionViewLayout;
+    (void)section;
+    if (![self shouldShowContinueReadingHero]) {
+        return CGSizeZero;
+    }
+    return CGSizeMake(CGRectGetWidth(collectionView.bounds), 152.0);
+}
+
+- (UICollectionReusableView *)collectionView:(UICollectionView *)collectionView
+           viewForSupplementaryElementOfKind:(NSString *)kind
+                                 atIndexPath:(NSIndexPath *)indexPath {
+    K93ContinueReadingHeaderView *header =
+        [collectionView dequeueReusableSupplementaryViewOfKind:kind
+                                           withReuseIdentifier:@"ContinueReadingHeader"
+                                                  forIndexPath:indexPath];
+    if (self.continueReadingBook) {
+        K93Book *hero = self.continueReadingBook;
+        [header.heroView configureWithBook:hero theme:self.currentTheme];
+        __weak typeof(self) weakSelf = self;
+        __weak K93ContinueReadingHeaderView *weakHeader = header;
+        header.heroView.onResumeTapped = ^{
+            [weakSelf openBook:weakSelf.continueReadingBook];
+        };
+        [self loadCoverForBook:hero
+                    targetSize:CGSizeMake(160.0, 240.0)
+                      intoView:header.heroView.coverImageView
+                 pathValidator:^BOOL(NSString *path) {
+                     return [weakHeader.heroView.representedPath isEqualToString:path];
+                 }];
+    }
+    return header;
 }
 
 - (UICollectionViewCell *)collectionView:(UICollectionView *)collectionView
                   cellForItemAtIndexPath:(NSIndexPath *)indexPath {
     K93BookGridCell *cell = [collectionView dequeueReusableCellWithReuseIdentifier:@"BookGridCell"
                                                                       forIndexPath:indexPath];
-    K93Book *book = self.books[(NSUInteger)indexPath.item];
+    K93Book *book = self.filteredBooks[(NSUInteger)indexPath.item];
     cell.representedPath = book.filePath;
+    [cell applyTheme:self.currentTheme];
+
     cell.titleLabel.text = book.title.length > 0 ? book.title : book.fileName;
     cell.authorLabel.text = book.author.length > 0 ? book.author : k93_formatFileSize(book.fileSize);
     cell.formatPill.text = K93BookFormatBadgeTitle(book.format);
-    cell.formatPill.backgroundColor = k93_badgeColorForFormat(book.format);
+    cell.formatPill.backgroundColor = [[K93BookCoverGenerator badgeColorForFormat:book.format] colorWithAlphaComponent:0.94];
     cell.progressValue = book.progress;
+    cell.percentLabel.text = [NSString stringWithFormat:@"%.0f%%", book.progress * 100.0];
     cell.coverView.image = nil;
-    cell.fallbackCoverTitle.text = cell.titleLabel.text;
-    cell.fallbackCoverTitle.hidden = NO;
     [cell setNeedsLayout];
 
-    NSString *targetPath = book.filePath;
-    dispatch_async(self.coverQueue, ^{
-        UIImage *img = [[K93LibraryManager sharedManager] coverImageForBook:book
-                                                                 targetSize:CGSizeMake(180.0, 240.0)];
-        if (img) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if ([cell.representedPath isEqualToString:targetPath]) {
-                    cell.coverView.image = img;
-                    cell.fallbackCoverTitle.hidden = YES;
-                }
-            });
-        }
-    });
+    __weak K93BookGridCell *weakCell = cell;
+    [self loadCoverForBook:book
+                targetSize:CGSizeMake(240.0, 360.0)
+                  intoView:cell.coverView
+             pathValidator:^BOOL(NSString *path) {
+                 return [weakCell.representedPath isEqualToString:path];
+             }];
 
     return cell;
 }
@@ -653,17 +1579,19 @@ static NSString *k93_formatFileSize(int64_t bytes) {
     (void)collectionViewLayout;
     (void)indexPath;
     CGFloat w = CGRectGetWidth(collectionView.bounds);
-    NSInteger cols = (w >= 900.0) ? 5 : ((w >= 680.0) ? 4 : ((w >= 460.0) ? 3 : 2));
-    CGFloat pad = 16.0 * 2.0 + 14.0 * (cols - 1);
+    NSInteger cols = (w >= 920.0) ? 5 : ((w >= 680.0) ? 4 : ((w >= 460.0) ? 3 : 2));
+    CGFloat pad = 18.0 * 2.0 + 18.0 * (cols - 1);
     CGFloat cellW = floor((w - pad) / (CGFloat)cols);
-    CGFloat cellH = floor(cellW * 1.48);
-    return CGSizeMake(MAX(120.0, cellW), MAX(190.0, cellH));
+    cellW = MAX(118.0, cellW);
+    /* Exact 2:3 cover height + 64pt metadata & progress area */
+    CGFloat cellH = floor(cellW * 1.5) + 64.0;
+    return CGSizeMake(cellW, cellH);
 }
 
 - (void)collectionView:(UICollectionView *)collectionView didSelectItemAtIndexPath:(NSIndexPath *)indexPath {
     (void)collectionView;
-    if ((NSUInteger)indexPath.item < self.books.count) {
-        [self openBook:self.books[(NSUInteger)indexPath.item]];
+    if ((NSUInteger)indexPath.item < self.filteredBooks.count) {
+        [self openBook:self.filteredBooks[(NSUInteger)indexPath.item]];
     }
 }
 
@@ -672,45 +1600,42 @@ static NSString *k93_formatFileSize(int64_t bytes) {
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     (void)tableView;
     (void)section;
-    return (NSInteger)self.books.count;
+    return (NSInteger)self.filteredBooks.count;
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     K93BookListCell *cell = [tableView dequeueReusableCellWithIdentifier:@"BookListCell"
                                                             forIndexPath:indexPath];
-    K93Book *book = self.books[(NSUInteger)indexPath.row];
+    K93Book *book = self.filteredBooks[(NSUInteger)indexPath.row];
     cell.representedPath = book.filePath;
+    [cell applyTheme:self.currentTheme];
+
     cell.titleLabel.text = book.title.length > 0 ? book.title : book.fileName;
     cell.subtitleLabel.text = [NSString stringWithFormat:@"%@ · %@",
                                (book.author.length > 0 ? book.author : @"Unknown Author"),
                                k93_formatFileSize(book.fileSize)];
     cell.formatPill.text = K93BookFormatBadgeTitle(book.format);
-    cell.formatPill.backgroundColor = k93_badgeColorForFormat(book.format);
+    cell.formatPill.backgroundColor = [K93BookCoverGenerator badgeColorForFormat:book.format];
     cell.progressValue = book.progress;
     cell.progressLabel.text = [NSString stringWithFormat:@"%.0f%%", book.progress * 100.0];
     cell.thumbView.image = nil;
     [cell setNeedsLayout];
 
-    NSString *targetPath = book.filePath;
-    dispatch_async(self.coverQueue, ^{
-        UIImage *img = [[K93LibraryManager sharedManager] coverImageForBook:book
-                                                                 targetSize:CGSizeMake(88.0, 120.0)];
-        if (img) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if ([cell.representedPath isEqualToString:targetPath]) {
-                    cell.thumbView.image = img;
-                }
-            });
-        }
-    });
+    __weak K93BookListCell *weakCell = cell;
+    [self loadCoverForBook:book
+                targetSize:CGSizeMake(96.0, 144.0)
+                  intoView:cell.thumbView
+             pathValidator:^BOOL(NSString *path) {
+                 return [weakCell.representedPath isEqualToString:path];
+             }];
 
     return cell;
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    if ((NSUInteger)indexPath.row < self.books.count) {
-        [self openBook:self.books[(NSUInteger)indexPath.row]];
+    if ((NSUInteger)indexPath.row < self.filteredBooks.count) {
+        [self openBook:self.filteredBooks[(NSUInteger)indexPath.row]];
     }
 }
 
@@ -724,10 +1649,9 @@ static NSString *k93_formatFileSize(int64_t bytes) {
 commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
  forRowAtIndexPath:(NSIndexPath *)indexPath {
     (void)tableView;
-    if (editingStyle == UITableViewCellEditingStyleDelete && (NSUInteger)indexPath.row < self.books.count) {
-        K93Book *book = self.books[(NSUInteger)indexPath.row];
-        [[K93LibraryManager sharedManager] deleteBook:book error:nil];
-        [self reloadBooksFromDatabase];
+    if (editingStyle == UITableViewCellEditingStyleDelete && (NSUInteger)indexPath.row < self.filteredBooks.count) {
+        K93Book *book = self.filteredBooks[(NSUInteger)indexPath.row];
+        [self confirmDeleteForBook:book fromPresenter:self dismissDetailsOnDelete:NO];
     }
 }
 

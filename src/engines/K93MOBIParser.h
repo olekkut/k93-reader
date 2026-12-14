@@ -11,6 +11,7 @@
 @interface K93MOBIParser : NSObject
 
 + (K93TextDocument *)parseMOBIAtPath:(NSString *)filePath error:(NSError **)error;
++ (K93TextDocument *)parseMOBIAtPath:(NSString *)filePath targetChapter:(NSInteger)targetChapter error:(NSError **)error;
 
 /*
  * Fast header + EXTH + cover-only extraction for library indexing (does not decompress text).

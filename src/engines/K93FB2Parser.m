@@ -1329,4 +1329,641 @@ static void K93FB2ParseDescriptionUTF8(const char *xml, size_t len,
     return doc;
 }
 
+#pragma mark - Fast Lazy FB2 Parser (v0.3.0)
+
+static const char *K93FB2FindTagByteCI(const char *buf, size_t len, size_t from, const char *needle) {
+    size_t nlen = strlen(needle);
+    if (from + nlen > len) return NULL;
+    for (size_t i = from; i + nlen <= len; i++) {
+        if (buf[i] != '<') continue;
+        if (K93FB2StrCaseEqN(buf + i, needle, nlen)) {
+            return buf + i;
+        }
+    }
+    return NULL;
+}
+
+static BOOL K93FB2SliceHasContentTag(const char *buf, size_t len) {
+    for (size_t i = 0; i + 2 < len; i++) {
+        if (buf[i] != '<') continue;
+        char c1 = (char)tolower((unsigned char)buf[i + 1]);
+        char c2 = (char)tolower((unsigned char)buf[i + 2]);
+        if ((c1 == 'p' && (c2 == '>' || c2 == ' ' || c2 == '\t' || c2 == '\n' || c2 == '\r')) ||
+            (c1 == 'v' && (c2 == '>' || c2 == ' ')) ||
+            (c1 == 'i' && c2 == 'm') ||
+            (c1 == 't' && c2 == 'i') ||
+            (c1 == 's' && c2 == 'u')) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static void K93FB2AppendByteSliceSubsplit(const char *buf,
+                                          size_t start,
+                                          size_t end,
+                                          NSInteger level,
+                                          NSMutableArray<NSValue *> *ranges,
+                                          NSMutableArray<NSNumber *> *levels) {
+    if (start >= end || !K93FB2SliceHasContentTag(buf + start, end - start)) return;
+    const size_t kMaxBytes = 20 * 1024;
+    while (start < end) {
+        while (start < end && ((unsigned char)buf[start] <= 0x20u)) start++;
+        if (start >= end) break;
+        size_t rem = end - start;
+        if (rem <= kMaxBytes) {
+            [ranges addObject:[NSValue valueWithRange:NSMakeRange(start, rem)]];
+            [levels addObject:@(level)];
+            break;
+        }
+        size_t target = start + kMaxBytes;
+        size_t splitAt = target;
+        size_t searchEnd = MIN(end, target + 8192);
+        const char *pClose = K93FB2FindTagByteCI(buf, searchEnd, target, "</p>");
+        if (pClose) {
+            splitAt = (size_t)(pClose - buf) + 4;
+        } else {
+            const char *stClose = K93FB2FindTagByteCI(buf, searchEnd, target, "</stanza>");
+            if (stClose) {
+                splitAt = (size_t)(stClose - buf) + 9;
+            } else {
+                const char *gt = (const char *)memchr(buf + target, '>', searchEnd - target);
+                if (gt) splitAt = (size_t)(gt - buf) + 1;
+            }
+        }
+        while (splitAt < end && (((unsigned char)buf[splitAt]) & 0xC0u) == 0x80u) {
+            splitAt++;
+        }
+        if (splitAt <= start) splitAt = MIN(end, start + kMaxBytes);
+        [ranges addObject:[NSValue valueWithRange:NSMakeRange(start, splitAt - start)]];
+        [levels addObject:@(level)];
+        start = splitAt;
+    }
+}
+
+static NSString *K93FB2PeekSliceTitle(const char *buf,
+                                      NSRange range,
+                                      int codepage,
+                                      NSString *declaredCharset,
+                                      NSInteger chapterNum,
+                                      NSString *docTitle) {
+    if (range.length == 0) return [NSString stringWithFormat:@"Chapter %ld", (long)chapterNum];
+    const char *p = buf + range.location;
+    size_t probe = MIN(range.length, (size_t)2048);
+
+    const char *tOpen = K93FB2FindTagByteCI(p, probe, 0, "<title");
+    if (tOpen) {
+        size_t off = (size_t)(tOpen - p);
+        const char *gt = (const char *)memchr(tOpen, '>', probe - off);
+        if (gt) {
+            size_t contentStart = (size_t)(gt - p) + 1;
+            const char *tClose = K93FB2FindTagByteCI(p, probe, contentStart, "</title>");
+            if (tClose && (size_t)(tClose - p) > contentStart) {
+                size_t contentLen = (size_t)(tClose - p) - contentStart;
+                if (contentLen > 512) contentLen = 512;
+                char clean[520];
+                size_t outLen = 0;
+                BOOL inTag = NO;
+                BOOL lastWs = YES;
+                for (size_t i = 0; i < contentLen && outLen + 1 < sizeof(clean); i++) {
+                    char c = p[contentStart + i];
+                    if (c == '<') {
+                        inTag = YES;
+                        if (!lastWs && outLen > 0) {
+                            clean[outLen++] = ' ';
+                            lastWs = YES;
+                        }
+                        continue;
+                    }
+                    if (c == '>') { inTag = NO; continue; }
+                    if (!inTag) {
+                        if (c == '\r' || c == '\n' || c == '\t' || c == ' ') {
+                            if (!lastWs && outLen > 0) {
+                                clean[outLen++] = ' ';
+                                lastWs = YES;
+                            }
+                        } else {
+                            clean[outLen++] = c;
+                            lastWs = NO;
+                        }
+                    }
+                }
+                while (outLen > 0 && clean[outLen - 1] == ' ') outLen--;
+                if (outLen > 0) {
+                    NSData *slice = [NSData dataWithBytesNoCopy:clean length:outLen freeWhenDone:NO];
+                    NSString *decoded = (declaredCharset.length > 0)
+                        ? [K93TextEncoding decodeData:slice declaredCharset:declaredCharset]
+                        : [K93TextEncoding decodeBytes:(const uint8_t *)clean length:outLen codepage:codepage];
+                    NSData *u8 = [decoded dataUsingEncoding:NSUTF8StringEncoding];
+                    if (u8.length > 0) {
+                        decoded = K93FB2DecodeEntities((const char *)u8.bytes, u8.length);
+                    }
+                    decoded = [decoded stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                    if (decoded.length > 0 && decoded.length <= 140) {
+                        return decoded;
+                    }
+                }
+            }
+        }
+    }
+    if (chapterNum == 1 && docTitle.length > 0) return docTitle;
+    return [NSString stringWithFormat:@"Chapter %ld", (long)chapterNum];
+}
+
+static NSArray<K93TextBlock *> *K93FB2ParseSliceToBlocks(NSData *xmlNoBinaries,
+                                                         NSRange range,
+                                                         int codepage,
+                                                         NSString *declaredCharset,
+                                                         NSInteger sectionLevel) {
+    if (xmlNoBinaries == nil || range.location >= xmlNoBinaries.length || range.length == 0) return @[];
+    NSUInteger clampedLen = MIN(range.length, xmlNoBinaries.length - range.location);
+    const uint8_t *bytes = (const uint8_t *)xmlNoBinaries.bytes + range.location;
+
+    NSData *sliceData = [NSData dataWithBytesNoCopy:(void *)bytes length:clampedLen freeWhenDone:NO];
+    NSString *decodedStr = (declaredCharset.length > 0)
+        ? [K93TextEncoding decodeData:sliceData declaredCharset:declaredCharset]
+        : [K93TextEncoding decodeBytes:bytes length:clampedLen codepage:codepage];
+    NSData *utf8 = [decodedStr dataUsingEncoding:NSUTF8StringEncoding];
+    if (utf8.length == 0) return @[];
+
+    NSMutableArray<K93TextBlock *> *blocks = [NSMutableArray array];
+    __block NSInteger titleDepth = 0;
+    __block NSInteger epigraphDepth = 0;
+    __block NSInteger citeDepth = 0;
+    __block NSInteger poemDepth = 0;
+    __block NSInteger stanzaDepth = 0;
+    __block BOOL inP = NO;
+    __block BOOL inV = NO;
+    __block BOOL inSubtitle = NO;
+    __block BOOL inTextAuthor = NO;
+    __block NSInteger strongDepth = 0;
+    __block NSInteger emDepth = 0;
+    __block NSInteger codeDepth = 0;
+    __block NSInteger linkDepth = 0;
+    __block NSString *curLinkHref = nil;
+
+    NSMutableString *curText = [NSMutableString string];
+    NSMutableArray<K93InlineSpan *> *curSpans = [NSMutableArray array];
+    NSMutableArray<NSString *> *titleLines = [NSMutableArray array];
+    NSMutableString *stanzaText = [NSMutableString string];
+    NSMutableArray<K93InlineSpan *> *stanzaSpans = [NSMutableArray array];
+
+    void (^appendBlock)(K93TextBlock *) = ^(K93TextBlock *blk) {
+        if (!blk) return;
+        if (blk.type == K93TextBlockHorizontalRule) {
+            if (blocks.count == 0 || blocks.lastObject.type == K93TextBlockHorizontalRule) return;
+        }
+        [blocks addObject:blk];
+    };
+
+    K93FB2ScanXML((const char *)utf8.bytes, utf8.length,
+    ^(const char *tag, const char *rawTag, size_t rawLen, BOOL isClosing, BOOL isSelfClosing) {
+        if (strcmp(tag, "title") == 0) {
+            if (!isClosing && !isSelfClosing) {
+                titleDepth++;
+                [titleLines removeAllObjects];
+            } else if (isClosing && titleDepth > 0) {
+                titleDepth--;
+                if (titleDepth == 0 && titleLines.count > 0) {
+                    K93TextBlock *blk = [[K93TextBlock alloc] init];
+                    blk.type = (poemDepth > 0) ? K93TextBlockHeading3
+                             : (sectionLevel <= 0 ? K93TextBlockHeading1
+                             : (sectionLevel == 1 ? K93TextBlockHeading2 : K93TextBlockHeading3));
+                    blk.text = [titleLines componentsJoinedByString:@"\n"];
+                    appendBlock(blk);
+                    [titleLines removeAllObjects];
+                }
+            }
+            return;
+        }
+        if (strcmp(tag, "epigraph") == 0) {
+            if (!isClosing && !isSelfClosing) epigraphDepth++;
+            else if (isClosing && epigraphDepth > 0) epigraphDepth--;
+            return;
+        }
+        if (strcmp(tag, "cite") == 0) {
+            if (!isClosing && !isSelfClosing) citeDepth++;
+            else if (isClosing && citeDepth > 0) citeDepth--;
+            return;
+        }
+        if (strcmp(tag, "poem") == 0) {
+            if (!isClosing && !isSelfClosing) poemDepth++;
+            else if (isClosing && poemDepth > 0) poemDepth--;
+            return;
+        }
+        if (strcmp(tag, "stanza") == 0) {
+            if (!isClosing && !isSelfClosing) {
+                stanzaDepth++;
+                [stanzaText setString:@""];
+                [stanzaSpans removeAllObjects];
+            } else if (isClosing && stanzaDepth > 0) {
+                stanzaDepth--;
+                if (stanzaText.length > 0) {
+                    K93TextBlock *blk = [[K93TextBlock alloc] init];
+                    blk.type = K93TextBlockBlockquote;
+                    blk.text = [stanzaText copy];
+                    blk.spans = [stanzaSpans copy];
+                    appendBlock(blk);
+                    [stanzaText setString:@""];
+                    [stanzaSpans removeAllObjects];
+                }
+            }
+            return;
+        }
+        if (strcmp(tag, "empty-line") == 0) {
+            if (!isClosing && titleDepth == 0) {
+                K93TextBlock *hr = [[K93TextBlock alloc] init];
+                hr.type = K93TextBlockHorizontalRule;
+                hr.text = @"";
+                appendBlock(hr);
+            }
+            return;
+        }
+        if (strcmp(tag, "image") == 0 && !isClosing) {
+            NSString *href = K93FB2FindHrefAttr(rawTag, rawLen);
+            NSString *imgId = K93FB2CleanRefId(href);
+            if (imgId.length > 0) {
+                if (inP && curText.length > 0) {
+                    NSString *t = K93FB2TrimTrailingSpaces(curText, curSpans);
+                    if (t.length > 0) {
+                        K93TextBlock *pblk = [[K93TextBlock alloc] init];
+                        pblk.type = (epigraphDepth > 0 || citeDepth > 0) ? K93TextBlockBlockquote : K93TextBlockParagraph;
+                        pblk.text = t;
+                        pblk.spans = [curSpans copy];
+                        appendBlock(pblk);
+                    }
+                    [curText setString:@""];
+                    [curSpans removeAllObjects];
+                }
+                K93TextBlock *imgBlk = [[K93TextBlock alloc] init];
+                imgBlk.type = K93TextBlockImage;
+                imgBlk.imageHref = imgId;
+                imgBlk.imageAlt = K93FB2Attr(rawTag, rawLen, "alt") ?: @"";
+                appendBlock(imgBlk);
+            }
+            return;
+        }
+        if (strcmp(tag, "subtitle") == 0) {
+            if (!isClosing && !isSelfClosing) {
+                inSubtitle = YES;
+                [curText setString:@""];
+                [curSpans removeAllObjects];
+            } else if (isClosing && inSubtitle) {
+                inSubtitle = NO;
+                NSString *t = K93FB2TrimTrailingSpaces(curText, curSpans);
+                if (t.length > 0) {
+                    K93TextBlock *blk = [[K93TextBlock alloc] init];
+                    blk.type = (sectionLevel <= 0) ? K93TextBlockHeading2 : K93TextBlockHeading3;
+                    blk.text = t;
+                    blk.spans = [curSpans copy];
+                    appendBlock(blk);
+                }
+                [curText setString:@""];
+                [curSpans removeAllObjects];
+            }
+            return;
+        }
+        if (strcmp(tag, "text-author") == 0) {
+            if (!isClosing && !isSelfClosing) {
+                inTextAuthor = YES;
+                [curText setString:@""];
+                [curSpans removeAllObjects];
+            } else if (isClosing && inTextAuthor) {
+                inTextAuthor = NO;
+                NSString *t = K93FB2TrimTrailingSpaces(curText, curSpans);
+                if (t.length > 0) {
+                    K93TextBlock *blk = [[K93TextBlock alloc] init];
+                    blk.type = K93TextBlockBlockquote;
+                    blk.text = t;
+                    if (curSpans.count == 0) {
+                        K93InlineSpan *it = [[K93InlineSpan alloc] init];
+                        it.range = NSMakeRange(0, t.length);
+                        it.style = K93InlineStyleItalic;
+                        blk.spans = @[ it ];
+                    } else {
+                        blk.spans = [curSpans copy];
+                    }
+                    appendBlock(blk);
+                }
+                [curText setString:@""];
+                [curSpans removeAllObjects];
+            }
+            return;
+        }
+        if (strcmp(tag, "v") == 0) {
+            if (!isClosing && !isSelfClosing) {
+                inV = YES;
+                [curText setString:@""];
+                [curSpans removeAllObjects];
+            } else if (isClosing && inV) {
+                inV = NO;
+                NSString *t = K93FB2TrimTrailingSpaces(curText, curSpans);
+                if (t.length > 0) {
+                    if (stanzaDepth > 0) {
+                        if (stanzaText.length > 0) [stanzaText appendString:@"\n"];
+                        NSUInteger offset = stanzaText.length;
+                        [stanzaText appendString:t];
+                        for (K93InlineSpan *sp in curSpans) {
+                            K93InlineSpan *shifted = [[K93InlineSpan alloc] init];
+                            shifted.range = NSMakeRange(offset + sp.range.location, sp.range.length);
+                            shifted.style = sp.style;
+                            shifted.linkHref = sp.linkHref;
+                            [stanzaSpans addObject:shifted];
+                        }
+                    } else {
+                        K93TextBlock *blk = [[K93TextBlock alloc] init];
+                        blk.type = K93TextBlockBlockquote;
+                        blk.text = t;
+                        blk.spans = [curSpans copy];
+                        appendBlock(blk);
+                    }
+                }
+                [curText setString:@""];
+                [curSpans removeAllObjects];
+            }
+            return;
+        }
+        if (strcmp(tag, "p") == 0) {
+            if (!isClosing && !isSelfClosing) {
+                inP = YES;
+                [curText setString:@""];
+                [curSpans removeAllObjects];
+            } else if (isClosing && inP) {
+                inP = NO;
+                NSString *t = K93FB2TrimTrailingSpaces(curText, curSpans);
+                if (t.length > 0) {
+                    if (titleDepth > 0) {
+                        [titleLines addObject:t];
+                    } else {
+                        K93TextBlock *blk = [[K93TextBlock alloc] init];
+                        blk.type = (epigraphDepth > 0 || citeDepth > 0) ? K93TextBlockBlockquote : K93TextBlockParagraph;
+                        blk.text = t;
+                        blk.spans = [curSpans copy];
+                        appendBlock(blk);
+                    }
+                }
+                [curText setString:@""];
+                [curSpans removeAllObjects];
+            }
+            return;
+        }
+        if (strcmp(tag, "strong") == 0) {
+            if (!isClosing && !isSelfClosing) strongDepth++;
+            else if (isClosing && strongDepth > 0) strongDepth--;
+        } else if (strcmp(tag, "emphasis") == 0) {
+            if (!isClosing && !isSelfClosing) emDepth++;
+            else if (isClosing && emDepth > 0) emDepth--;
+        } else if (strcmp(tag, "code") == 0) {
+            if (!isClosing && !isSelfClosing) codeDepth++;
+            else if (isClosing && codeDepth > 0) codeDepth--;
+        } else if (strcmp(tag, "a") == 0) {
+            if (!isClosing && !isSelfClosing) {
+                linkDepth++;
+                curLinkHref = K93FB2FindHrefAttr(rawTag, rawLen);
+            } else if (isClosing && linkDepth > 0) {
+                linkDepth--;
+                if (linkDepth == 0) curLinkHref = nil;
+            }
+        }
+    },
+    ^(const char *text, size_t tlen) {
+        if (!(inP || inV || inSubtitle || inTextAuthor)) return;
+        NSString *dec = K93FB2DecodeEntities(text, tlen);
+        K93InlineStyleMask mask = K93InlineStyleNone;
+        if (strongDepth > 0) mask |= K93InlineStyleBold;
+        if (emDepth > 0) mask |= K93InlineStyleItalic;
+        if (codeDepth > 0) mask |= K93InlineStyleCode;
+        if (linkDepth > 0) mask |= K93InlineStyleUnderline;
+        K93FB2AppendInlineText(curText, curSpans, dec, mask, (linkDepth > 0 ? curLinkHref : nil));
+    });
+
+    return blocks;
+}
+
++ (K93TextDocument *)parseFB2AtPath:(NSString *)filePath targetChapter:(NSInteger)targetChapter error:(NSError **)error {
+    BOOL isZip = NO;
+    NSData *rawData = K93FB2LoadRawData(filePath, &isZip, error);
+    if (rawData.length == 0) {
+        if (error && *error == nil) {
+            *error = [NSError errorWithDomain:kK93FB2ErrorDomain code:6
+                                     userInfo:@{ NSLocalizedDescriptionKey: @"FB2 file is empty or unreadable." }];
+        }
+        return nil;
+    }
+
+    int detectedCP = k93_detect_codepage((const uint8_t *)rawData.bytes, MIN(rawData.length, (size_t)65536));
+    BOOL isUTF16 = (detectedCP == K93CodepageUTF16LE || detectedCP == K93CodepageUTF16BE);
+    NSData *workingRaw = rawData;
+    if (isUTF16) {
+        NSString *u = [K93TextEncoding decodeData:rawData];
+        workingRaw = [u dataUsingEncoding:NSUTF8StringEncoding] ?: rawData;
+        detectedCP = K93CodepageUTF8;
+    }
+
+    char declaredCS[64];
+    NSString *declaredCharset = nil;
+    if (k93_extract_declared_charset((const uint8_t *)workingRaw.bytes, MIN(workingRaw.length, (size_t)4096),
+                                     declaredCS, sizeof(declaredCS))) {
+        declaredCharset = [NSString stringWithUTF8String:declaredCS];
+    }
+
+    /* Index <binary> ranges ONLY (skip eager base64 decoding for instant cold open!) */
+    NSMutableDictionary<NSString *, K93FB2BinaryRange *> *binaryRanges = [NSMutableDictionary dictionary];
+    NSData *xmlNoBinaries = K93FB2StripAndIndexBinaries(workingRaw, binaryRanges, nil, 0);
+    if (xmlNoBinaries.length == 0) {
+        if (error) {
+            *error = [NSError errorWithDomain:kK93FB2ErrorDomain code:7
+                                     userInfo:@{ NSLocalizedDescriptionKey: @"FB2 XML content is empty." }];
+        }
+        return nil;
+    }
+
+    const char *buf = (const char *)xmlNoBinaries.bytes;
+    size_t len = xmlNoBinaries.length;
+
+    /* 1. Extract metadata from <description> slice only (< 64 KB) */
+    size_t descEnd = MIN(len, (size_t)65536);
+    const char *descClose = K93FB2FindTagByteCI(buf, len, 0, "</description>");
+    if (descClose) {
+        descEnd = (size_t)(descClose - buf) + 14;
+    }
+    NSData *descSlice = [NSData dataWithBytesNoCopy:(void *)buf length:descEnd freeWhenDone:NO];
+    NSString *descStr = (declaredCharset.length > 0)
+        ? [K93TextEncoding decodeData:descSlice declaredCharset:declaredCharset]
+        : [K93TextEncoding decodeBytes:(const uint8_t *)buf length:descEnd codepage:detectedCP];
+    NSData *descUTF8 = [descStr dataUsingEncoding:NSUTF8StringEncoding];
+    NSString *metaTitle = nil, *metaAuthor = nil, *metaLang = nil, *coverId = nil;
+    if (descUTF8.length > 0) {
+        K93FB2ParseDescriptionUTF8((const char *)descUTF8.bytes, descUTF8.length, &metaTitle, &metaAuthor, &metaLang, &coverId);
+    }
+
+    NSString *fallbackTitle = filePath.lastPathComponent;
+    if ([fallbackTitle.lowercaseString hasSuffix:@".fb2.zip"]) {
+        fallbackTitle = [fallbackTitle substringToIndex:fallbackTitle.length - 8];
+    } else {
+        fallbackTitle = [fallbackTitle stringByDeletingPathExtension];
+    }
+    fallbackTitle = [fallbackTitle stringByReplacingOccurrencesOfString:@"_" withString:@" "];
+
+    K93TextDocument *doc = [[K93TextDocument alloc] init];
+    doc.filePath = filePath;
+    doc.title = (metaTitle.length > 0) ? metaTitle : (fallbackTitle.length > 0 ? fallbackTitle : @"FB2 Book");
+    doc.author = metaAuthor ?: @"";
+    doc.language = metaLang ?: @"";
+    doc.coverImageHref = coverId;
+    /* Skip base64-decoding cover image during lazy reader open (K93LibraryManager handles thumbnails). */
+
+    if (binaryRanges.count > 0) {
+        NSDictionary<NSString *, K93FB2BinaryRange *> *rangesCopy = [binaryRanges copy];
+        NSString *pathCopy = [filePath copy];
+        BOOL zipCopy = isZip;
+        BOOL utf16Copy = isUTF16;
+        NSCache *imgCache = [[NSCache alloc] init];
+        imgCache.countLimit = 12;
+        imgCache.totalCostLimit = 6 * 1024 * 1024;
+
+        doc.resourceLoader = ^NSData *(NSString *href) {
+            NSString *key = K93FB2CleanRefId(href);
+            if (key.length == 0) return nil;
+            NSString *lkey = key.lowercaseString;
+            NSData *cached = [imgCache objectForKey:lkey];
+            if (cached != nil) return cached;
+
+            K93FB2BinaryRange *rng = rangesCopy[key] ?: rangesCopy[lkey];
+            if (rng == nil) return nil;
+            NSData *decoded = nil;
+            if (!zipCopy && !utf16Copy) {
+                decoded = K93FB2DecodeBinaryFromFile(pathCopy, rng);
+            } else {
+                BOOL tmpZip = NO;
+                NSData *reloaded = K93FB2LoadRawData(pathCopy, &tmpZip, NULL);
+                if (utf16Copy && reloaded.length > 0) {
+                    NSString *u = [K93TextEncoding decodeData:reloaded];
+                    reloaded = [u dataUsingEncoding:NSUTF8StringEncoding];
+                }
+                decoded = K93FB2DecodeBinaryFromData(reloaded, rng);
+            }
+            if (decoded.length > 0) {
+                [imgCache setObject:decoded forKey:lkey cost:decoded.length];
+            }
+            return decoded;
+        };
+    }
+
+    /* 2. Fast pure-C byte-level scan of <body> sections to create lazy chapter byte ranges */
+    NSMutableArray<NSValue *> *sliceRanges = [NSMutableArray array];
+    NSMutableArray<NSNumber *> *sliceLevels = [NSMutableArray array];
+
+    size_t pos = descClose ? (size_t)(descClose - buf) + 14 : 0;
+    while (pos < len) {
+        const char *bodyOpen = K93FB2FindTagByteCI(buf, len, pos, "<body");
+        if (!bodyOpen) break;
+        const char *bodyGt = (const char *)memchr(bodyOpen, '>', len - (size_t)(bodyOpen - buf));
+        if (!bodyGt) break;
+        size_t bodyStart = (size_t)(bodyGt - buf) + 1;
+        const char *bodyClose = K93FB2FindTagByteCI(buf, len, bodyStart, "</body>");
+        size_t bodyEnd = bodyClose ? (size_t)(bodyClose - buf) : len;
+
+        /* Scan <section> / </section> boundaries inside this <body> */
+        size_t p = bodyStart;
+        size_t chunkStart = bodyStart;
+        NSInteger depth = 0;
+        NSInteger chunkLevel = 0;
+
+        while (p < bodyEnd) {
+            const char *lt = (const char *)memchr(buf + p, '<', bodyEnd - p);
+            if (!lt) break;
+            size_t tagPos = (size_t)(lt - buf);
+            if (tagPos + 8 <= bodyEnd && K93FB2StrCaseEqN(lt, "<section", 8)) {
+                char next = (tagPos + 8 < bodyEnd) ? lt[8] : '>';
+                if (next == '>' || next == ' ' || next == '\t' || next == '\r' || next == '\n') {
+                    if (tagPos > chunkStart + 32) {
+                        K93FB2AppendByteSliceSubsplit(buf, chunkStart, tagPos, chunkLevel, sliceRanges, sliceLevels);
+                    }
+                    const char *gt = (const char *)memchr(lt, '>', bodyEnd - tagPos);
+                    depth++;
+                    chunkLevel = MAX(0, depth - 1);
+                    chunkStart = gt ? (size_t)(gt - buf) + 1 : (tagPos + 8);
+                    p = chunkStart;
+                    continue;
+                }
+            } else if (tagPos + 10 <= bodyEnd && K93FB2StrCaseEqN(lt, "</section>", 10)) {
+                if (tagPos > chunkStart + 16) {
+                    K93FB2AppendByteSliceSubsplit(buf, chunkStart, tagPos, chunkLevel, sliceRanges, sliceLevels);
+                }
+                if (depth > 0) depth--;
+                chunkLevel = MAX(0, depth - 1);
+                chunkStart = tagPos + 10;
+                p = chunkStart;
+                continue;
+            }
+            p = tagPos + 1;
+        }
+        if (bodyEnd > chunkStart + 16) {
+            K93FB2AppendByteSliceSubsplit(buf, chunkStart, bodyEnd, chunkLevel, sliceRanges, sliceLevels);
+        }
+
+        pos = bodyClose ? (bodyEnd + 7) : len;
+    }
+
+    if (sliceRanges.count == 0) {
+        [sliceRanges addObject:[NSValue valueWithRange:NSMakeRange(0, len)]];
+        [sliceLevels addObject:@(0)];
+    }
+
+    NSInteger clampedTarget = MAX(0, MIN(targetChapter, (NSInteger)sliceRanges.count - 1));
+    NSMutableArray<K93TextChapter *> *chapters = [NSMutableArray arrayWithCapacity:sliceRanges.count];
+    NSMutableArray<K93TOCItem *> *toc = [NSMutableArray arrayWithCapacity:sliceRanges.count];
+
+    for (NSUInteger i = 0; i < sliceRanges.count; i++) {
+        NSRange rng = sliceRanges[i].rangeValue;
+        NSInteger lvl = sliceLevels[i].integerValue;
+        K93TextChapter *ch = [[K93TextChapter alloc] init];
+        ch.index = (NSInteger)i;
+        ch.href = [NSString stringWithFormat:@"fb2-sec-%lu", (unsigned long)i];
+        ch.title = K93FB2PeekSliceTitle(buf, rng, detectedCP, declaredCharset, (NSInteger)i + 1, doc.title);
+        ch.estimatedCharCount = MAX((NSUInteger)128, rng.length / 2);
+
+        if ((NSInteger)i == clampedTarget) {
+            @autoreleasepool {
+                ch.blocks = K93FB2ParseSliceToBlocks(xmlNoBinaries, rng, detectedCP, declaredCharset, lvl);
+                ch.isLoaded = YES;
+            }
+        } else {
+            ch.blocks = @[];
+            ch.isLoaded = NO;
+        }
+        [chapters addObject:ch];
+
+        K93TOCItem *item = [[K93TOCItem alloc] init];
+        item.title = ch.title;
+        item.href = ch.href;
+        item.chapterIndex = ch.index;
+        item.pageIndex = -1;
+        item.level = lvl;
+        [toc addObject:item];
+    }
+
+    doc.chapters = chapters;
+    doc.tableOfContents = toc;
+
+    NSArray<NSValue *> *rangesCopy = [sliceRanges copy];
+    NSArray<NSNumber *> *levelsCopy = [sliceLevels copy];
+    NSString *charsetCopy = [declaredCharset copy];
+    int cpCopy = detectedCP;
+
+    doc.chapterLoader = ^NSArray<K93TextBlock *> *(NSInteger chIdx) {
+        if (chIdx < 0 || (NSUInteger)chIdx >= rangesCopy.count) return @[];
+        @autoreleasepool {
+            return K93FB2ParseSliceToBlocks(xmlNoBinaries,
+                                            rangesCopy[(NSUInteger)chIdx].rangeValue,
+                                            cpCopy,
+                                            charsetCopy,
+                                            levelsCopy[(NSUInteger)chIdx].integerValue);
+        }
+    };
+
+    return doc;
+}
+
 @end

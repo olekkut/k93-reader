@@ -40,10 +40,27 @@ FOUNDATION_EXPORT NSString *const K93DefaultLibraryDirectory;
 /* Deletes book file from disk, removes cached cover JPEG, and deletes SQLite row. */
 - (BOOL)deleteBook:(K93Book *)book error:(NSError **)error;
 
+/* Renames display title in SQLite and posts K93LibraryDidChangeNotification. */
+- (BOOL)renameBook:(K93Book *)book toTitle:(NSString *)newTitle;
+
+/* Resets reading progress (page/chapter/offset/progress/lastOpened) in SQLite. */
+- (BOOL)resetProgressForBook:(K93Book *)book;
+
 /* Returns cached or freshly extracted cover thumbnail (bounded memory & disk JPEG cache). */
 - (UIImage *)coverImageForBook:(K93Book *)book targetSize:(CGSize)targetSize;
 
+/* Non-blocking async cover fetch: serves NSCache hit immediately, else loads disk/extracts on background queue. */
+- (void)coverImageForBook:(K93Book *)book
+               targetSize:(CGSize)targetSize
+               completion:(void (^)(UIImage *image))completion;
+
 /* Flushes in-memory cover NSCache on UIApplicationDidReceiveMemoryWarningNotification. */
 - (void)clearMemoryCache;
+
+/* Clears in-memory cover NSCache, disk cover JPEGs, and SQLite v2 chapter_cache. */
+- (void)clearAllCaches;
+
+/* Returns current library size, cover disk cache bytes/count, and chapter cache entry count. */
+- (K93CacheStats *)cacheStats;
 
 @end

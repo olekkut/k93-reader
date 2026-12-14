@@ -831,6 +831,15 @@ k93_mobi_error_t k93_mobi_decompress_text(const uint8_t *file_data,
                                           const k93_mobi_info_t *info,
                                           uint8_t **out_text,
                                           size_t *out_len) {
+    return k93_mobi_decompress_text_prefix(file_data, file_len, info, 0U, out_text, out_len);
+}
+
+k93_mobi_error_t k93_mobi_decompress_text_prefix(const uint8_t *file_data,
+                                                 size_t file_len,
+                                                 const k93_mobi_info_t *info,
+                                                 uint32_t max_records,
+                                                 uint8_t **out_text,
+                                                 size_t *out_len) {
     if (!file_data || !info || !out_text || !out_len) {
         return K93_MOBI_ERR_CORRUPT;
     }
@@ -852,6 +861,9 @@ k93_mobi_error_t k93_mobi_decompress_text(const uint8_t *file_data,
     if (rec_cnt > (uint32_t)(info->num_records - 1U)) {
         rec_cnt = (uint32_t)(info->num_records - 1U);
     }
+    if (max_records > 0U && rec_cnt > max_records) {
+        rec_cnt = max_records;
+    }
 
     k93_huffcdic_t hc;
     int use_huff = (info->compression == K93_MOBI_COMP_HUFFCDIC);
@@ -866,9 +878,11 @@ k93_mobi_error_t k93_mobi_decompress_text(const uint8_t *file_data,
     memset(&bb, 0, sizeof(bb));
     bb.limit = K93_MOBI_MAX_DECOMP_BYTES;
 
-    size_t init_cap = (size_t)info->text_length;
+    size_t init_cap = (max_records > 0U)
+        ? ((size_t)rec_cnt * (size_t)(info->record_size > 0 ? info->record_size : 4096U))
+        : (size_t)info->text_length;
     if (init_cap == 0U) {
-        init_cap = (size_t)rec_cnt * (size_t)info->record_size;
+        init_cap = (size_t)rec_cnt * (size_t)(info->record_size > 0 ? info->record_size : 4096U);
     }
     if (init_cap > K93_MOBI_MAX_DECOMP_BYTES) {
         init_cap = K93_MOBI_MAX_DECOMP_BYTES;

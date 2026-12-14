@@ -861,6 +861,193 @@ static void K93BuildChaptersAndTOC(NSArray<K93TextBlock *> *blocks,
     return doc;
 }
 
+static const uint8_t *K93HTMLFindByteCI(const uint8_t *buf, size_t len, size_t from, const char *needle) {
+    size_t nlen = strlen(needle);
+    if (from + nlen > len) return NULL;
+    for (size_t i = from; i + nlen <= len; i++) {
+        if (buf[i] != (uint8_t)needle[0] && tolower(buf[i]) != needle[0]) continue;
+        size_t j = 1;
+        while (j < nlen && tolower(buf[i + j]) == needle[j]) j++;
+        if (j == nlen) return buf + i;
+    }
+    return NULL;
+}
+
++ (K93TextDocument *)parseHTMLAtPath:(NSString *)filePath targetChapter:(NSInteger)targetChapter error:(NSError **)error {
+    if (filePath.length == 0) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"K93HTMLParser" code:1
+                                     userInfo:@{ NSLocalizedDescriptionKey: @"Empty HTML file path" }];
+        }
+        return nil;
+    }
+
+    NSError *readErr = nil;
+    NSData *data = [NSData dataWithContentsOfFile:filePath options:NSDataReadingMappedIfSafe error:&readErr];
+    if (data == nil) {
+        if (error) {
+            *error = readErr ?: [NSError errorWithDomain:@"K93HTMLParser" code:2
+                                                userInfo:@{ NSLocalizedDescriptionKey: @"Failed to read HTML file" }];
+        }
+        return nil;
+    }
+
+    /* Small HTML files parse completely in < 5 ms */
+    if (data.length <= 16384U) {
+        return [self parseHTMLAtPath:filePath error:error];
+    }
+
+    const uint8_t *buf = (const uint8_t *)data.bytes;
+    size_t len = data.length;
+
+    NSString *declaredCharset = K93ExtractHTMLDeclaredCharset(data);
+    NSString *fallbackTitle = filePath.lastPathComponent.stringByDeletingPathExtension;
+
+    /* Fast <title> extraction directly from mapped header bytes (<= 8 KB, zero second file open!) */
+    NSString *extractedTitle = nil;
+    size_t headLimit = MIN(len, (size_t)8192U);
+    const uint8_t *headClose = K93HTMLFindByteCI(buf, headLimit, 0, "</head>");
+    if (headClose) headLimit = (size_t)(headClose - buf);
+    const uint8_t *tOpen = K93HTMLFindByteCI(buf, headLimit, 0, "<title");
+    if (tOpen) {
+        const uint8_t *tGt = (const uint8_t *)memchr(tOpen, '>', headLimit - (size_t)(tOpen - buf));
+        if (tGt) {
+            size_t tStart = (size_t)(tGt - buf) + 1;
+            const uint8_t *tClose = K93HTMLFindByteCI(buf, headLimit, tStart, "</title>");
+            if (tClose && (size_t)(tClose - buf) > tStart) {
+                size_t tLen = MIN((size_t)(tClose - buf) - tStart, (size_t)512U);
+                NSData *tSlice = [NSData dataWithBytesNoCopy:(void *)(buf + tStart) length:tLen freeWhenDone:NO];
+                NSString *decodedT = [K93TextEncoding decodeData:tSlice declaredCharset:declaredCharset];
+                NSData *tUTF8 = [decodedT dataUsingEncoding:NSUTF8StringEncoding];
+                if (tUTF8.length > 0) {
+                    decodedT = K93HTMLDecodeEntities((const char *)tUTF8.bytes, tUTF8.length);
+                }
+                decodedT = [decodedT stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                if (decodedT.length > 0) extractedTitle = decodedT;
+            }
+        }
+    }
+    NSString *finalTitle = (extractedTitle.length > 0) ? extractedTitle : fallbackTitle;
+
+    size_t bodyStart = 0;
+    size_t bodyEnd = len;
+    const uint8_t *bOpen = K93HTMLFindByteCI(buf, len, 0, "<body");
+    if (bOpen) {
+        const uint8_t *gt = (const uint8_t *)memchr(bOpen, '>', len - (size_t)(bOpen - buf));
+        if (gt) bodyStart = (size_t)(gt - buf) + 1;
+    }
+    const uint8_t *bClose = K93HTMLFindByteCI(buf, len, bodyStart, "</body>");
+    if (bClose) bodyEnd = (size_t)(bClose - buf);
+
+    /* Split body into ~12 KB slices at </p> / </div> boundaries for instant cold/warm Page 1 */
+    NSMutableArray<NSValue *> *ranges = [NSMutableArray array];
+    const size_t kSliceBytes = 12 * 1024;
+    size_t pos = bodyStart;
+    while (pos < bodyEnd) {
+        while (pos < bodyEnd && buf[pos] <= 0x20u) pos++;
+        if (pos >= bodyEnd) break;
+        size_t rem = bodyEnd - pos;
+        if (rem <= kSliceBytes) {
+            [ranges addObject:[NSValue valueWithRange:NSMakeRange(pos, rem)]];
+            break;
+        }
+        size_t target = pos + kSliceBytes;
+        size_t searchEnd = MIN(bodyEnd, target + 8192);
+        size_t splitAt = target;
+        const uint8_t *pClose = K93HTMLFindByteCI(buf, searchEnd, target, "</p>");
+        if (pClose) {
+            splitAt = (size_t)(pClose - buf) + 4;
+        } else {
+            const uint8_t *dClose = K93HTMLFindByteCI(buf, searchEnd, target, "</div>");
+            if (dClose) {
+                splitAt = (size_t)(dClose - buf) + 6;
+            } else {
+                const uint8_t *gt = (const uint8_t *)memchr(buf + target, '>', searchEnd - target);
+                if (gt) splitAt = (size_t)(gt - buf) + 1;
+            }
+        }
+        while (splitAt < bodyEnd && (buf[splitAt] & 0xC0u) == 0x80u) splitAt++;
+        if (splitAt <= pos) splitAt = MIN(bodyEnd, pos + kSliceBytes);
+        [ranges addObject:[NSValue valueWithRange:NSMakeRange(pos, splitAt - pos)]];
+        pos = splitAt;
+    }
+
+    if (ranges.count == 0) {
+        [ranges addObject:[NSValue valueWithRange:NSMakeRange(0, len)]];
+    }
+
+    NSInteger clampedTarget = MAX(0, MIN(targetChapter, (NSInteger)ranges.count - 1));
+    NSMutableArray<K93TextChapter *> *chapters = [NSMutableArray arrayWithCapacity:ranges.count];
+    NSMutableArray<K93TOCItem *> *toc = [NSMutableArray arrayWithCapacity:ranges.count];
+
+    for (NSUInteger i = 0; i < ranges.count; i++) {
+        NSRange rng = ranges[i].rangeValue;
+        K93TextChapter *ch = [[K93TextChapter alloc] init];
+        ch.index = (NSInteger)i;
+        ch.href = [NSString stringWithFormat:@"html-part-%lu", (unsigned long)i];
+        ch.title = (i == 0) ? finalTitle : [NSString stringWithFormat:@"Part %lu", (unsigned long)(i + 1)];
+        ch.estimatedCharCount = MAX((NSUInteger)128, rng.length / 2);
+
+        if ((NSInteger)i == clampedTarget) {
+            @autoreleasepool {
+                NSData *sub = [data subdataWithRange:rng];
+                NSString *htmlSlice = [K93TextEncoding decodeData:sub declaredCharset:declaredCharset];
+                ch.blocks = [self parseHTMLFragment:htmlSlice baseHref:nil] ?: @[];
+                ch.isLoaded = YES;
+            }
+        } else {
+            ch.blocks = @[];
+            ch.isLoaded = NO;
+        }
+        [chapters addObject:ch];
+
+        K93TOCItem *item = [[K93TOCItem alloc] init];
+        item.title = ch.title;
+        item.href = ch.href;
+        item.chapterIndex = ch.index;
+        item.pageIndex = -1;
+        [toc addObject:item];
+    }
+
+    K93TextDocument *doc = [[K93TextDocument alloc] init];
+    doc.filePath = filePath;
+    doc.title = finalTitle;
+    doc.author = @"";
+    doc.language = @"";
+    doc.chapters = chapters;
+    doc.tableOfContents = toc;
+
+    NSArray<NSValue *> *rangesCopy = [ranges copy];
+    NSString *charsetCopy = [declaredCharset copy];
+    doc.chapterLoader = ^NSArray<K93TextBlock *> *(NSInteger chIdx) {
+        if (chIdx < 0 || (NSUInteger)chIdx >= rangesCopy.count) return @[];
+        @autoreleasepool {
+            NSRange r = rangesCopy[(NSUInteger)chIdx].rangeValue;
+            if (r.location >= data.length) return @[];
+            NSUInteger clen = MIN(r.length, data.length - r.location);
+            NSData *sub = [data subdataWithRange:NSMakeRange(r.location, clen)];
+            NSString *htmlSlice = [K93TextEncoding decodeData:sub declaredCharset:charsetCopy];
+            return [K93HTMLParser parseHTMLFragment:htmlSlice baseHref:nil] ?: @[];
+        }
+    };
+
+    NSString *baseDir = [filePath stringByDeletingLastPathComponent];
+    doc.resourceLoader = ^NSData *(NSString *href) {
+        if (href.length == 0) return nil;
+        NSString *lower = href.lowercaseString;
+        if ([lower hasPrefix:@"http://"] || [lower hasPrefix:@"https://"] || [lower hasPrefix:@"data:"]) {
+            return nil;
+        }
+        NSString *fullPath = [baseDir stringByAppendingPathComponent:href];
+        NSString *stdBase = [baseDir stringByStandardizingPath];
+        NSString *stdFull = [fullPath stringByStandardizingPath];
+        if (![stdFull hasPrefix:stdBase]) return nil;
+        return [NSData dataWithContentsOfFile:stdFull];
+    };
+
+    return doc;
+}
+
 + (NSDictionary *)extractMetadataAtPath:(NSString *)filePath coverData:(NSData **)outCoverData {
     if (outCoverData) *outCoverData = nil;
     if (filePath.length == 0) return @{};

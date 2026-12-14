@@ -11,6 +11,7 @@
 @interface K93DOCXParser : NSObject
 
 + (K93TextDocument *)parseDOCXAtPath:(NSString *)filePath error:(NSError **)error;
++ (K93TextDocument *)parseDOCXAtPath:(NSString *)filePath targetChapter:(NSInteger)targetChapter error:(NSError **)error;
 
 /*
  * Fast metadata + thumbnail extraction for library indexing.

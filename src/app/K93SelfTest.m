@@ -2,15 +2,18 @@
 
 #import <UIKit/UIKit.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <QuartzCore/QuartzCore.h>
 #import <mach/mach.h>
 #import <sys/resource.h>
 #import <sys/socket.h>
 #import <netinet/in.h>
 #import <arpa/inet.h>
 #import <signal.h>
+#import <sqlite3.h>
 #import <unistd.h>
 
 #import "K93BookModel.h"
+#import "K93SQLiteSchema.h"
 #import "K93Database.h"
 #import "K93LibraryManager.h"
 #import "K93EPUBParser.h"
@@ -85,6 +88,25 @@ static NSData *k93_loopback_http_exchange(uint16_t port, NSData *requestData) {
     return resp;
 }
 
+static BOOL k93_split_http_response(NSData *resp, NSString **outHeader, NSData **outBody) {
+    if (!resp || resp.length < 4) return NO;
+    const uint8_t *bytes = (const uint8_t *)resp.bytes;
+    for (NSUInteger i = 0; i + 3 < resp.length; i++) {
+        if (bytes[i] == '\r' && bytes[i + 1] == '\n' &&
+            bytes[i + 2] == '\r' && bytes[i + 3] == '\n') {
+            if (outHeader) {
+                *outHeader = [[NSString alloc] initWithBytes:bytes length:i encoding:NSUTF8StringEncoding];
+            }
+            if (outBody) {
+                NSUInteger bodyStart = i + 4;
+                *outBody = [resp subdataWithRange:NSMakeRange(bodyStart, resp.length - bodyStart)];
+            }
+            return YES;
+        }
+    }
+    return NO;
+}
+
 static BOOL k93_sample_image_corner_luma(UIImage *img, double *outLuma) {
     if (!img || !img.CGImage) return NO;
     CGImageRef cg = img.CGImage;
@@ -138,40 +160,259 @@ static void k93_print_rss_checkpoint(const char *label) {
     fflush(stdout);
 }
 
-static NSUInteger k93_document_total_chars(K93TextDocument *doc) {
-    NSUInteger total = 0;
-    for (K93TextChapter *ch in doc.chapters) {
-        for (K93TextBlock *blk in ch.blocks) {
-            total += blk.text.length;
-        }
-    }
-    return total;
+static void k93_remove_sqlite_files(NSFileManager *fm, NSString *dbPath) {
+    [fm removeItemAtPath:dbPath error:nil];
+    [fm removeItemAtPath:[dbPath stringByAppendingString:@"-wal"] error:nil];
+    [fm removeItemAtPath:[dbPath stringByAppendingString:@"-shm"] error:nil];
 }
 
-static BOOL k93_paginate_and_render_text_doc(K93TextDocument *doc,
-                                             NSInteger *outPages,
-                                             CGSize *outRenderSize) {
-    if (outPages) *outPages = 0;
-    if (outRenderSize) *outRenderSize = CGSizeZero;
-    if (!doc || doc.chapters.count == 0) return NO;
-
-    @autoreleasepool {
-        K93CoreTextPaginator *pag = [[K93CoreTextPaginator alloc] initWithDocument:doc];
-        K93BookSettings *st = [K93BookSettings defaultSettingsForBookId:99];
-        st.fontSize = 18.0;
-        st.themeMode = K93ThemeModeDay;
-        K93TextLayoutConfig *cfg = [K93TextLayoutConfig configFromSettings:st
-                                                              viewportSize:CGSizeMake(768.0, 960.0)];
-        [[K93Theme themeForMode:K93ThemeModeDay] applyToTextLayoutConfig:cfg];
-        [pag paginateWithConfig:cfg];
-
-        NSInteger pages = pag.totalPageCount;
-        UIImage *img = (pages > 0) ? [pag renderPageToImageAtIndex:0 scale:1.0 highlights:@[]] : nil;
-        if (outPages) *outPages = pages;
-        if (outRenderSize && img) *outRenderSize = img.size;
-        [pag clearCaches];
-        return (pages >= 1 && img != nil && img.size.width > 100.0 && img.size.height > 100.0);
+static BOOL k93_verify_pdf_preheat_lru(K93PDFDocument *pdf, NSString **outDetail) {
+    if (!pdf || pdf.pageCount < 3) {
+        if (outDetail) *outDetail = @"skipped (<3 pages)";
+        return YES;
     }
+    CGSize vp = CGSizeMake(768.0, 960.0);
+    [pdf clearCache];
+    [pdf preheatNeighborsForPage:1 viewportSize:vp cropMode:K93PDFCropModeAutoCrop theme:K93ThemeModeDay];
+    BOOL waited1 = [pdf waitForPreheatWithTimeout:10.0];
+    NSUInteger cnt1 = pdf.preheatCacheCount;
+    BOOL has0 = [pdf hasPreheatedPage:0];
+    BOOL has2 = [pdf hasPreheatedPage:2];
+    CGRect crop2 = CGRectZero;
+    UIImage *img2 = [pdf preheatedUnderlayForPage:2
+                                     viewportSize:vp
+                                         cropMode:K93PDFCropModeAutoCrop
+                                            theme:K93ThemeModeDay
+                                      outCropRect:&crop2];
+    BOOL hitOK = (img2 != nil && !CGRectIsEmpty(crop2));
+
+    BOOL evictOK = YES;
+    NSUInteger cnt2 = cnt1;
+    if (pdf.pageCount >= 4) {
+        [pdf preheatNeighborsForPage:2 viewportSize:vp cropMode:K93PDFCropModeAutoCrop theme:K93ThemeModeDay];
+        BOOL waited2 = [pdf waitForPreheatWithTimeout:10.0];
+        cnt2 = pdf.preheatCacheCount;
+        evictOK = (waited2 && cnt2 <= 2 && ![pdf hasPreheatedPage:0] && [pdf hasPreheatedPage:3]);
+    }
+
+    NSUInteger bytes = pdf.preheatCacheBytes;
+    [pdf clearCache];
+    BOOL cleared = (pdf.preheatCacheCount == 0);
+
+    BOOL ok = (waited1 && cnt1 <= 2 && has0 && has2 && hitOK && evictOK && cleared);
+    if (outDetail) {
+        *outDetail = [NSString stringWithFormat:@"cnt1=%lu(p0=%d,p2=%d,hit=%d) cnt2=%lu(evict=%d) bytes=%luKB clear=%d",
+                      (unsigned long)cnt1, has0, has2, hitOK,
+                      (unsigned long)cnt2, evictOK,
+                      (unsigned long)(bytes / 1024), cleared];
+    }
+    return ok;
+}
+
+#if defined(HAVE_DJVULIBRE) && HAVE_DJVULIBRE
+static BOOL k93_verify_djvu_preheat_lru(K93DjVuDocument *djvu, NSString **outDetail) {
+    if (!djvu || djvu.pageCount < 3) {
+        if (outDetail) *outDetail = @"skipped (<3 pages)";
+        return YES;
+    }
+    CGSize vp = CGSizeMake(768.0, 960.0);
+    [djvu clearCache];
+    [djvu preheatNeighborsForPage:1 viewportSize:vp cropMode:K93PDFCropModeAutoCrop theme:K93ThemeModeDay];
+    BOOL waited1 = [djvu waitForPreheatWithTimeout:15.0];
+    NSUInteger cnt1 = djvu.preheatCacheCount;
+    BOOL has0 = [djvu hasPreheatedPage:0];
+    BOOL has2 = [djvu hasPreheatedPage:2];
+    CGRect crop2 = CGRectZero;
+    UIImage *img2 = [djvu preheatedUnderlayForPage:2
+                                      viewportSize:vp
+                                          cropMode:K93PDFCropModeAutoCrop
+                                             theme:K93ThemeModeDay
+                                       outCropRect:&crop2];
+    BOOL hitOK = (img2 != nil && !CGRectIsEmpty(crop2));
+
+    BOOL evictOK = YES;
+    NSUInteger cnt2 = cnt1;
+    if (djvu.pageCount >= 4) {
+        [djvu preheatNeighborsForPage:2 viewportSize:vp cropMode:K93PDFCropModeAutoCrop theme:K93ThemeModeDay];
+        BOOL waited2 = [djvu waitForPreheatWithTimeout:15.0];
+        cnt2 = djvu.preheatCacheCount;
+        evictOK = (waited2 && cnt2 <= 2 && ![djvu hasPreheatedPage:0] && [djvu hasPreheatedPage:3]);
+    }
+
+    NSUInteger bytes = djvu.preheatCacheBytes;
+    [djvu clearCache];
+    BOOL cleared = (djvu.preheatCacheCount == 0);
+
+    BOOL ok = (waited1 && cnt1 <= 2 && has0 && has2 && hitOK && evictOK && cleared);
+    if (outDetail) {
+        *outDetail = [NSString stringWithFormat:@"cnt1=%lu(p0=%d,p2=%d,hit=%d) cnt2=%lu(evict=%d) bytes=%luKB clear=%d",
+                      (unsigned long)cnt1, has0, has2, hitOK,
+                      (unsigned long)cnt2, evictOK,
+                      (unsigned long)(bytes / 1024), cleared];
+    }
+    return ok;
+}
+#endif
+
+static BOOL k93_benchmark_text_book_open(NSString *path,
+                                         K93BookFormat fmt,
+                                         K93Database *benchDB,
+                                         double *outColdMs,
+                                         double *outWarmMs,
+                                         BOOL *outWarmCacheHit,
+                                         NSInteger *outChapters,
+                                         NSInteger *outPages,
+                                         NSUInteger *outCh0Chars,
+                                         CGSize *outRenderSize,
+                                         NSString **outTitle,
+                                         NSString **outErr) {
+    if (outColdMs) *outColdMs = -1.0;
+    if (outWarmMs) *outWarmMs = -1.0;
+    if (outWarmCacheHit) *outWarmCacheHit = NO;
+    if (outChapters) *outChapters = 0;
+    if (outPages) *outPages = 0;
+    if (outCh0Chars) *outCh0Chars = 0;
+    if (outRenderSize) *outRenderSize = CGSizeZero;
+    if (outTitle) *outTitle = @"";
+    if (outErr) *outErr = nil;
+
+    NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil];
+    int64_t fileSize = [attrs[NSFileSize] longLongValue];
+    NSDate *modDate = attrs[NSFileModificationDate];
+    double fileMtime = modDate ? [modDate timeIntervalSince1970] : 0.0;
+
+    K93Book *book = [[K93Book alloc] init];
+    book.filePath = path;
+    book.fileName = path.lastPathComponent;
+    book.title = path.lastPathComponent.stringByDeletingPathExtension;
+    book.format = fmt;
+    book.fileSize = fileSize;
+    book.fileMtime = fileMtime;
+    K93Book *savedBook = [benchDB upsertBook:book];
+    if (!savedBook || savedBook.bookId <= 0) {
+        if (outErr) *outErr = @"failed to upsert book into benchmark DB";
+        return NO;
+    }
+    [benchDB invalidateChapterCacheForBookId:savedBook.bookId];
+
+    K93BookSettings *st = [K93BookSettings defaultSettingsForBookId:savedBook.bookId];
+    st.fontSize = 18.0;
+    st.themeMode = K93ThemeModeDay;
+    K93TextLayoutConfig *cfg = [K93TextLayoutConfig configFromSettings:st
+                                                          viewportSize:CGSizeMake(768.0, 960.0)];
+    [[K93Theme themeForMode:K93ThemeModeDay] applyToTextLayoutConfig:cfg];
+
+    BOOL coldOK = NO;
+    double coldMs = 0.0;
+    NSInteger chCount = 0;
+    NSInteger pageCount = 0;
+    NSUInteger ch0Chars = 0;
+    CGSize renderSz = CGSizeZero;
+    NSString *docTitle = @"";
+
+    /* 1. Cold-open Page 1 (cache empty) */
+    @autoreleasepool {
+        NSError *err = nil;
+        CFTimeInterval t0 = CACurrentMediaTime();
+        K93CoreTextPaginator *pag = [K93CoreTextPaginator openBookSyncForTargetChapter:savedBook
+                                                                              database:benchDB
+                                                                                config:cfg
+                                                                         targetChapter:0
+                                                                    startBackgroundAll:NO
+                                                                                 error:&err];
+        UIImage *img = (pag && pag.totalPageCount > 0)
+            ? [pag renderPageToImageAtIndex:0 scale:1.0 highlights:@[]]
+            : nil;
+        CFTimeInterval t1 = CACurrentMediaTime();
+        coldMs = (t1 - t0) * 1000.0;
+
+        if (err && outErr) *outErr = err.localizedDescription;
+        if (pag && pag.document) {
+            chCount = (NSInteger)pag.document.chapters.count;
+            pageCount = pag.totalPageCount;
+            docTitle = pag.document.title.length > 0 ? pag.document.title : savedBook.title;
+            BOOL ch0HasBlocks = NO;
+            BOOL ch0HasImage = NO;
+            if (pag.document.chapters.count > 0) {
+                K93TextChapter *ch0 = pag.document.chapters[0];
+                ch0HasBlocks = (ch0.blocks.count > 0);
+                for (K93TextBlock *blk in ch0.blocks) {
+                    ch0Chars += blk.text.length;
+                    if (blk.type == K93TextBlockImage) ch0HasImage = YES;
+                }
+            }
+            if (img) renderSz = img.size;
+            BOOL hasContent = (ch0Chars >= 20 || ch0HasImage || (ch0HasBlocks && pageCount >= 1));
+            coldOK = (chCount >= 1 && pageCount >= 1 && hasContent &&
+                      img != nil && img.size.width > 100.0 && img.size.height > 100.0);
+
+            /* Ensure chapter_cache is populated for the warm-open pass if startBackgroundAll:NO didn't write it */
+            K93ChapterCacheEntry *existing = [benchDB chapterCacheForBookId:savedBook.bookId
+                                                                  fileMtime:savedBook.fileMtime
+                                                                   fileSize:savedBook.fileSize
+                                                                    fontKey:[cfg fontCacheKey]
+                                                                viewportKey:[cfg viewportCacheKey]];
+            if (!existing && chCount > 0) {
+                NSMutableArray<NSNumber *> *counts = [NSMutableArray arrayWithCapacity:(NSUInteger)chCount];
+                NSInteger sum = 0;
+                for (NSInteger ci = 0; ci < chCount; ci++) {
+                    NSInteger c = MAX(1, [pag pageCountForChapter:ci]);
+                    [counts addObject:@(c)];
+                    sum += c;
+                }
+                K93ChapterCacheEntry *ce = [[K93ChapterCacheEntry alloc] init];
+                ce.bookId = savedBook.bookId;
+                ce.fileMtime = savedBook.fileMtime;
+                ce.fileSize = savedBook.fileSize;
+                ce.fontKey = [cfg fontCacheKey];
+                ce.viewportKey = [cfg viewportCacheKey];
+                ce.chapterPageCounts = counts;
+                ce.totalPages = MAX(pageCount, sum);
+                ce.tocJSON = [K93TextDocument serializeTOCToJSON:pag.document.tableOfContents ?: @[]] ?: @"[]";
+                [benchDB upsertChapterCache:ce];
+            }
+        }
+        [pag clearCaches];
+    }
+
+    /* 2. Warm-open Page 1 (SQLite v2 chapter_cache hit) */
+    BOOL warmOK = NO;
+    BOOL warmCacheHit = NO;
+    double warmMs = 0.0;
+    @autoreleasepool {
+        NSError *err2 = nil;
+        CFTimeInterval t2 = CACurrentMediaTime();
+        K93CoreTextPaginator *pag2 = [K93CoreTextPaginator openBookSyncForTargetChapter:savedBook
+                                                                               database:benchDB
+                                                                                 config:cfg
+                                                                          targetChapter:0
+                                                                     startBackgroundAll:NO
+                                                                                  error:&err2];
+        UIImage *img2 = (pag2 && pag2.totalPageCount > 0)
+            ? [pag2 renderPageToImageAtIndex:0 scale:1.0 highlights:@[]]
+            : nil;
+        CFTimeInterval t3 = CACurrentMediaTime();
+        warmMs = (t3 - t2) * 1000.0;
+
+        if (pag2) {
+            warmCacheHit = pag2.usedChapterCache;
+            warmOK = (pag2.totalPageCount >= 1 && img2 != nil &&
+                      img2.size.width > 100.0 && img2.size.height > 100.0 && warmCacheHit);
+        } else if (err2 && outErr && !*outErr) {
+            *outErr = err2.localizedDescription;
+        }
+        [pag2 clearCaches];
+    }
+
+    if (outColdMs) *outColdMs = coldMs;
+    if (outWarmMs) *outWarmMs = warmMs;
+    if (outWarmCacheHit) *outWarmCacheHit = warmCacheHit;
+    if (outChapters) *outChapters = chCount;
+    if (outPages) *outPages = pageCount;
+    if (outCh0Chars) *outCh0Chars = ch0Chars;
+    if (outRenderSize) *outRenderSize = renderSz;
+    if (outTitle) *outTitle = docTitle;
+    return (coldOK && warmOK);
 }
 
 @implementation K93SelfTest
@@ -201,7 +442,7 @@ static BOOL k93_paginate_and_render_text_doc(K93TextDocument *doc,
         fflush(stdout);
     };
 
-    printf("=== K93Reader v0.2.0 On-Device Silicon Self-Test ===\n");
+    printf("=== K93Reader v0.3.0 On-Device Silicon Self-Test ===\n");
     printf("Books directory: %s\n", rootDir.UTF8String);
     if (realBooksDir.length > 0) {
         printf("Real books directory: %s\n", realBooksDir.UTF8String);
@@ -303,7 +544,7 @@ static BOOL k93_paginate_and_render_text_doc(K93TextDocument *doc,
         }
     }
 
-    /* 4. PDF Loading + Smart Auto-Margin-Crop + Night LUT + 4x CATiledLayer Sharp Zoom */
+    /* 4. PDF Loading + Smart Auto-Margin-Crop + Night LUT + 4x CATiledLayer + (page+/-1) Pre-Heat LRU */
     @autoreleasepool {
         if (![fm fileExistsAtPath:pdfPath]) {
             record(NO, @"PDF Auto-Crop & Render", [NSString stringWithFormat:@"Missing %@", pdfPath]);
@@ -335,6 +576,10 @@ static BOOL k93_paginate_and_render_text_doc(K93TextDocument *doc,
                     cropBox.size.width, cropBox.size.height,
                     (mediaArea > 0 ? (cropArea * 100.0 / mediaArea) : 0.0),
                     dayLuma, nightLuma]);
+
+            NSString *preheatDetail = nil;
+            BOOL preheatOK = k93_verify_pdf_preheat_lru(pdf, &preheatDetail);
+            record(preheatOK, @"PDF (page+/-1) Pre-Heat & 2-Page LRU", preheatDetail ?: @"done");
             [pdf clearCache];
 
             NSMutableString *tileLog = [NSMutableString string];
@@ -344,7 +589,7 @@ static BOOL k93_paginate_and_render_text_doc(K93TextDocument *doc,
             record(tileOK, @"PDF 4x CATiledLayer Sharp Zoom (sample)", cleanLog.length > 0 ? cleanLog : @"done");
         }
     }
-    k93_print_rss_checkpoint("After sample PDF + CATiledLayer");
+    k93_print_rss_checkpoint("After sample PDF + CATiledLayer + Pre-Heat");
 
     /* 5. CBZ Loading + Natural Numeric Sort + Downsampled Decode */
     @autoreleasepool {
@@ -375,7 +620,7 @@ static BOOL k93_paginate_and_render_text_doc(K93TextDocument *doc,
     @autoreleasepool {
         NSString *tmpDBPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
                                [NSString stringWithFormat:@"k93_selftest_%d.sqlite", getpid()]];
-        [fm removeItemAtPath:tmpDBPath error:nil];
+        k93_remove_sqlite_files(fm, tmpDBPath);
 
         NSError *dbErr = nil;
         K93Database *db = [[K93Database alloc] initWithPath:tmpDBPath error:&dbErr];
@@ -439,13 +684,138 @@ static BOOL k93_paginate_and_render_text_doc(K93TextDocument *doc,
                       (unsigned long)bms.count, (unsigned long)hls.count, (long)reSt.themeMode];
             [db2 close];
         }
-        [fm removeItemAtPath:tmpDBPath error:nil];
-        [fm removeItemAtPath:[tmpDBPath stringByAppendingString:@"-wal"] error:nil];
-        [fm removeItemAtPath:[tmpDBPath stringByAppendingString:@"-shm"] error:nil];
+        k93_remove_sqlite_files(fm, tmpDBPath);
         record(dbOK, @"SQLite3 Database CRUD", detail);
     }
 
-    /* 7. Live Wi-Fi HTTP Server (Loopback GET / + 80 KB Streaming POST /upload + GET /books + DELETE) */
+    /* 6b. SQLite Schema v1 -> v2 Migration & chapter_cache Hit/Miss Verification */
+    @autoreleasepool {
+        NSString *migDBPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                               [NSString stringWithFormat:@"k93_mig_v1v2_%d.sqlite", getpid()]];
+        k93_remove_sqlite_files(fm, migDBPath);
+
+        BOOL v1Seeded = NO;
+        sqlite3 *rawDB = NULL;
+        if (sqlite3_open(migDBPath.UTF8String, &rawDB) == SQLITE_OK && rawDB != NULL) {
+            const char *v1DDL =
+                "CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+                "CREATE TABLE books ("
+                "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                "  path TEXT NOT NULL UNIQUE, filename TEXT NOT NULL, title TEXT NOT NULL,"
+                "  author TEXT NOT NULL DEFAULT '', language TEXT NOT NULL DEFAULT '',"
+                "  format INTEGER NOT NULL DEFAULT 0, file_size INTEGER NOT NULL DEFAULT 0,"
+                "  file_mtime REAL NOT NULL DEFAULT 0, partial_md5 TEXT NOT NULL DEFAULT '',"
+                "  cover_path TEXT NOT NULL DEFAULT '', total_pages INTEGER NOT NULL DEFAULT 0,"
+                "  current_page INTEGER NOT NULL DEFAULT 0, current_chapter INTEGER NOT NULL DEFAULT 0,"
+                "  char_offset INTEGER NOT NULL DEFAULT 0, progress REAL NOT NULL DEFAULT 0.0,"
+                "  last_opened REAL NOT NULL DEFAULT 0, added_at REAL NOT NULL DEFAULT 0"
+                ");"
+                "CREATE TABLE bookmarks ("
+                "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                "  book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,"
+                "  page_index INTEGER NOT NULL DEFAULT 0, chapter_index INTEGER NOT NULL DEFAULT 0,"
+                "  char_offset INTEGER NOT NULL DEFAULT 0, label TEXT NOT NULL DEFAULT '',"
+                "  excerpt TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL DEFAULT 0"
+                ");"
+                "CREATE TABLE highlights ("
+                "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                "  book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,"
+                "  chapter_index INTEGER NOT NULL DEFAULT 0, char_offset INTEGER NOT NULL DEFAULT 0,"
+                "  char_length INTEGER NOT NULL DEFAULT 0, page_index INTEGER NOT NULL DEFAULT 0,"
+                "  selected_text TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '',"
+                "  color_hex TEXT NOT NULL DEFAULT '#FFE58F', created_at REAL NOT NULL DEFAULT 0"
+                ");"
+                "CREATE TABLE book_settings ("
+                "  book_id INTEGER PRIMARY KEY REFERENCES books(id) ON DELETE CASCADE,"
+                "  theme_mode INTEGER NOT NULL DEFAULT 0, font_family TEXT NOT NULL DEFAULT 'Georgia',"
+                "  font_size REAL NOT NULL DEFAULT 19.0, line_height REAL NOT NULL DEFAULT 1.45,"
+                "  margin_h REAL NOT NULL DEFAULT 44.0, margin_v REAL NOT NULL DEFAULT 36.0,"
+                "  text_alignment INTEGER NOT NULL DEFAULT 1, pdf_crop_mode INTEGER NOT NULL DEFAULT 3,"
+                "  reading_direction INTEGER NOT NULL DEFAULT 0, two_page_spread INTEGER NOT NULL DEFAULT 0,"
+                "  show_footer INTEGER NOT NULL DEFAULT 1, updated_at REAL NOT NULL DEFAULT 0"
+                ");"
+                "INSERT INTO schema_meta(key, value) VALUES('schema_version', '1');"
+                "INSERT INTO books(id, path, filename, title, author, format, file_size, file_mtime, total_pages, current_page, progress) "
+                "  VALUES(1, '/tmp/v1-legacy.epub', 'v1-legacy.epub', 'Legacy Book', 'V1 Author', 1, 98765, 1700000123.0, 120, 33, 0.275);"
+                "INSERT INTO bookmarks(book_id, page_index, label, excerpt) VALUES(1, 33, 'Saved Spot', 'v1 preserved');"
+                "INSERT INTO highlights(book_id, page_index, selected_text, note) VALUES(1, 33, 'important quote', 'v1 note');"
+                "INSERT INTO book_settings(book_id, theme_mode, font_size) VALUES(1, 3, 21.0);"
+                "PRAGMA user_version = 1;";
+            v1Seeded = (sqlite3_exec(rawDB, v1DDL, NULL, NULL, NULL) == SQLITE_OK);
+            sqlite3_close(rawDB);
+        }
+
+        NSError *migErr = nil;
+        K93Database *migDB = v1Seeded ? [[K93Database alloc] initWithPath:migDBPath error:&migErr] : nil;
+        BOOL migOK = NO;
+        NSString *migDetail = migErr.localizedDescription ?: @"v1 seed failed";
+
+        if (migDB) {
+            K93Book *v1Book = [migDB bookForId:1];
+            NSArray<K93Bookmark *> *v1BMs = [migDB bookmarksForBookId:1];
+            NSArray<K93Highlight *> *v1HLs = [migDB highlightsForBookId:1];
+            K93BookSettings *v1St = [migDB settingsForBookId:1];
+            BOOL v1Preserved = (migDB.schemaVersion == K93_DB_SCHEMA_VERSION &&
+                                v1Book != nil && [v1Book.title isEqualToString:@"Legacy Book"] &&
+                                v1Book.currentPage == 33 && v1BMs.count == 1 && v1HLs.count == 1 &&
+                                v1St.themeMode == K93ThemeModeNight && fabs(v1St.fontSize - 21.0) < 0.01);
+
+            BOOL renameOK = [migDB updateTitle:@"Renamed Legacy Book" forBookId:1] &&
+                            [[migDB bookForId:1].title isEqualToString:@"Renamed Legacy Book"];
+            BOOL resetOK = [migDB resetProgressForBookId:1] &&
+                           ([migDB bookForId:1].currentPage == 0 && [migDB bookForId:1].progress < 0.001);
+
+            /* chapter_cache miss -> upsert -> hit -> stale miss -> invalidate -> clear */
+            K93ChapterCacheEntry *miss1 = [migDB chapterCacheForBookId:1
+                                                             fileMtime:1700000123.0
+                                                              fileSize:98765
+                                                               fontKey:@"Georgia:18.0:1.45:44:36:1"
+                                                           viewportKey:@"768x960"];
+            K93ChapterCacheEntry *ce = [[K93ChapterCacheEntry alloc] init];
+            ce.bookId = 1;
+            ce.fileMtime = 1700000123.0;
+            ce.fileSize = 98765;
+            ce.fontKey = @"Georgia:18.0:1.45:44:36:1";
+            ce.viewportKey = @"768x960";
+            ce.chapterPageCounts = @[@4, @11, @9];
+            ce.totalPages = 24;
+            ce.tocJSON = @"[{\"title\":\"Ch 1\",\"chapterIndex\":0,\"pageIndex\":-1,\"level\":0}]";
+            BOOL upsertOK = [migDB upsertChapterCache:ce];
+            NSInteger countAfterUpsert = [migDB chapterCacheCount];
+
+            K93ChapterCacheEntry *hit = [migDB chapterCacheForBookId:1
+                                                           fileMtime:1700000123.0
+                                                            fileSize:98765
+                                                             fontKey:@"Georgia:18.0:1.45:44:36:1"
+                                                         viewportKey:@"768x960"];
+            K93ChapterCacheEntry *staleMtimeMiss = [migDB chapterCacheForBookId:1
+                                                                      fileMtime:1700009999.0
+                                                                       fileSize:98765
+                                                                        fontKey:@"Georgia:18.0:1.45:44:36:1"
+                                                                    viewportKey:@"768x960"];
+            K93ChapterCacheEntry *staleFontMiss = [migDB chapterCacheForBookId:1
+                                                                     fileMtime:1700000123.0
+                                                                      fileSize:98765
+                                                                       fontKey:@"Avenir:22.0:1.45:44:36:1"
+                                                                   viewportKey:@"768x960"];
+            BOOL hitOK = (hit != nil && hit.totalPages == 24 && hit.chapterPageCounts.count == 3 &&
+                          [hit.chapterPageCounts[1] integerValue] == 11 && hit.tocJSON.length > 10);
+            BOOL invOK = [migDB invalidateChapterCacheForBookId:1] && ([migDB chapterCacheCount] == 0);
+            BOOL clearOK = [migDB upsertChapterCache:ce] && [migDB clearChapterCache] && ([migDB chapterCacheCount] == 0);
+
+            migOK = (v1Preserved && renameOK && resetOK && miss1 == nil && upsertOK &&
+                     countAfterUpsert == 1 && hitOK && staleMtimeMiss == nil &&
+                     staleFontMiss == nil && invOK && clearOK);
+            migDetail = [NSString stringWithFormat:@"v1->v%ld preserved=%d rename=%d reset=%d miss=%d hit=%d(24p) staleMiss=%d inv=%d clear=%d",
+                         (long)migDB.schemaVersion, v1Preserved, renameOK, resetOK,
+                         (miss1 == nil), hitOK, (staleMtimeMiss == nil && staleFontMiss == nil), invOK, clearOK];
+            [migDB close];
+        }
+        k93_remove_sqlite_files(fm, migDBPath);
+        record(migOK, @"SQLite Schema v1->v2 & chapter_cache", migDetail);
+    }
+
+    /* 7. Live Wi-Fi HTTP Server (GET / + 80 KB POST /upload + stats + GET /books + GET /books/<name> + DELETE) */
     @autoreleasepool {
         NSString *tmpWifiDir = [NSTemporaryDirectory() stringByAppendingPathComponent:
                                 [NSString stringWithFormat:@"k93_wifi_st_%d", getpid()]];
@@ -502,6 +872,9 @@ static BOOL k93_paginate_and_render_text_doc(K93TextDocument *doc,
             NSData *diskData = [NSData dataWithContentsOfFile:uploadedPath];
             BOOL uploadOK = ([postStr rangeOfString:@"200 OK"].location != NSNotFound &&
                              [diskData isEqualToData:payload]);
+            BOOL statsOK = (srv.uploadedFileCount == 1 &&
+                            srv.totalUploadedBytes == 81920 &&
+                            [srv.recentUploadedFilenames containsObject:@"stream-test.fb2.zip"]);
 
             /* GET /books */
             NSData *booksReq = [@"GET /books HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n" dataUsingEncoding:NSUTF8StringEncoding];
@@ -509,6 +882,21 @@ static BOOL k93_paginate_and_render_text_doc(K93TextDocument *doc,
             NSString *booksStr = booksResp ? [[NSString alloc] initWithData:booksResp encoding:NSUTF8StringEncoding] : @"";
             BOOL listOK = ([booksStr rangeOfString:@"stream-test.fb2.zip"].location != NSNotFound &&
                            [booksStr rangeOfString:@"\"format\":\"FB2\""].location != NSNotFound);
+
+            /* GET /books/stream-test.fb2.zip (v0.3.0 streaming download) */
+            NSData *dlReq = [@"GET /books/stream-test.fb2.zip HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n" dataUsingEncoding:NSUTF8StringEncoding];
+            NSData *dlResp = k93_loopback_http_exchange(port, dlReq);
+            NSString *dlHdr = nil;
+            NSData *dlBody = nil;
+            BOOL dlOK = (k93_split_http_response(dlResp, &dlHdr, &dlBody) &&
+                         [dlHdr rangeOfString:@"200 OK"].location != NSNotFound &&
+                         [dlBody isEqualToData:payload]);
+
+            /* GET /books/..%2F..%2Fetc%2Fpasswd -> must be 400 */
+            NSData *dlTravReq = [@"GET /books/..%2F..%2Fetc%2Fpasswd HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n" dataUsingEncoding:NSUTF8StringEncoding];
+            NSData *dlTravResp = k93_loopback_http_exchange(port, dlTravReq);
+            NSString *dlTravStr = dlTravResp ? [[NSString alloc] initWithData:dlTravResp encoding:NSUTF8StringEncoding] : @"";
+            BOOL dlTravBlocked = ([dlTravStr rangeOfString:@"400 Bad Request"].location != NSNotFound);
 
             /* DELETE /books/..%2F..%2Fetc%2Fpasswd -> must be 400 */
             NSData *travReq = [@"DELETE /books/..%2F..%2Fetc%2Fpasswd HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n" dataUsingEncoding:NSUTF8StringEncoding];
@@ -523,9 +911,9 @@ static BOOL k93_paginate_and_render_text_doc(K93TextDocument *doc,
             BOOL delOK = ([delStr rangeOfString:@"200 OK"].location != NSNotFound &&
                           ![fm fileExistsAtPath:uploadedPath]);
 
-            wifiOK = (getOK && uploadOK && listOK && travBlocked && delOK);
-            wifiDetail = [NSString stringWithFormat:@"port=%u get=%d upload80KB_fb2zip=%d list=%d trav400=%d del=%d",
-                          (unsigned)port, getOK, uploadOK, listOK, travBlocked, delOK];
+            wifiOK = (getOK && uploadOK && statsOK && listOK && dlOK && dlTravBlocked && travBlocked && delOK);
+            wifiDetail = [NSString stringWithFormat:@"port=%u get=%d up80KB=%d stats=%d list=%d dl=%d trav400=%d/%d del=%d",
+                          (unsigned)port, getOK, uploadOK, statsOK, listOK, dlOK, dlTravBlocked, travBlocked, delOK];
             [srv stop];
         }
 
@@ -562,12 +950,43 @@ static BOOL k93_paginate_and_render_text_doc(K93TextDocument *doc,
                [NSString stringWithFormat:@"md5=%@ tls=[%@] opds_entries=%lu",
                 hash ?: @"nil", tlsDetails ?: @"", (unsigned long)feed.entries.count]);
     }
+
+    /* 8b. Sample EPUB Cold-Open vs Warm-Open Page 1 Latency */
+    if ([fm fileExistsAtPath:epubPath]) {
+        @autoreleasepool {
+            NSString *sampleBenchPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                                         [NSString stringWithFormat:@"k93_sample_bench_%d.sqlite", getpid()]];
+            k93_remove_sqlite_files(fm, sampleBenchPath);
+            K93Database *sampleDB = [[K93Database alloc] initWithPath:sampleBenchPath error:nil];
+            double coldMs = 0.0, warmMs = 0.0;
+            BOOL warmHit = NO;
+            NSInteger chs = 0, pgs = 0;
+            NSUInteger ch0Chars = 0;
+            CGSize rsz = CGSizeZero;
+            NSString *title = nil, *errStr = nil;
+            BOOL benchOK = sampleDB && k93_benchmark_text_book_open(epubPath, K93BookFormatEPUB, sampleDB,
+                                                                    &coldMs, &warmMs, &warmHit,
+                                                                    &chs, &pgs, &ch0Chars, &rsz, &title, &errStr);
+            BOOL latencyOK = (benchOK && coldMs < 250.0 && warmMs < 80.0);
+            record(latencyOK, @"Sample EPUB Lazy Cold/Warm Page 1",
+                   [NSString stringWithFormat:@"cold_p1_ms=%.1f (<250) warm_p1_ms=%.1f (<80) cache_hit=%@ ch=%ld pages=%ld render=%.0fx%.0f%@",
+                    coldMs, warmMs, warmHit ? @"YES" : @"NO", (long)chs, (long)pgs, rsz.width, rsz.height,
+                    errStr ? [NSString stringWithFormat:@" err=%@", errStr] : @""]);
+            [sampleDB close];
+            k93_remove_sqlite_files(fm, sampleBenchPath);
+        }
+    }
     k93_print_rss_checkpoint("After core self-tests");
 
-    /* 9. Real-World Multi-Format Library Verification (--real-books-dir) */
+    /* 9. Real-World Multi-Format Library Verification (--real-books-dir / --test-dir) */
     if (realBooksDir.length > 0) {
-        printf("\n--- Real-World 10-Format Corpus Verification (%s) ---\n", realBooksDir.UTF8String);
+        printf("\n--- Real-World v0.3.0 Latency & Multi-Format Verification (%s) ---\n", realBooksDir.UTF8String);
         fflush(stdout);
+
+        NSString *benchDBPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                                 [NSString stringWithFormat:@"k93_real_bench_%d.sqlite", getpid()]];
+        k93_remove_sqlite_files(fm, benchDBPath);
+        K93Database *benchDB = [[K93Database alloc] initWithPath:benchDBPath error:nil];
 
         NSArray<NSString *> *rawEntries = [fm contentsOfDirectoryAtPath:realBooksDir error:nil];
         NSArray<NSString *> *sorted = [rawEntries sortedArrayUsingSelector:@selector(localizedStandardCompare:)];
@@ -618,85 +1037,84 @@ static BOOL k93_paginate_and_render_text_doc(K93TextDocument *doc,
                                      K93BookFormatBadgeTitle(fmt), fname];
 
                     if (fmt == K93BookFormatPDF) {
+                        CFTimeInterval t0 = CACurrentMediaTime();
                         K93PDFDocument *pdf = [[K93PDFDocument alloc] initWithFilePath:path];
                         CGRect crop = pdf ? [pdf autoCropBoxForPage:0 mode:K93PDFCropModeAutoCrop] : CGRectZero;
+                        UIImage *p0 = pdf ? [pdf renderPage:0 targetSize:CGSizeMake(500.0, 650.0) scale:1.0
+                                                   cropMode:K93PDFCropModeAutoCrop theme:K93ThemeModeDay] : nil;
+                        double coldMs = (CACurrentMediaTime() - t0) * 1000.0;
+
+                        NSString *preheatDetail = nil;
+                        BOOL preheatOK = k93_verify_pdf_preheat_lru(pdf, &preheatDetail);
+                        [pdf clearCache];
+
                         NSMutableString *pdfLog = [NSMutableString string];
                         BOOL tileOK = [K93TiledPDFView runSharpZoomSelfTestForPDFAtPath:path log:pdfLog];
                         NSString *cleanLog = [[pdfLog stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
                                               stringByReplacingOccurrencesOfString:@"\n" withString:@" | "];
-                        BOOL ok = (pdf != nil && pdf.pageCount >= 1 && !CGRectIsEmpty(crop) && tileOK);
+                        BOOL ok = (pdf != nil && pdf.pageCount >= 1 && !CGRectIsEmpty(crop) &&
+                                   p0 != nil && preheatOK && tileOK);
                         record(ok, tag,
-                               [NSString stringWithFormat:@"pages=%ld crop=%.0fx%.0f tile=[%@]",
-                                (long)(pdf ? pdf.pageCount : 0), crop.size.width, crop.size.height, cleanLog]);
-                        [pdf clearCache];
+                               [NSString stringWithFormat:@"pages=%ld cold_p1_ms=%.1f crop=%.0fx%.0f preheat=[%@] tile=[%@]",
+                                (long)(pdf ? pdf.pageCount : 0), coldMs, crop.size.width, crop.size.height,
+                                preheatDetail ?: @"", cleanLog]);
 
                     } else if (fmt == K93BookFormatDjVu) {
 #if defined(HAVE_DJVULIBRE) && HAVE_DJVULIBRE
                         NSMutableString *djvuLog = [NSMutableString string];
-                        BOOL ok = [K93DjVuDocument runSelfTestForDjVuAtPath:path log:djvuLog];
+                        CFTimeInterval t0 = CACurrentMediaTime();
+                        BOOL baseOK = [K93DjVuDocument runSelfTestForDjVuAtPath:path log:djvuLog];
+                        double elapsedMs = (CACurrentMediaTime() - t0) * 1000.0;
+
+                        K93DjVuDocument *djvu = [[K93DjVuDocument alloc] initWithFilePath:path];
+                        NSString *preheatDetail = nil;
+                        BOOL preheatOK = k93_verify_djvu_preheat_lru(djvu, &preheatDetail);
+                        [djvu clearCache];
+
                         NSString *cleanLog = [[djvuLog stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
                                               stringByReplacingOccurrencesOfString:@"\n" withString:@" | "];
-                        record(ok, tag, cleanLog.length > 0 ? cleanLog : @"done");
+                        record(baseOK && preheatOK, tag,
+                               [NSString stringWithFormat:@"elapsed_ms=%.1f preheat=[%@] detail=[%@]",
+                                elapsedMs, preheatDetail ?: @"", cleanLog.length > 0 ? cleanLog : @"done"]);
 #else
                         record(NO, tag, @"Built without HAVE_DJVULIBRE=1");
 #endif
 
                     } else if (fmt == K93BookFormatCBZ) {
+                        CFTimeInterval t0 = CACurrentMediaTime();
                         K93CBZDocument *cbz = [[K93CBZDocument alloc] initWithFilePath:path];
                         UIImage *img = cbz ? [cbz imageForPage:0 targetPixelSize:CGSizeMake(400.0, 600.0) autoCrop:YES] : nil;
+                        double coldMs = (CACurrentMediaTime() - t0) * 1000.0;
                         BOOL ok = (cbz != nil && cbz.pageCount >= 1 && img != nil);
                         record(ok, tag,
-                               [NSString stringWithFormat:@"pages=%ld img=%.0fx%.0f",
-                                (long)(cbz ? cbz.pageCount : 0), img.size.width, img.size.height]);
+                               [NSString stringWithFormat:@"pages=%ld cold_p1_ms=%.1f img=%.0fx%.0f",
+                                (long)(cbz ? cbz.pageCount : 0), coldMs, img.size.width, img.size.height]);
                         [cbz clearCache];
 
                     } else {
-                        NSError *err = nil;
-                        NSData *coverData = nil;
-                        NSDictionary *meta = nil;
-                        K93TextDocument *doc = nil;
-
-                        if (fmt == K93BookFormatFB2) {
-                            meta = [K93FB2Parser extractMetadataAtPath:path coverData:&coverData];
-                            doc = [K93FB2Parser parseFB2AtPath:path error:&err];
-                        } else if (fmt == K93BookFormatMOBI) {
-                            meta = [K93MOBIParser extractMetadataAtPath:path coverData:&coverData];
-                            doc = [K93MOBIParser parseMOBIAtPath:path error:&err];
-                        } else if (fmt == K93BookFormatRTF) {
-                            meta = [K93RTFParser extractMetadataAtPath:path coverData:&coverData];
-                            doc = [K93RTFParser parseRTFAtPath:path error:&err];
-                        } else if (fmt == K93BookFormatHTML) {
-                            meta = [K93HTMLParser extractMetadataAtPath:path coverData:&coverData];
-                            doc = [K93HTMLParser parseHTMLAtPath:path error:&err];
-                        } else if (fmt == K93BookFormatDOCX) {
-                            meta = [K93DOCXParser extractMetadataAtPath:path coverData:&coverData];
-                            doc = [K93DOCXParser parseDOCXAtPath:path error:&err];
-                        } else if (fmt == K93BookFormatEPUB) {
-                            meta = [K93EPUBParser extractMetadataAtPath:path coverData:&coverData];
-                            doc = [K93EPUBParser parseEPUBAtPath:path error:&err];
-                        } else if (fmt == K93BookFormatMD) {
-                            doc = [K93MarkupParser parseMarkdownAtPath:path error:&err];
-                        } else {
-                            doc = [K93MarkupParser parsePlainTextAtPath:path error:&err];
-                        }
-
-                        NSUInteger chars = doc ? k93_document_total_chars(doc) : 0;
-                        NSInteger pages = 0;
+                        double coldMs = 0.0, warmMs = 0.0;
+                        BOOL warmHit = NO;
+                        NSInteger chCount = 0, pageCount = 0;
+                        NSUInteger ch0Chars = 0;
                         CGSize renderSz = CGSizeZero;
-                        BOOL pagOK = (doc != nil && chars > 0)
-                            ? k93_paginate_and_render_text_doc(doc, &pages, &renderSz)
-                            : NO;
-                        BOOL ok = (doc != nil && doc.chapters.count >= 1 && chars >= 20 && pagOK);
-                        NSString *title = doc.title.length > 0 ? doc.title : (meta[@"title"] ?: @"");
-                        record(ok, tag,
-                               [NSString stringWithFormat:@"title='%@' ch=%lu chars=%lu pages=%ld render=%.0fx%.0f cover=%luB%@",
-                                title,
-                                (unsigned long)doc.chapters.count,
-                                (unsigned long)chars,
-                                (long)pages,
+                        NSString *title = nil, *errStr = nil;
+
+                        BOOL benchOK = benchDB && k93_benchmark_text_book_open(path, fmt, benchDB,
+                                                                               &coldMs, &warmMs, &warmHit,
+                                                                               &chCount, &pageCount, &ch0Chars,
+                                                                               &renderSz, &title, &errStr);
+                        BOOL latencyOK = (benchOK && coldMs < 250.0 && warmMs < 80.0);
+                        record(latencyOK, tag,
+                               [NSString stringWithFormat:@"title='%@' ch=%ld ch0_chars=%lu pages=%ld cold_p1_ms=%.1f (<250) warm_p1_ms=%.1f (<80) cache_hit=%@ render=%.0fx%.0f%@",
+                                title ?: @"",
+                                (long)chCount,
+                                (unsigned long)ch0Chars,
+                                (long)pageCount,
+                                coldMs,
+                                warmMs,
+                                warmHit ? @"YES" : @"NO",
                                 renderSz.width, renderSz.height,
-                                (unsigned long)coverData.length,
-                                err ? [NSString stringWithFormat:@" err=%@", err.localizedDescription] : @""]);
+                                errStr ? [NSString stringWithFormat:@" err=%@", errStr] : @""]);
                     }
                 }
             }
@@ -704,9 +1122,12 @@ static BOOL k93_paginate_and_render_text_doc(K93TextDocument *doc,
             NSString *rssLabel = [NSString stringWithFormat:@"After Real %@", K93BookFormatBadgeTitle(fmt)];
             k93_print_rss_checkpoint(rssLabel.UTF8String);
         }
+
+        [benchDB close];
+        k93_remove_sqlite_files(fm, benchDBPath);
     }
 
-    /* 10. Real Peak RSS Telemetry via Mach task_info + getrusage */
+    /* 10. Real Peak RSS Telemetry via Mach task_info + getrusage (< 25 MB budget for v0.3.0) */
     uint64_t curRSS = 0, machPeakRSS = 0, ruPeakRSS = 0;
     k93_query_rss_bytes(&curRSS, &machPeakRSS, &ruPeakRSS);
     uint64_t peakBytes = (machPeakRSS > ruPeakRSS) ? machPeakRSS : ruPeakRSS;
@@ -714,7 +1135,7 @@ static BOOL k93_paginate_and_render_text_doc(K93TextDocument *doc,
     double machPeakMB = (double)machPeakRSS / (1024.0 * 1024.0);
     double ruPeakMB = (double)ruPeakRSS / (1024.0 * 1024.0);
     double peakMB = (double)peakBytes / (1024.0 * 1024.0);
-    double budgetMB = (realBooksDir.length > 0) ? 55.0 : 45.0;
+    double budgetMB = 25.0;
     BOOL rssOK = (peakBytes > 0 && peakMB < budgetMB);
     record(rssOK,
            [NSString stringWithFormat:@"Peak RSS Memory Budget (<%.0f MB)", budgetMB],

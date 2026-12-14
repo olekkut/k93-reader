@@ -10,6 +10,7 @@
 @interface K93HTMLParser : NSObject
 
 + (K93TextDocument *)parseHTMLAtPath:(NSString *)filePath error:(NSError **)error;
++ (K93TextDocument *)parseHTMLAtPath:(NSString *)filePath targetChapter:(NSInteger)targetChapter error:(NSError **)error;
 + (K93TextDocument *)parseHTMLString:(NSString *)html title:(NSString *)title;
 + (NSArray<K93TextBlock *> *)parseHTMLFragment:(NSString *)html baseHref:(NSString *)baseHref;
 

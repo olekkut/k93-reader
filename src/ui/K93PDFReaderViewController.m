@@ -18,9 +18,19 @@
 @property (nonatomic, strong, nullable) K93TiledPDFView *tiledPDFView;
 @property (nonatomic, strong) UITapGestureRecognizer *doubleTapRecognizer;
 @property (nonatomic, strong) K93ReaderChrome *chrome;
+@property (nonatomic, weak, nullable) K93SettingsPanel *activeSettingsPanel;
 @property (nonatomic, assign) NSInteger currentPage;
+@property (nonatomic, assign) NSInteger columnIndex; /* 0=left, 1=right when twoPageSpread (2-Column) enabled */
 @property (nonatomic, assign) CGSize lastViewportSize;
 @property (nonatomic, assign) CGRect currentCropRect;
+@property (nonatomic, assign) NSInteger renderedPage;
+@property (nonatomic, assign) CGRect renderedBaseCropRect;
+@property (nonatomic, assign) CGRect renderedEffectiveCropRect;
+@property (nonatomic, assign) CGSize renderedViewportSize;
+@property (nonatomic, assign) CGSize renderedTargetFrameSize;
+@property (nonatomic, assign) K93PDFCropMode renderedCropMode;
+@property (nonatomic, assign) K93ThemeMode renderedThemeMode;
+@property (nonatomic, assign) BOOL renderedTwoColumn;
 @end
 
 @implementation K93PDFReaderViewController
@@ -30,6 +40,8 @@
     if (self) {
         _book = [book copy];
         _currentPage = MAX(0, book.currentPage);
+        _columnIndex = 0;
+        _renderedPage = -1;
     }
     return self;
 }
@@ -56,6 +68,7 @@
     self.scrollView.minimumZoomScale = 1.0;
     self.scrollView.maximumZoomScale = 8.0;
     self.scrollView.bouncesZoom = YES;
+    self.scrollView.decelerationRate = UIScrollViewDecelerationRateFast;
     self.scrollView.showsHorizontalScrollIndicator = NO;
     self.scrollView.showsVerticalScrollIndicator = NO;
     [self.view addSubview:self.scrollView];
@@ -79,7 +92,9 @@
     self.chrome = [[K93ReaderChrome alloc] init];
     self.chrome.delegate = self;
     self.chrome.footerVisible = self.settings.showFooter;
+    self.chrome.showProgressBar = YES;
     self.chrome.showHighlightButton = NO;
+    self.chrome.showSearchButton = NO;
     [self.chrome attachToView:self.view];
     [self.chrome setBookTitle:(self.book.title.length > 0 ? self.book.title : self.book.fileName)];
 
@@ -93,12 +108,22 @@
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     [self.navigationController setNavigationBarHidden:YES animated:animated];
+    if (self.pdfDoc && self.renderedPage == self.currentPage &&
+        !self.settings.twoPageSpread && self.scrollView.zoomScale <= 1.05 &&
+        self.lastViewportSize.width >= 10.0 && self.lastViewportSize.height >= 10.0) {
+        [self.pdfDoc preheatNeighborsForPage:self.currentPage
+                                viewportSize:self.lastViewportSize
+                                    cropMode:self.settings.pdfCropMode
+                                       theme:self.settings.themeMode];
+    }
 }
 
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
     [self persistProgress];
-    if (self.isMovingFromParentViewController) {
+    [self.pdfDoc cancelPendingPreheat];
+    [self.pdfDoc clearCache];
+    if (self.isMovingFromParentViewController || self.isBeingDismissed) {
         [self.tiledPDFView invalidate];
     }
 }
@@ -107,6 +132,7 @@
     [self.tiledPDFView invalidate];
     self.tiledPDFView = nil;
     [self.chrome detach];
+    [self.pdfDoc cancelPendingPreheat];
     [self.pdfDoc clearCache];
 }
 
@@ -146,85 +172,155 @@
     [self setNeedsStatusBarAppearanceUpdate];
 }
 
+- (CGRect)effectiveCropRectFromBaseCrop:(CGRect)baseCrop {
+    if (!self.settings.twoPageSpread || CGRectIsEmpty(baseCrop)) {
+        return baseCrop;
+    }
+    /* KOReader-style 2-Column split with slight 2% center overlap so no glyph gets clipped */
+    CGFloat halfW = baseCrop.size.width * 0.52;
+    if (self.columnIndex == 0) {
+        return CGRectMake(baseCrop.origin.x, baseCrop.origin.y, halfW, baseCrop.size.height);
+    }
+    return CGRectMake(baseCrop.origin.x + baseCrop.size.width - halfW,
+                      baseCrop.origin.y, halfW, baseCrop.size.height);
+}
+
 - (void)renderCurrentPageResetZoom:(BOOL)resetZoom {
     if (!self.pdfDoc || self.pdfDoc.pageCount <= 0) return;
 
     CGSize viewport = self.scrollView.bounds.size;
     if (viewport.width < 10.0 || viewport.height < 10.0) return;
 
-    if (resetZoom || self.scrollView.zoomScale != 1.0) {
-        self.scrollView.zoomScale = 1.0;
+    BOOL twoColumn = self.settings.twoPageSpread;
+    if (!twoColumn) {
+        self.columnIndex = 0;
     }
 
-    /* Safely cancel and dispose prior CATiledLayer before updating page geometry. */
-    if (self.tiledPDFView) {
-        [self.tiledPDFView invalidate];
-        [self.tiledPDFView removeFromSuperview];
-        self.tiledPDFView = nil;
+    /* Promote previous page's already-rendered 1x underlay as neighbor when stepping ±1 page. */
+    if (!twoColumn && !self.renderedTwoColumn &&
+        self.renderedPage >= 0 && labs(self.currentPage - self.renderedPage) == 1 &&
+        self.underlayImageView.image != nil && !CGRectIsEmpty(self.renderedBaseCropRect) &&
+        CGSizeEqualToSize(self.renderedViewportSize, viewport) &&
+        self.renderedCropMode == self.settings.pdfCropMode &&
+        self.renderedThemeMode == self.settings.themeMode) {
+        [self.pdfDoc seedPreheatUnderlay:self.underlayImageView.image
+                                cropRect:self.renderedBaseCropRect
+                                 forPage:self.renderedPage
+                            viewportSize:viewport
+                                cropMode:self.settings.pdfCropMode
+                                   theme:self.settings.themeMode];
     }
 
-    CGFloat screenScale = [UIScreen mainScreen].scale;
-    if (screenScale < 1.0) screenScale = 1.0;
-
-    CGRect cropBox = [self.pdfDoc autoCropBoxForPage:self.currentPage mode:self.settings.pdfCropMode];
-    if (CGRectIsEmpty(cropBox)) {
-        cropBox = [self.pdfDoc mediaBoxForPage:self.currentPage];
+    /* 1. Try instant zero-stall hit from background (page±1) pre-heat cache first. */
+    CGRect baseCrop = CGRectZero;
+    UIImage *underlay = nil;
+    if (!twoColumn) {
+        underlay = [self.pdfDoc preheatedUnderlayForPage:self.currentPage
+                                            viewportSize:viewport
+                                                cropMode:self.settings.pdfCropMode
+                                                   theme:self.settings.themeMode
+                                             outCropRect:&baseCrop];
     }
-    self.currentCropRect = cropBox;
 
-    CGFloat aspect = (cropBox.size.height > 0.0) ? (cropBox.size.width / cropBox.size.height) : 0.75;
-    CGSize targetFrameSize;
-    if (self.settings.pdfCropMode == K93PDFCropModeFitWidth) {
-        CGFloat fitH = viewport.width / MAX(0.1, aspect);
-        targetFrameSize = CGSizeMake(viewport.width, fitH);
-    } else {
-        if (viewport.width / viewport.height > aspect) {
-            targetFrameSize = CGSizeMake(viewport.height * aspect, viewport.height);
-        } else {
-            targetFrameSize = CGSizeMake(viewport.width, viewport.width / MAX(0.1, aspect));
+    if (CGRectIsEmpty(baseCrop)) {
+        baseCrop = [self.pdfDoc autoCropBoxForPage:self.currentPage mode:self.settings.pdfCropMode];
+        if (CGRectIsEmpty(baseCrop)) {
+            baseCrop = [self.pdfDoc mediaBoxForPage:self.currentPage];
         }
     }
 
-    /* 1. Paint fast 1x underlay immediately (hits LRU pre-render cache on page turns). */
-    UIImage *underlay = [self.pdfDoc renderPage:self.currentPage
-                                       cropRect:cropBox
-                                     targetSize:targetFrameSize
-                                          scale:screenScale
-                                          theme:self.settings.themeMode];
-    self.pageContainerView.frame = CGRectMake(0.0, 0.0, targetFrameSize.width, targetFrameSize.height);
-    self.underlayImageView.frame = self.pageContainerView.bounds;
-    self.underlayImageView.image = underlay;
+    CGRect effectiveCrop = [self effectiveCropRectFromBaseCrop:baseCrop];
+    self.currentCropRect = effectiveCrop;
 
-    /* 2. Mount crisp vector CATiledLayer view on top (transparent until tiles complete). */
-    K93TiledPDFView *tiled = [[K93TiledPDFView alloc] initWithFrame:self.pageContainerView.bounds
-                                                           document:self.pdfDoc
-                                                          pageIndex:self.currentPage
-                                                           cropRect:cropBox
-                                                              theme:self.settings.themeMode];
-    tiled.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    [self.pageContainerView addSubview:tiled];
-    self.tiledPDFView = tiled;
+    CGSize targetFrameSize = [K93PDFDocument targetSizeForCropRect:effectiveCrop
+                                                        inViewport:viewport
+                                                          cropMode:self.settings.pdfCropMode];
+    if (targetFrameSize.width < 1.0 || targetFrameSize.height < 1.0) {
+        return;
+    }
 
-    self.scrollView.contentSize = targetFrameSize;
-    [self centerPageContainerView];
-    if (resetZoom) {
+    if (underlay == nil) {
+        underlay = [self.pdfDoc renderUnderlayForPage:self.currentPage
+                                             cropRect:effectiveCrop
+                                           targetSize:targetFrameSize
+                                                theme:self.settings.themeMode];
+    }
+
+    /* Fast in-place theme refresh when page & geometry haven't changed (keeps user's zoom!). */
+    BOOL geometryUnchanged = (!resetZoom &&
+                              self.tiledPDFView != nil &&
+                              self.renderedPage == self.currentPage &&
+                              CGRectEqualToRect(self.renderedEffectiveCropRect, effectiveCrop) &&
+                              fabs(self.renderedTargetFrameSize.width - targetFrameSize.width) < 0.5 &&
+                              fabs(self.renderedTargetFrameSize.height - targetFrameSize.height) < 0.5);
+
+    if (geometryUnchanged) {
+        self.underlayImageView.image = underlay;
+        [self.tiledPDFView configureWithDocument:self.pdfDoc
+                                       pageIndex:self.currentPage
+                                        cropRect:effectiveCrop
+                                           theme:self.settings.themeMode];
+    } else {
+        /* Safely cancel and dispose prior CATiledLayer before updating page geometry (zero stale tile flash). */
+        if (self.tiledPDFView) {
+            [self.tiledPDFView invalidate];
+            [self.tiledPDFView removeFromSuperview];
+            self.tiledPDFView = nil;
+        }
+
+        if (self.scrollView.zoomScale != 1.0) {
+            self.scrollView.zoomScale = 1.0;
+        }
+
+        self.pageContainerView.frame = CGRectMake(0.0, 0.0, targetFrameSize.width, targetFrameSize.height);
+        self.underlayImageView.frame = self.pageContainerView.bounds;
+        self.underlayImageView.image = underlay;
+
+        /* 2. Mount crisp vector CATiledLayer view on top (transparent until tiles complete). */
+        K93TiledPDFView *tiled = [[K93TiledPDFView alloc] initWithFrame:self.pageContainerView.bounds
+                                                               document:self.pdfDoc
+                                                              pageIndex:self.currentPage
+                                                               cropRect:effectiveCrop
+                                                                  theme:self.settings.themeMode];
+        tiled.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        [self.pageContainerView addSubview:tiled];
+        self.tiledPDFView = tiled;
+
+        self.scrollView.contentSize = targetFrameSize;
+        [self centerPageContainerView];
         self.scrollView.contentOffset = CGPointZero;
     }
 
+    self.renderedPage = self.currentPage;
+    self.renderedBaseCropRect = baseCrop;
+    self.renderedEffectiveCropRect = effectiveCrop;
+    self.renderedViewportSize = viewport;
+    self.renderedTargetFrameSize = targetFrameSize;
+    self.renderedCropMode = self.settings.pdfCropMode;
+    self.renderedThemeMode = self.settings.themeMode;
+    self.renderedTwoColumn = twoColumn;
+
     NSString *chapterTitle = [self outlineTitleForPage:self.currentPage];
+    if (twoColumn) {
+        NSString *colTag = (self.columnIndex == 0) ? @"Col 1/2" : @"Col 2/2";
+        chapterTitle = (chapterTitle.length > 0)
+            ? [NSString stringWithFormat:@"%@ · %@", chapterTitle, colTag]
+            : colTag;
+    }
     [self.chrome updatePageIndex:self.currentPage
                       totalPages:self.pdfDoc.pageCount
                     chapterTitle:chapterTitle];
     [self updateBookmarkIndicator];
     [self persistProgress];
 
-    /* Background pre-render next page's 1x underlay for instant zero-flash turns. */
-    if (self.currentPage + 1 < self.pdfDoc.pageCount) {
-        [self.pdfDoc prerenderPageAsync:self.currentPage + 1
-                             targetSize:targetFrameSize
-                                  scale:screenScale
-                               cropMode:self.settings.pdfCropMode
-                                  theme:self.settings.themeMode];
+    /* 3. Background pre-heat (page+1) and (page-1) on low-priority serial queue (strict 2-page LRU). */
+    if (!twoColumn && self.scrollView.zoomScale <= 1.05) {
+        [self.pdfDoc preheatNeighborsForPage:self.currentPage
+                                viewportSize:viewport
+                                    cropMode:self.settings.pdfCropMode
+                                       theme:self.settings.themeMode];
+    } else {
+        [self.pdfDoc cancelPendingPreheat];
     }
 }
 
@@ -274,25 +370,51 @@
 - (void)goToPage:(NSInteger)pageIndex {
     if (!self.pdfDoc || self.pdfDoc.pageCount <= 0) return;
     NSInteger clamped = MAX(0, MIN(pageIndex, self.pdfDoc.pageCount - 1));
-    if (clamped == self.currentPage && self.underlayImageView.image != nil && self.tiledPDFView != nil) return;
+    if (clamped == self.currentPage && self.columnIndex == 0 &&
+        self.underlayImageView.image != nil && self.tiledPDFView != nil) {
+        return;
+    }
+    [self.pdfDoc cancelPendingPreheat];
     self.currentPage = clamped;
+    self.columnIndex = 0;
     [self renderCurrentPageResetZoom:YES];
+}
+
+- (BOOL)isSettingsCardPresented {
+    K93SettingsPanel *panel = self.activeSettingsPanel;
+    return (panel != nil && panel.parentViewController != nil);
 }
 
 #pragma mark - Zooming (CATiledLayer Vector 1.0x - 8.0x)
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch {
-    if (gestureRecognizer == self.doubleTapRecognizer && self.chrome.isHUDVisible) {
-        CGPoint pt = [touch locationInView:self.view];
-        if (CGRectContainsPoint(self.chrome.topBar.frame, pt) ||
-            CGRectContainsPoint(self.chrome.bottomScrubBar.frame, pt)) {
+    if (gestureRecognizer == self.doubleTapRecognizer) {
+        if ([self isSettingsCardPresented]) {
             return NO;
+        }
+        UIView *v = touch.view;
+        if ([v isKindOfClass:[UIControl class]]) {
+            return NO;
+        }
+        if (self.chrome.isHUDVisible) {
+            if ([v isDescendantOfView:self.chrome.topBar] ||
+                [v isDescendantOfView:self.chrome.bottomScrubBar]) {
+                return NO;
+            }
+            CGPoint pt = [touch locationInView:self.view];
+            if (CGRectContainsPoint(self.chrome.topBar.frame, pt) ||
+                CGRectContainsPoint(self.chrome.bottomScrubBar.frame, pt)) {
+                return NO;
+            }
         }
     }
     return YES;
 }
 
 - (void)handleDoubleTap:(UITapGestureRecognizer *)gr {
+    if ([self isSettingsCardPresented]) return;
+    [self.pdfDoc cancelPendingPreheat];
+
     if (self.scrollView.zoomScale > 1.05) {
         [self.scrollView setZoomScale:1.0 animated:YES];
     } else {
@@ -302,8 +424,10 @@
         CGSize targetSize = CGSizeMake(viewSize.width / zoomScale,
                                        viewSize.height / zoomScale);
         CGSize pageSize = self.pageContainerView.bounds.size;
-        CGFloat originX = pt.x - targetSize.width * 0.5;
-        CGFloat originY = pt.y - targetSize.height * 0.5;
+        CGFloat clampedX = MAX(0.0, MIN(pt.x, pageSize.width));
+        CGFloat clampedY = MAX(0.0, MIN(pt.y, pageSize.height));
+        CGFloat originX = clampedX - targetSize.width * 0.5;
+        CGFloat originY = clampedY - targetSize.height * 0.5;
         if (pageSize.width > targetSize.width) {
             originX = MAX(0.0, MIN(originX, pageSize.width - targetSize.width));
         } else {
@@ -324,6 +448,12 @@
     return self.pageContainerView;
 }
 
+- (void)scrollViewWillBeginZooming:(UIScrollView *)scrollView withView:(UIView *)view {
+    (void)scrollView;
+    (void)view;
+    [self.pdfDoc cancelPendingPreheat];
+}
+
 - (void)scrollViewDidZoom:(UIScrollView *)scrollView {
     (void)scrollView;
     [self centerPageContainerView];
@@ -332,21 +462,35 @@
 - (void)scrollViewDidEndZooming:(UIScrollView *)scrollView withView:(UIView *)view atScale:(CGFloat)scale {
     (void)scrollView;
     (void)view;
-    (void)scale;
     [self centerPageContainerView];
+    if (scale <= 1.05 && !self.settings.twoPageSpread &&
+        self.lastViewportSize.width >= 10.0 && self.lastViewportSize.height >= 10.0) {
+        [self.pdfDoc preheatNeighborsForPage:self.currentPage
+                                viewportSize:self.lastViewportSize
+                                    cropMode:self.settings.pdfCropMode
+                                       theme:self.settings.themeMode];
+    }
 }
 
 #pragma mark - K93ReaderChromeDelegate
 
 - (BOOL)readerChromeShouldHandleGestures:(K93ReaderChrome *)chrome {
     (void)chrome;
-    return (self.scrollView.zoomScale <= 1.05);
+    return (![self isSettingsCardPresented] && self.scrollView.zoomScale <= 1.05);
 }
 
 - (void)readerChromeDidRequestPreviousPage:(K93ReaderChrome *)chrome {
     (void)chrome;
+    if (self.settings.twoPageSpread && self.columnIndex > 0) {
+        self.columnIndex = 0;
+        [self renderCurrentPageResetZoom:YES];
+        return;
+    }
     if (self.currentPage > 0) {
-        [self goToPage:self.currentPage - 1];
+        [self.pdfDoc cancelPendingPreheat];
+        self.currentPage -= 1;
+        self.columnIndex = self.settings.twoPageSpread ? 1 : 0;
+        [self renderCurrentPageResetZoom:YES];
     } else {
         [self.chrome showToastMessage:@"First page"];
     }
@@ -354,8 +498,16 @@
 
 - (void)readerChromeDidRequestNextPage:(K93ReaderChrome *)chrome {
     (void)chrome;
+    if (self.settings.twoPageSpread && self.columnIndex == 0) {
+        self.columnIndex = 1;
+        [self renderCurrentPageResetZoom:YES];
+        return;
+    }
     if (self.pdfDoc && self.currentPage + 1 < self.pdfDoc.pageCount) {
-        [self goToPage:self.currentPage + 1];
+        [self.pdfDoc cancelPendingPreheat];
+        self.currentPage += 1;
+        self.columnIndex = 0;
+        [self renderCurrentPageResetZoom:YES];
     } else {
         [self.chrome showToastMessage:@"Last page"];
     }
@@ -364,6 +516,40 @@
 - (void)readerChrome:(K93ReaderChrome *)chrome didScrubToPageIndex:(NSInteger)pageIndex {
     (void)chrome;
     [self goToPage:pageIndex];
+}
+
+- (nullable NSString *)readerChrome:(K93ReaderChrome *)chrome previewSubtitleForPageIndex:(NSInteger)pageIndex {
+    (void)chrome;
+    NSString *title = [self outlineTitleForPage:pageIndex];
+    return title.length > 0 ? title : nil;
+}
+
+- (void)readerChromeDidRequestGoToPage:(K93ReaderChrome *)chrome {
+    (void)chrome;
+    if (!self.pdfDoc || self.pdfDoc.pageCount <= 0) return;
+    __weak typeof(self) weakSelf = self;
+    UIAlertController *alert = [K93ReaderChrome goToPageAlertWithCurrentPage:self.currentPage
+                                                                  totalPages:self.pdfDoc.pageCount
+                                                                   onConfirm:^(NSInteger pageIndex) {
+        [weakSelf goToPage:pageIndex];
+    }];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)readerChrome:(K93ReaderChrome *)chrome didSelectThemeMode:(K93ThemeMode)themeMode {
+    (void)chrome;
+    if (self.settings.themeMode == themeMode) return;
+    self.settings.themeMode = themeMode;
+    [[K93Database sharedDatabase] saveSettings:self.settings];
+    [K93Theme setSavedGlobalThemeMode:themeMode];
+    [self.pdfDoc cancelPendingPreheat];
+    [self applyTheme];
+    [self renderCurrentPageResetZoom:NO];
+}
+
+- (void)readerChromeDidTapSearch:(K93ReaderChrome *)chrome {
+    (void)chrome;
+    [self.chrome showToastMessage:@"Text search is for reflowable books"];
 }
 
 - (void)readerChrome:(K93ReaderChrome *)chrome didToggleHUD:(BOOL)visible {
@@ -375,6 +561,7 @@
 - (void)readerChromeDidTapBack:(K93ReaderChrome *)chrome {
     (void)chrome;
     [self persistProgress];
+    [self.pdfDoc cancelPendingPreheat];
     [self.navigationController popViewControllerAnimated:YES];
 }
 
@@ -408,6 +595,9 @@
                                                       bookmarks:[db bookmarksForBookId:self.book.bookId]
                                                      highlights:[db highlightsForBookId:self.book.bookId]
                                                   searchEnabled:NO];
+    tocVC.theme = [K93Theme themeForMode:self.settings.themeMode];
+    tocVC.currentPageIndex = self.currentPage;
+    tocVC.initialSegmentIndex = 0;
     __weak typeof(self) weakSelf = self;
     tocVC.onSelectTOCItem = ^(K93TOCItem *item) {
         if (item.pageIndex >= 0) [weakSelf goToPage:item.pageIndex];
@@ -426,22 +616,43 @@
 
 - (void)readerChromeDidTapSettings:(K93ReaderChrome *)chrome {
     (void)chrome;
+    if ([self isSettingsCardPresented]) {
+        [self.activeSettingsPanel dismissFloatingCardAnimated:YES];
+        self.activeSettingsPanel = nil;
+        return;
+    }
     K93SettingsPanel *panel = [[K93SettingsPanel alloc] initWithSettings:self.settings
                                                                     mode:K93SettingsPanelModePDF];
+    panel.showProgressBar = self.chrome.showProgressBar;
     __weak typeof(self) weakSelf = self;
+    panel.onProgressBarChanged = ^(BOOL showProgressBar) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf.chrome.showProgressBar = showProgressBar;
+    };
     panel.onSettingsChanged = ^(K93BookSettings *updated) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) return;
+        BOOL cropOrLayoutChanged = (strongSelf.settings.pdfCropMode != updated.pdfCropMode ||
+                                    strongSelf.settings.twoPageSpread != updated.twoPageSpread ||
+                                    strongSelf.settings.showFooter != updated.showFooter);
+        BOOL themeChanged = (strongSelf.settings.themeMode != updated.themeMode);
         strongSelf.settings = updated;
         strongSelf.chrome.footerVisible = updated.showFooter;
         [[K93Database sharedDatabase] saveSettings:updated];
+        if (themeChanged) {
+            [K93Theme setSavedGlobalThemeMode:updated.themeMode];
+        }
+        if (cropOrLayoutChanged || themeChanged) {
+            [strongSelf.pdfDoc cancelPendingPreheat];
+        }
         [strongSelf applyTheme];
         [strongSelf.view setNeedsLayout];
-        [strongSelf renderCurrentPageResetZoom:YES];
+        [strongSelf renderCurrentPageResetZoom:cropOrLayoutChanged];
     };
-    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:panel];
-    nav.modalPresentationStyle = UIModalPresentationFormSheet;
-    [self presentViewController:nav animated:YES completion:nil];
+    self.activeSettingsPanel = panel;
+    [panel presentAsFloatingCardFromViewController:self
+                                        anchorRect:[self.chrome settingsButtonRectInHostView]];
 }
 
 - (void)readerChromeDidTapSync:(K93ReaderChrome *)chrome {
@@ -485,8 +696,13 @@
         }];
     }]];
     [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-    sheet.popoverPresentationController.sourceView = self.chrome.topBar;
-    sheet.popoverPresentationController.sourceRect = CGRectMake(CGRectGetWidth(self.view.bounds) - 60.0, 44.0, 44.0, 20.0);
+    if (self.chrome.syncButton) {
+        sheet.popoverPresentationController.sourceView = self.chrome.syncButton;
+        sheet.popoverPresentationController.sourceRect = self.chrome.syncButton.bounds;
+    } else {
+        sheet.popoverPresentationController.sourceView = self.chrome.topBar;
+        sheet.popoverPresentationController.sourceRect = CGRectMake(CGRectGetWidth(self.view.bounds) - 60.0, 44.0, 44.0, 20.0);
+    }
     [self presentViewController:sheet animated:YES completion:nil];
 }
 

@@ -10,6 +10,7 @@
 @interface K93RTFParser : NSObject
 
 + (K93TextDocument *)parseRTFAtPath:(NSString *)filePath error:(NSError **)error;
++ (K93TextDocument *)parseRTFAtPath:(NSString *)filePath targetChapter:(NSInteger)targetChapter error:(NSError **)error;
 
 /*
  * Fast metadata-only scan (stops early after \info or 256 KB).

@@ -4,6 +4,8 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+FOUNDATION_EXPORT NSString * const K93ThemeDidChangeNotification;
+
 @interface K93Theme : NSObject
 
 @property (nonatomic, assign, readonly) K93ThemeMode mode;
@@ -17,11 +19,24 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, strong, readonly) UIColor *chromeBackgroundColor;
 @property (nonatomic, strong, readonly) UIColor *codeBackgroundColor;
 @property (nonatomic, strong, readonly) UIColor *highlightColor;
+
+/* v0.3.0 refined Library & Frosted Chrome palette */
+@property (nonatomic, strong, readonly) UIColor *libraryBackgroundColor;
+@property (nonatomic, strong, readonly) UIColor *libraryCardColor;
+@property (nonatomic, strong, readonly) UIColor *libraryChipBackgroundColor;
+@property (nonatomic, strong, readonly) UIColor *libraryChipSelectedColor;
+@property (nonatomic, strong, readonly) UIColor *libraryChipSelectedTextColor;
+@property (nonatomic, strong, readonly) UIColor *progressTrackColor;
+@property (nonatomic, assign, readonly) UIBlurEffectStyle blurEffectStyle;
+
 @property (nonatomic, assign, readonly) UIStatusBarStyle statusBarStyle;
 @property (nonatomic, assign, readonly) BOOL isDark;
 
 + (instancetype)themeForMode:(K93ThemeMode)mode;
 + (NSArray<K93Theme *> *)allThemes;
++ (K93ThemeMode)savedGlobalThemeMode;
++ (void)setSavedGlobalThemeMode:(K93ThemeMode)mode;
++ (instancetype)currentGlobalTheme;
 
 - (void)applyToTextLayoutConfig:(K93TextLayoutConfig *)config;
 

@@ -1,14 +1,21 @@
 #import <UIKit/UIKit.h>
+#import "K93BookModel.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
 @interface K93OPDSViewController : UITableViewController
 
+@property (nonatomic, assign) K93ThemeMode themeMode;
+
 /* Initialize showing saved root OPDS catalogs. */
 - (instancetype)initWithCatalogList;
+- (instancetype)initWithCatalogListForThemeMode:(K93ThemeMode)themeMode;
 
 /* Initialize drilling into a specific OPDS Atom feed URL. */
 - (instancetype)initWithFeedURL:(NSString *)urlString title:(NSString *)title;
+- (instancetype)initWithFeedURL:(NSString *)urlString
+                          title:(NSString *)title
+                      themeMode:(K93ThemeMode)themeMode;
 
 @end
 

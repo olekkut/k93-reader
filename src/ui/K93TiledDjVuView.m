@@ -7,8 +7,10 @@
     K93DjVuDocument *_document;
     NSInteger _pageIndex;
     CGRect _cropRect;
+    CGRect _renderBounds;
     K93ThemeMode _themeMode;
-    NSUInteger _generation;
+    uint64_t _generation;
+    BOOL _invalidated;
 }
 @end
 
@@ -18,33 +20,133 @@
     return [CATiledLayer class];
 }
 
+- (void)commonInit {
+    _stateLock = [[NSLock alloc] init];
+    _pageIndex = -1;
+    _cropRect = CGRectZero;
+    _renderBounds = self.bounds;
+    _themeMode = K93ThemeModeDay;
+    _generation = 1;
+    _invalidated = NO;
+
+    self.opaque = NO;
+    self.backgroundColor = [UIColor clearColor];
+    self.userInteractionEnabled = NO;
+    self.contentMode = UIViewContentModeRedraw;
+
+    CGFloat scale = [UIScreen mainScreen].scale;
+    if (scale < 1.0) {
+        scale = 1.0;
+    }
+
+    CATiledLayer *tiledLayer = (CATiledLayer *)self.layer;
+    tiledLayer.levelsOfDetail = 4;
+    tiledLayer.levelsOfDetailBias = 3;
+    tiledLayer.tileSize = CGSizeMake(512.0, 512.0);
+    tiledLayer.contentsScale = scale;
+    self.contentScaleFactor = scale;
+}
+
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
     if (self) {
-        _stateLock = [[NSLock alloc] init];
-        _pageIndex = -1;
-        _cropRect = CGRectZero;
-        _themeMode = K93ThemeModeDay;
-        _generation = 0;
+        [self commonInit];
+    }
+    return self;
+}
 
-        self.opaque = NO;
-        self.backgroundColor = [UIColor clearColor];
-        self.userInteractionEnabled = NO;
-
-        CATiledLayer *tiledLayer = (CATiledLayer *)self.layer;
-        tiledLayer.levelsOfDetail = 4;
-        tiledLayer.levelsOfDetailBias = 3;
-        tiledLayer.tileSize = CGSizeMake(512.0, 512.0);
-        CGFloat scale = [UIScreen mainScreen].scale;
-        tiledLayer.contentsScale = (scale > 0.0) ? scale : 1.0;
-        self.contentScaleFactor = tiledLayer.contentsScale;
+- (instancetype)initWithFrame:(CGRect)frame
+                     document:(K93DjVuDocument *)document
+                    pageIndex:(NSInteger)pageIndex
+                     cropRect:(CGRect)cropRect
+                        theme:(K93ThemeMode)theme {
+    self = [super initWithFrame:frame];
+    if (self) {
+        [self commonInit];
+        [self configureWithDocument:document pageIndex:pageIndex cropRect:cropRect theme:theme];
     }
     return self;
 }
 
 - (void)dealloc {
-    [self cancelAndClear];
-    self.layer.delegate = nil;
+    [_stateLock lock];
+    _invalidated = YES;
+    _generation++;
+    _document = nil;
+    _pageIndex = -1;
+    _cropRect = CGRectZero;
+    [_stateLock unlock];
+
+    if (self.layer.delegate == self) {
+        self.layer.delegate = nil;
+    }
+    self.layer.contents = nil;
+}
+
+- (K93DjVuDocument *)djvuDocument {
+    [_stateLock lock];
+    K93DjVuDocument *doc = _document;
+    [_stateLock unlock];
+    return doc;
+}
+
+- (NSInteger)pageIndex {
+    [_stateLock lock];
+    NSInteger idx = _pageIndex;
+    [_stateLock unlock];
+    return idx;
+}
+
+- (CGRect)cropRect {
+    [_stateLock lock];
+    CGRect r = _cropRect;
+    [_stateLock unlock];
+    return r;
+}
+
+- (K93ThemeMode)themeMode {
+    [_stateLock lock];
+    K93ThemeMode m = _themeMode;
+    [_stateLock unlock];
+    return m;
+}
+
+- (void)setFrame:(CGRect)frame {
+    CGSize oldSize = self.bounds.size;
+    [super setFrame:frame];
+    CGSize newSize = self.bounds.size;
+    BOOL sizeChanged = (fabs(oldSize.width - newSize.width) > 0.5 ||
+                        fabs(oldSize.height - newSize.height) > 0.5);
+    [_stateLock lock];
+    _renderBounds = self.bounds;
+    BOOL shouldClear = (sizeChanged && !_invalidated);
+    if (shouldClear) {
+        _generation++;
+    }
+    [_stateLock unlock];
+    if (shouldClear && [NSThread isMainThread]) {
+        self.layer.contents = nil;
+        [self.layer setNeedsDisplay];
+    }
+}
+
+- (void)setBounds:(CGRect)bounds {
+    CGSize oldSize = self.bounds.size;
+    [super setBounds:bounds];
+    CGSize newSize = bounds.size;
+    BOOL sizeChanged = (fabs(oldSize.width - newSize.width) > 0.5 ||
+                        fabs(oldSize.height - newSize.height) > 0.5);
+    [_stateLock lock];
+    _renderBounds = bounds;
+    BOOL shouldClear = (sizeChanged && !_invalidated);
+    if (shouldClear) {
+        _generation++;
+    }
+    [_stateLock unlock];
+    if (shouldClear && [NSThread isMainThread]) {
+        self.layer.contents = nil;
+        [self.layer setNeedsDisplay];
+    }
 }
 
 - (void)configureWithDocument:(nullable K93DjVuDocument *)document
@@ -56,11 +158,20 @@
     _document = document;
     _pageIndex = pageIndex;
     _cropRect = cropRect;
+    _renderBounds = self.bounds;
     _themeMode = theme;
+    _invalidated = NO;
     [_stateLock unlock];
 
-    self.layer.contents = nil;
-    [self.layer setNeedsDisplay];
+    if ([NSThread isMainThread]) {
+        self.layer.contents = nil;
+        [self.layer setNeedsDisplay];
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.layer.contents = nil;
+            [self.layer setNeedsDisplay];
+        });
+    }
 }
 
 - (void)cancelAndClear {
@@ -71,7 +182,37 @@
     _cropRect = CGRectZero;
     [_stateLock unlock];
 
-    self.layer.contents = nil;
+    if ([NSThread isMainThread]) {
+        self.layer.contents = nil;
+    } else {
+        CALayer *layer = self.layer;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            layer.contents = nil;
+        });
+    }
+}
+
+- (void)invalidate {
+    [_stateLock lock];
+    _invalidated = YES;
+    _generation++;
+    _document = nil;
+    _pageIndex = -1;
+    _cropRect = CGRectZero;
+    [_stateLock unlock];
+
+    if ([NSThread isMainThread]) {
+        if (self.layer.delegate == self) {
+            self.layer.delegate = nil;
+        }
+        self.layer.contents = nil;
+    } else {
+        CALayer *layer = self.layer;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            layer.delegate = nil;
+            layer.contents = nil;
+        });
+    }
 }
 
 /* Override drawRect: empty so UIKit delegates tile rendering to drawLayer:inContext: */
@@ -80,31 +221,41 @@
 }
 
 - (void)drawLayer:(CALayer *)layer inContext:(CGContextRef)ctx {
+    if (ctx == NULL) {
+        return;
+    }
+
     K93DjVuDocument *doc = nil;
     NSInteger pageIdx = -1;
     CGRect crop = CGRectZero;
+    CGRect viewBounds = CGRectZero;
     K93ThemeMode theme = K93ThemeModeDay;
-    NSUInteger gen = 0;
+    uint64_t gen = 0;
+    BOOL isInvalid = YES;
 
     [_stateLock lock];
+    isInvalid = _invalidated;
     doc = _document;
     pageIdx = _pageIndex;
     crop = _cropRect;
+    viewBounds = _renderBounds;
     theme = _themeMode;
     gen = _generation;
     [_stateLock unlock];
 
-    if (!doc || pageIdx < 0 || CGRectIsEmpty(crop)) {
+    if (isInvalid || !doc || pageIdx < 0 || CGRectIsEmpty(crop)) {
         return;
     }
 
-    CGRect layerBounds = layer.bounds;
-    if (layerBounds.size.width <= 1.0 || layerBounds.size.height <= 1.0) {
+    if (CGRectIsEmpty(viewBounds)) {
+        viewBounds = layer.bounds;
+    }
+    if (viewBounds.size.width <= 1.0 || viewBounds.size.height <= 1.0) {
         return;
     }
 
     CGRect clipBox = CGContextGetClipBoundingBox(ctx);
-    CGRect drawRect = CGRectIntersection(clipBox, layerBounds);
+    CGRect drawRect = CGRectIntersection(clipBox, viewBounds);
     if (CGRectIsEmpty(drawRect) || drawRect.size.width < 0.5 || drawRect.size.height < 0.5) {
         return;
     }
@@ -121,27 +272,34 @@
         return;
     }
 
-    CGRect normalizedTile = CGRectMake((drawRect.origin.x - layerBounds.origin.x) / layerBounds.size.width,
-                                       (drawRect.origin.y - layerBounds.origin.y) / layerBounds.size.height,
-                                       drawRect.size.width / layerBounds.size.width,
-                                       drawRect.size.height / layerBounds.size.height);
+    CGRect normalizedTile = CGRectMake((drawRect.origin.x - viewBounds.origin.x) / viewBounds.size.width,
+                                       (drawRect.origin.y - viewBounds.origin.y) / viewBounds.size.height,
+                                       drawRect.size.width / viewBounds.size.width,
+                                       drawRect.size.height / viewBounds.size.height);
+
+    __weak typeof(self) weakSelf = self;
+    BOOL (^cancelBlock)(void) = ^BOOL {
+        K93TiledDjVuView *strongSelf = weakSelf;
+        if (!strongSelf) {
+            return YES;
+        }
+        [strongSelf->_stateLock lock];
+        BOOL cancelled = (strongSelf->_invalidated || strongSelf->_generation != gen || strongSelf->_document == nil);
+        [strongSelf->_stateLock unlock];
+        return cancelled;
+    };
 
     CGImageRef tileImg = [doc createTileImageForPage:pageIdx
                                             cropRect:crop
                                       normalizedTile:normalizedTile
                                            pixelSize:pixelSize
-                                               theme:theme];
+                                               theme:theme
+                                         cancelCheck:cancelBlock];
     if (!tileImg) {
         return;
     }
 
-    /* Drop stale tile if page changed or view invalidated while decoding */
-    BOOL stale = NO;
-    [_stateLock lock];
-    stale = (_generation != gen || _document == nil);
-    [_stateLock unlock];
-
-    if (!stale) {
+    if (!cancelBlock()) {
         CGContextSaveGState(ctx);
         CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
         /* Flip vertically around drawRect because UIView's CGContext has top-left origin */

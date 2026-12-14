@@ -40,7 +40,8 @@ typedef NS_ENUM(NSInteger, K93SortOrder) {
     K93SortOrderRecent = 0,
     K93SortOrderTitle  = 1,
     K93SortOrderAuthor = 2,
-    K93SortOrderFormat = 3
+    K93SortOrderFormat = 3,
+    K93SortOrderSize   = 4
 };
 
 typedef NS_ENUM(NSInteger, K93TextAlignment) {
@@ -135,6 +136,28 @@ FOUNDATION_EXPORT K93BookFormat K93BookFormatFromString(NSString *str);
 @property (nonatomic, copy) NSString *chapterTitle;
 @end
 
+#pragma mark - Pagination & Diagnostics Cache Models (v0.3.0)
+
+@interface K93ChapterCacheEntry : NSObject <NSCopying>
+@property (nonatomic, assign) int64_t bookId;
+@property (nonatomic, assign) double fileMtime;
+@property (nonatomic, assign) int64_t fileSize;
+@property (nonatomic, copy) NSString *fontKey;
+@property (nonatomic, copy) NSString *viewportKey;
+@property (nonatomic, copy) NSArray<NSNumber *> *chapterPageCounts; /* NSInteger page count per chapter */
+@property (nonatomic, assign) NSInteger totalPages;
+@property (nonatomic, copy) NSString *tocJSON;
+@property (nonatomic, assign) double updatedAt;
+@end
+
+@interface K93CacheStats : NSObject
+@property (nonatomic, assign) NSInteger bookCount;
+@property (nonatomic, assign) int64_t libraryTotalBytes;
+@property (nonatomic, assign) NSInteger coverDiskFileCount;
+@property (nonatomic, assign) int64_t coverDiskBytes;
+@property (nonatomic, assign) NSInteger chapterCacheEntryCount;
+@end
+
 #pragma mark - Structured Reflowable Document Models (EPUB / MD / TXT)
 
 typedef NS_ENUM(NSInteger, K93TextBlockType) {
@@ -180,10 +203,18 @@ typedef NS_OPTIONS(NSUInteger, K93InlineStyleMask) {
 @property (nonatomic, copy) NSString *title;
 @property (nonatomic, copy) NSString *href;
 @property (nonatomic, copy) NSArray<K93TextBlock *> *blocks;
+@property (nonatomic, assign) BOOL isLoaded; /* YES once blocks are materialized (default YES) */
+@property (nonatomic, assign) NSUInteger estimatedCharCount;
 - (NSString *)plainText;
 @end
 
 typedef NSData *(^K93ResourceLoaderBlock)(NSString *href);
+typedef NSArray<K93TextBlock *> *(^K93ChapterBlocksLoaderBlock)(NSInteger chapterIndex);
+typedef void (^K93DocumentCompletionProgressBlock)(NSArray<K93TextChapter *> *chapters,
+                                                   NSArray<K93TOCItem *> *toc,
+                                                   BOOL finished);
+typedef void (^K93DocumentBackgroundCompleteBlock)(BOOL (^shouldCancel)(void),
+                                                   K93DocumentCompletionProgressBlock progress);
 
 @interface K93TextDocument : NSObject
 @property (nonatomic, copy) NSString *filePath;
@@ -195,7 +226,17 @@ typedef NSData *(^K93ResourceLoaderBlock)(NSString *href);
 @property (nonatomic, copy) NSArray<K93TextChapter *> *chapters;
 @property (nonatomic, copy) NSArray<K93TOCItem *> *tableOfContents;
 @property (nonatomic, copy) K93ResourceLoaderBlock resourceLoader;
+@property (nonatomic, copy) K93ChapterBlocksLoaderBlock chapterLoader;
+@property (nonatomic, assign) BOOL isPartialDocument;
+@property (nonatomic, copy) K93DocumentBackgroundCompleteBlock backgroundCompleteLoader;
 
 /* Lazily loads embedded resource bytes (e.g., EPUB inline images from ZIP). */
 - (NSData *)resourceDataForHref:(NSString *)href;
+
+/* Materializes blocks for chapterIndex via chapterLoader if !chapter.isLoaded. Thread-safe. */
+- (K93TextChapter *)ensureChapterLoaded:(NSInteger)chapterIndex;
+
+/* JSON serialization helpers for SQLite v2 chapter_cache TOC persistence. */
++ (NSString *)serializeTOCToJSON:(NSArray<K93TOCItem *> *)toc;
++ (NSArray<K93TOCItem *> *)deserializeTOCFromJSON:(NSString *)json;
 @end

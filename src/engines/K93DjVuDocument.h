@@ -9,9 +9,10 @@ NS_ASSUME_NONNULL_BEGIN
  * Native DjVuLibre (ddjvuapi) rendering engine with:
  * - Page count, upright dimensions & DPI, DjVu metadata & outline (TOC)
  * - Smart Auto-Margin-Crop (per-page & odd/even consistent bounding box)
- * - On-demand zoomed sub-rectangle tile rendering via ddjvu_page_render()
+ * - On-demand zoomed sub-rectangle tile rendering via ddjvu_page_render() with cancelCheck
  * - Fast Night, Sepia & E-Ink RGBA pixel LUT filters
- * - Bounded memory caches (< 16 MB total bitmap + 8 MB DjVuLibre cache) for 512 MB iPad 2
+ * - Background (page+1)/(page-1) underlay & Auto-Crop pre-heat with generation cancellation
+ * - Bounded memory caches (strict 2-page LRU cap + 8 MB DjVuLibre cache) for 512 MB iPad 2
  */
 @interface K93DjVuDocument : NSObject
 
@@ -40,6 +41,11 @@ NS_ASSUME_NONNULL_BEGIN
  */
 - (CGRect)autoCropBoxForPage:(NSInteger)pageIndex mode:(K93PDFCropMode)cropMode;
 
+/* Computes aspect-fitted 1x underlay target size for cropRect inside viewportSize. */
++ (CGSize)targetSizeForCropRect:(CGRect)cropRect
+                     inViewport:(CGSize)viewportSize
+                       cropMode:(K93PDFCropMode)cropMode;
+
 /* Renders page into UIImage (1x fast underlay / cached render) with crop mode and theme LUT. */
 - (nullable UIImage *)renderPage:(NSInteger)pageIndex
                       targetSize:(CGSize)targetSize
@@ -54,6 +60,12 @@ NS_ASSUME_NONNULL_BEGIN
                            scale:(CGFloat)scale
                            theme:(K93ThemeMode)theme;
 
+/* Renders a 1x underlay UIImage directly without populating the legacy LRU cache. */
+- (nullable UIImage *)renderUnderlayForPage:(NSInteger)pageIndex
+                                   cropRect:(CGRect)cropRect
+                                 targetSize:(CGSize)targetSize
+                                      theme:(K93ThemeMode)theme;
+
 /*
  * Direct on-demand tile renderer for CATiledLayer:
  * Renders normalizedTile (in [0..1] x [0..1] relative to cropRect, top-left origin)
@@ -66,7 +78,55 @@ NS_ASSUME_NONNULL_BEGIN
                                     pixelSize:(CGSize)pixelSize
                                         theme:(K93ThemeMode)theme CF_RETURNS_RETAINED;
 
-/* Background pre-render into strict 2-page LRU cache (< 16 MB budget). */
+- (nullable CGImageRef)createTileImageForPage:(NSInteger)pageIndex
+                                     cropRect:(CGRect)cropRect
+                               normalizedTile:(CGRect)normalizedTile
+                                    pixelSize:(CGSize)pixelSize
+                                        theme:(K93ThemeMode)theme
+                                  cancelCheck:(nullable BOOL (^)(void))cancelCheck CF_RETURNS_RETAINED;
+
+/*
+ * Asynchronously pre-heats (pageIndex + 1) and (pageIndex - 1) on a low-priority serial GCD queue:
+ * - Computes Smart Auto-Crop rect and renders 1x underlay UIImage without disturbing _activePage.
+ * - Bumps generation token to cleanly cancel/supersede any older in-flight pre-heat work.
+ * - Immediately evicts cached entries outside {pageIndex - 1, pageIndex + 1} (strict 2-page cap).
+ */
+- (void)preheatNeighborsForPage:(NSInteger)pageIndex
+                   viewportSize:(CGSize)viewportSize
+                       cropMode:(K93PDFCropMode)cropMode
+                          theme:(K93ThemeMode)theme;
+
+/*
+ * Synchronous lookup of a pre-heated 1x underlay + Auto-Crop rect (never blocks on decode queue).
+ * Returns nil on cache miss; on hit, populates outCropRect (if non-NULL) and returns cached UIImage.
+ */
+- (nullable UIImage *)preheatedUnderlayForPage:(NSInteger)pageIndex
+                                  viewportSize:(CGSize)viewportSize
+                                      cropMode:(K93PDFCropMode)cropMode
+                                         theme:(K93ThemeMode)theme
+                                   outCropRect:(nullable CGRect *)outCropRect;
+
+/*
+ * Seeds an already-rendered 1x underlay & cropRect into the pre-heat cache (e.g., promoting
+ * the previous page as the (page-1) neighbor on turn) while enforcing the strict 2-page LRU cap.
+ */
+- (void)seedPreheatUnderlay:(UIImage *)image
+                   cropRect:(CGRect)cropRect
+                    forPage:(NSInteger)pageIndex
+               viewportSize:(CGSize)viewportSize
+                   cropMode:(K93PDFCropMode)cropMode
+                      theme:(K93ThemeMode)theme;
+
+/* Cancels any pending/in-flight background pre-heat work via generation token bump. */
+- (void)cancelPendingPreheat;
+
+/* Pre-heat cache introspection & deterministic test synchronization (thread-safe). */
+@property (nonatomic, readonly) NSUInteger preheatCacheCount;
+@property (nonatomic, readonly) NSUInteger preheatCacheBytes;
+- (BOOL)hasPreheatedPage:(NSInteger)pageIndex;
+- (BOOL)waitForPreheatWithTimeout:(NSTimeInterval)timeout;
+
+/* Legacy background pre-render into strict 2-page LRU cache (kept for backwards compatibility). */
 - (void)prerenderPageAsync:(NSInteger)pageIndex
                 targetSize:(CGSize)targetSize
                      scale:(CGFloat)scale
@@ -76,7 +136,7 @@ NS_ASSUME_NONNULL_BEGIN
 /* Cover thumbnail for library grid/list. */
 - (nullable UIImage *)thumbnailForCoverSize:(CGSize)size;
 
-/* Flushes LRU bitmap cache and DjVuLibre internal cache immediately (call on memory warning). */
+/* Flushes pre-heat, legacy LRU, crop caches and DjVuLibre internal cache immediately. */
 - (void)clearCache;
 
 /* Self-test helper: verifies open, page count, dimensions, Auto-Crop, and 4x zoomed tile render. */

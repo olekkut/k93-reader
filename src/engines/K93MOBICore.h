@@ -122,6 +122,17 @@ k93_mobi_error_t k93_mobi_decompress_text(const uint8_t *file_data,
                                           size_t *out_len);
 
 /*
+ * Decompresses at most max_records text records (0 = all records) for fast cold/warm Chapter 0 open.
+ * Caller frees *out_text with free(). Output is NUL-terminated.
+ */
+k93_mobi_error_t k93_mobi_decompress_text_prefix(const uint8_t *file_data,
+                                                 size_t file_len,
+                                                 const k93_mobi_info_t *info,
+                                                 uint32_t max_records,
+                                                 uint8_t **out_text,
+                                                 size_t *out_len);
+
+/*
  * Retrieve pointer and length of PDB image record for a 0-based image offset
  * (i.e. record index = first_image_index + image_offset).
  * Note: HTML `recindex="00001"` is 1-based, so pass image_offset = recindex - 1.

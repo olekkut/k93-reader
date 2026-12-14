@@ -111,17 +111,41 @@
 }
 
 - (void)setFrame:(CGRect)frame {
+    CGSize oldSize = self.bounds.size;
     [super setFrame:frame];
+    CGSize newSize = self.bounds.size;
+    BOOL sizeChanged = (fabs(oldSize.width - newSize.width) > 0.5 ||
+                        fabs(oldSize.height - newSize.height) > 0.5);
     [_stateLock lock];
     _renderBounds = self.bounds;
+    BOOL shouldClear = (sizeChanged && !_invalidated);
+    if (shouldClear) {
+        _generation++;
+    }
     [_stateLock unlock];
+    if (shouldClear && [NSThread isMainThread]) {
+        self.layer.contents = nil;
+        [self.layer setNeedsDisplay];
+    }
 }
 
 - (void)setBounds:(CGRect)bounds {
+    CGSize oldSize = self.bounds.size;
     [super setBounds:bounds];
+    CGSize newSize = bounds.size;
+    BOOL sizeChanged = (fabs(oldSize.width - newSize.width) > 0.5 ||
+                        fabs(oldSize.height - newSize.height) > 0.5);
     [_stateLock lock];
     _renderBounds = bounds;
+    BOOL shouldClear = (sizeChanged && !_invalidated);
+    if (shouldClear) {
+        _generation++;
+    }
     [_stateLock unlock];
+    if (shouldClear && [NSThread isMainThread]) {
+        self.layer.contents = nil;
+        [self.layer setNeedsDisplay];
+    }
 }
 
 - (void)configureWithDocument:(nullable K93PDFDocument *)document

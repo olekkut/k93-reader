@@ -199,6 +199,38 @@ K93BookFormat K93BookFormatFromString(NSString *str) {
 @implementation K93SearchResult
 @end
 
+@implementation K93ChapterCacheEntry
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _fontKey = @"";
+        _viewportKey = @"";
+        _chapterPageCounts = @[];
+        _tocJSON = @"[]";
+    }
+    return self;
+}
+
+- (id)copyWithZone:(NSZone *)zone {
+    K93ChapterCacheEntry *c = [[[self class] allocWithZone:zone] init];
+    c.bookId = self.bookId;
+    c.fileMtime = self.fileMtime;
+    c.fileSize = self.fileSize;
+    c.fontKey = self.fontKey;
+    c.viewportKey = self.viewportKey;
+    c.chapterPageCounts = self.chapterPageCounts;
+    c.totalPages = self.totalPages;
+    c.tocJSON = self.tocJSON;
+    c.updatedAt = self.updatedAt;
+    return c;
+}
+
+@end
+
+@implementation K93CacheStats
+@end
+
 @implementation K93InlineSpan
 @end
 
@@ -223,6 +255,8 @@ K93BookFormat K93BookFormatFromString(NSString *str) {
         _title = @"";
         _href = @"";
         _blocks = @[];
+        _isLoaded = YES;
+        _estimatedCharCount = 0;
     }
     return self;
 }
@@ -261,6 +295,90 @@ K93BookFormat K93BookFormatFromString(NSString *str) {
         return nil;
     }
     return self.resourceLoader(href);
+}
+
+- (K93TextChapter *)ensureChapterLoaded:(NSInteger)chapterIndex {
+    NSArray<K93TextChapter *> *chs = self.chapters;
+    if (chapterIndex < 0 || (NSUInteger)chapterIndex >= chs.count) {
+        return nil;
+    }
+    K93TextChapter *ch = chs[(NSUInteger)chapterIndex];
+    if (ch.isLoaded) {
+        return ch;
+    }
+    K93ChapterBlocksLoaderBlock loader = self.chapterLoader;
+    if (loader == nil) {
+        ch.isLoaded = YES;
+        return ch;
+    }
+    @synchronized(self) {
+        if (!ch.isLoaded) {
+            NSArray<K93TextBlock *> *loaded = loader(chapterIndex);
+            ch.blocks = loaded ?: @[];
+            ch.isLoaded = YES;
+        }
+    }
+    return ch;
+}
+
+static NSDictionary *K93TOCToDict(K93TOCItem *item) {
+    NSMutableArray *childDicts = [NSMutableArray arrayWithCapacity:item.children.count];
+    for (K93TOCItem *c in item.children) {
+        [childDicts addObject:K93TOCToDict(c)];
+    }
+    return @{
+        @"t": item.title ?: @"",
+        @"h": item.href ?: @"",
+        @"c": @(item.chapterIndex),
+        @"p": @(item.pageIndex),
+        @"l": @(item.level),
+        @"k": childDicts
+    };
+}
+
+static K93TOCItem *K93TOCFromDict(NSDictionary *d) {
+    if (![d isKindOfClass:[NSDictionary class]]) return nil;
+    K93TOCItem *item = [[K93TOCItem alloc] init];
+    item.title = [d[@"t"] isKindOfClass:[NSString class]] ? d[@"t"] : @"";
+    item.href = [d[@"h"] isKindOfClass:[NSString class]] ? d[@"h"] : @"";
+    item.chapterIndex = [d[@"c"] integerValue];
+    item.pageIndex = [d[@"p"] integerValue];
+    item.level = [d[@"l"] integerValue];
+    NSArray *kids = [d[@"k"] isKindOfClass:[NSArray class]] ? d[@"k"] : nil;
+    if (kids.count > 0) {
+        NSMutableArray<K93TOCItem *> *arr = [NSMutableArray arrayWithCapacity:kids.count];
+        for (id k in kids) {
+            K93TOCItem *child = K93TOCFromDict(k);
+            if (child) [arr addObject:child];
+        }
+        item.children = arr;
+    }
+    return item;
+}
+
++ (NSString *)serializeTOCToJSON:(NSArray<K93TOCItem *> *)toc {
+    if (toc.count == 0) return @"[]";
+    NSMutableArray *arr = [NSMutableArray arrayWithCapacity:toc.count];
+    for (K93TOCItem *item in toc) {
+        [arr addObject:K93TOCToDict(item)];
+    }
+    NSData *data = [NSJSONSerialization dataWithJSONObject:arr options:0 error:nil];
+    if (data.length == 0) return @"[]";
+    return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] ?: @"[]";
+}
+
++ (NSArray<K93TOCItem *> *)deserializeTOCFromJSON:(NSString *)json {
+    if (json.length == 0) return @[];
+    NSData *data = [json dataUsingEncoding:NSUTF8StringEncoding];
+    if (data.length == 0) return @[];
+    id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if (![obj isKindOfClass:[NSArray class]]) return @[];
+    NSMutableArray<K93TOCItem *> *out = [NSMutableArray arrayWithCapacity:[(NSArray *)obj count]];
+    for (id d in (NSArray *)obj) {
+        K93TOCItem *item = K93TOCFromDict(d);
+        if (item) [out addObject:item];
+    }
+    return out;
 }
 
 @end

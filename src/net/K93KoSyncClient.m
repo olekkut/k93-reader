@@ -8,12 +8,27 @@ static NSString * const kK93KoSyncPassMD5Key  = @"K93KoSyncPasswordMD5";
 static NSString * const kK93KoSyncDeviceIDKey = @"K93KoSyncDeviceID";
 static NSString * const kK93KoSyncErrorDomain = @"org.olekkut.k93reader.kosync";
 
+static NSString *k93_kosync_friendlyHTTPError(NSString *op, NSInteger statusCode) {
+    if (statusCode == 401 || statusCode == 403) {
+        return @"Authentication failed. Check your KOReader Sync username and password.";
+    }
+    if (statusCode == 404) {
+        return @"No remote reading progress found for this book yet.";
+    }
+    if (statusCode >= 500) {
+        return [NSString stringWithFormat:@"Sync server returned an error (HTTP %ld). Try again later.", (long)statusCode];
+    }
+    return [NSString stringWithFormat:@"Sync %@ failed (HTTP %ld).", op, (long)statusCode];
+}
+
 @implementation K93KoSyncProgress
 @end
 
 @interface K93KoSyncClient ()
 @property (nonatomic, copy, readwrite) NSString *passwordMD5;
 @property (nonatomic, copy, readwrite) NSString *deviceId;
+@property (nonatomic, copy, readwrite, nullable) NSString *lastSyncStatusMessage;
+@property (nonatomic, strong, readwrite, nullable) NSDate *lastSyncDate;
 @end
 
 @implementation K93KoSyncClient
@@ -74,6 +89,54 @@ static NSString * const kK93KoSyncErrorDomain = @"org.olekkut.k93reader.kosync";
     [ud synchronize];
 }
 
+- (void)clearCredentials {
+    self.username = @"";
+    self.passwordMD5 = @"";
+    self.lastSyncStatusMessage = nil;
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    [ud removeObjectForKey:kK93KoSyncUserKey];
+    [ud removeObjectForKey:kK93KoSyncPassMD5Key];
+    [ud synchronize];
+}
+
+- (void)testConnectionWithCompletion:(void (^)(BOOL reachable, NSString *statusMessage))completion {
+    if (!self.isConfigured) {
+        NSString *msg = @"Enter your KOReader Sync server URL, username, and password first.";
+        self.lastSyncStatusMessage = msg;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (completion) completion(NO, msg);
+        });
+        return;
+    }
+
+    NSString *url = [NSString stringWithFormat:@"%@/users/auth", self.serverURL];
+    __weak typeof(self) weakSelf = self;
+    [[K93HTTPClient sharedClient] requestWithMethod:@"GET"
+                                          urlString:url
+                                            headers:[self authHeaders]
+                                               body:nil
+                                         completion:^(K93HTTPResponse *response) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (response.error) {
+            NSString *msg = response.error.localizedDescription ?: @"Unable to reach KOReader Sync server.";
+            strongSelf.lastSyncStatusMessage = msg;
+            if (completion) completion(NO, msg);
+            return;
+        }
+        if (response.statusCode >= 200 && response.statusCode < 300) {
+            NSString *msg = [NSString stringWithFormat:@"Authenticated as %@ (%@)",
+                             strongSelf.username ?: @"", [K93HTTPClient tlsBackendDescription]];
+            strongSelf.lastSyncStatusMessage = msg;
+            strongSelf.lastSyncDate = [NSDate date];
+            if (completion) completion(YES, msg);
+        } else {
+            NSString *msg = k93_kosync_friendlyHTTPError(@"auth", response.statusCode);
+            strongSelf.lastSyncStatusMessage = msg;
+            if (completion) completion(NO, msg);
+        }
+    }];
+}
+
 + (nullable NSString *)partialMD5ForFileAtPath:(NSString *)filePath {
     if (filePath.length == 0) return nil;
     char hex[K93_MD5_HEX_LEN + 1];
@@ -112,9 +175,11 @@ static NSString * const kK93KoSyncErrorDomain = @"org.olekkut.k93reader.kosync";
                        percentage:(double)percentage
                        completion:(void (^)(BOOL success, NSError * _Nullable error))completion {
     if (!self.isConfigured) {
+        NSString *msg = @"Configure KOReader Sync username & password first.";
+        self.lastSyncStatusMessage = msg;
         NSError *err = [NSError errorWithDomain:kK93KoSyncErrorDomain
                                            code:-1
-                                       userInfo:@{NSLocalizedDescriptionKey: @"Configure KOReader Sync username & password first."}];
+                                       userInfo:@{NSLocalizedDescriptionKey: msg}];
         dispatch_async(dispatch_get_main_queue(), ^{
             if (completion) completion(NO, err);
         });
@@ -145,22 +210,28 @@ static NSString * const kK93KoSyncErrorDomain = @"org.olekkut.k93reader.kosync";
     }
 
     NSString *url = [NSString stringWithFormat:@"%@/syncs/progress", self.serverURL];
+    __weak typeof(self) weakSelf = self;
     [[K93HTTPClient sharedClient] requestWithMethod:@"PUT"
                                           urlString:url
                                             headers:[self authHeaders]
                                                body:body
                                          completion:^(K93HTTPResponse *response) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
         if (response.error) {
+            strongSelf.lastSyncStatusMessage = response.error.localizedDescription;
             if (completion) completion(NO, response.error);
             return;
         }
         if (response.statusCode >= 200 && response.statusCode < 300) {
+            strongSelf.lastSyncDate = [NSDate date];
+            strongSelf.lastSyncStatusMessage = [NSString stringWithFormat:@"Pushed %.0f%% progress", percentage * 100.0];
             if (completion) completion(YES, nil);
         } else {
+            NSString *msg = k93_kosync_friendlyHTTPError(@"push", response.statusCode);
+            strongSelf.lastSyncStatusMessage = msg;
             NSError *err = [NSError errorWithDomain:kK93KoSyncErrorDomain
                                                code:response.statusCode
-                                           userInfo:@{NSLocalizedDescriptionKey:
-                                                          [NSString stringWithFormat:@"Sync push failed (HTTP %ld)", (long)response.statusCode]}];
+                                           userInfo:@{NSLocalizedDescriptionKey: msg}];
             if (completion) completion(NO, err);
         }
     }];
@@ -169,9 +240,11 @@ static NSString * const kK93KoSyncErrorDomain = @"org.olekkut.k93reader.kosync";
 - (void)pullProgressForFileAtPath:(NSString *)filePath
                        completion:(void (^)(K93KoSyncProgress * _Nullable remote, NSError * _Nullable error))completion {
     if (!self.isConfigured) {
+        NSString *msg = @"Configure KOReader Sync username & password first.";
+        self.lastSyncStatusMessage = msg;
         NSError *err = [NSError errorWithDomain:kK93KoSyncErrorDomain
                                            code:-1
-                                       userInfo:@{NSLocalizedDescriptionKey: @"Configure KOReader Sync username & password first."}];
+                                       userInfo:@{NSLocalizedDescriptionKey: msg}];
         dispatch_async(dispatch_get_main_queue(), ^{
             if (completion) completion(nil, err);
         });
@@ -190,20 +263,29 @@ static NSString * const kK93KoSyncErrorDomain = @"org.olekkut.k93reader.kosync";
     }
 
     NSString *url = [NSString stringWithFormat:@"%@/syncs/progress/%@", self.serverURL, docHash];
+    __weak typeof(self) weakSelf = self;
     [[K93HTTPClient sharedClient] requestWithMethod:@"GET"
                                           urlString:url
                                             headers:[self authHeaders]
                                                body:nil
                                          completion:^(K93HTTPResponse *response) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
         if (response.error) {
+            strongSelf.lastSyncStatusMessage = response.error.localizedDescription;
             if (completion) completion(nil, response.error);
             return;
         }
+        if (response.statusCode == 404) {
+            strongSelf.lastSyncStatusMessage = @"No remote progress saved yet";
+            if (completion) completion(nil, nil);
+            return;
+        }
         if (response.statusCode < 200 || response.statusCode >= 300 || !response.body) {
+            NSString *msg = k93_kosync_friendlyHTTPError(@"pull", response.statusCode);
+            strongSelf.lastSyncStatusMessage = msg;
             NSError *err = [NSError errorWithDomain:kK93KoSyncErrorDomain
                                                code:response.statusCode
-                                           userInfo:@{NSLocalizedDescriptionKey:
-                                                          [NSString stringWithFormat:@"Sync pull failed (HTTP %ld)", (long)response.statusCode]}];
+                                           userInfo:@{NSLocalizedDescriptionKey: msg}];
             if (completion) completion(nil, err);
             return;
         }
@@ -217,6 +299,7 @@ static NSString * const kK93KoSyncErrorDomain = @"org.olekkut.k93reader.kosync";
         }
         NSDictionary *dict = (NSDictionary *)obj;
         if (!dict[@"percentage"] && !dict[@"progress"]) {
+            strongSelf.lastSyncStatusMessage = @"No remote progress saved yet";
             if (completion) completion(nil, nil);
             return;
         }
@@ -226,6 +309,9 @@ static NSString * const kK93KoSyncErrorDomain = @"org.olekkut.k93reader.kosync";
         prog.percentage = [dict[@"percentage"] doubleValue];
         prog.deviceName = [dict[@"device"] isKindOfClass:[NSString class]] ? dict[@"device"] : @"Remote";
         prog.timestamp = [dict[@"timestamp"] doubleValue];
+        strongSelf.lastSyncDate = [NSDate date];
+        strongSelf.lastSyncStatusMessage = [NSString stringWithFormat:@"Pulled %.0f%% from %@",
+                                            prog.percentage * 100.0, prog.deviceName];
         if (completion) completion(prog, nil);
     }];
 }

@@ -24,7 +24,9 @@ NSString *const K93DefaultLibraryDirectory      = @"/var/mobile/Documents/K93Rea
 @property (nonatomic, readwrite, copy) NSString *coversDirectory;
 @property (nonatomic, readwrite, strong) K93Database *database;
 @property (nonatomic, strong) NSCache *coverCache;
+@property (nonatomic, strong) NSMutableSet<NSString *> *coverMissPaths;
 @property (nonatomic, strong) dispatch_queue_t scanQueue;
+@property (nonatomic, strong) dispatch_queue_t coverQueue;
 @end
 
 @implementation K93LibraryManager
@@ -55,8 +57,11 @@ NSString *const K93DefaultLibraryDirectory      = @"/var/mobile/Documents/K93Rea
     _coverCache = [[NSCache alloc] init];
     _coverCache.countLimit = 40;
     _coverCache.totalCostLimit = 6 * 1024 * 1024; /* Strict 6 MB RAM cap for iPad 2 */
+    _coverMissPaths = [NSMutableSet set];
 
     _scanQueue = dispatch_queue_create("org.olekkut.k93reader.library", DISPATCH_QUEUE_SERIAL);
+    _coverQueue = dispatch_queue_create("org.olekkut.k93reader.covers", DISPATCH_QUEUE_SERIAL);
+    dispatch_set_target_queue(_coverQueue, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0));
 
     [self ensureDirectoriesExist];
 
@@ -78,6 +83,59 @@ NSString *const K93DefaultLibraryDirectory      = @"/var/mobile/Documents/K93Rea
 
 - (void)clearMemoryCache {
     [self.coverCache removeAllObjects];
+    @synchronized(self.coverMissPaths) {
+        [self.coverMissPaths removeAllObjects];
+    }
+}
+
+- (void)clearAllCaches {
+    [self clearMemoryCache];
+    [self.database clearChapterCache];
+
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray<NSString *> *files = [fm contentsOfDirectoryAtPath:self.coversDirectory error:nil];
+    for (NSString *f in files) {
+        if ([f.lowercaseString hasSuffix:@".jpg"] || [f.lowercaseString hasSuffix:@".jpeg"] || [f.lowercaseString hasSuffix:@".png"]) {
+            NSString *full = [self.coversDirectory stringByAppendingPathComponent:f];
+            [fm removeItemAtPath:full error:nil];
+        }
+    }
+
+    NSArray<K93Book *> *allBooks = [self.database allBooksSortedBy:K93SortOrderRecent searchQuery:nil];
+    for (K93Book *b in allBooks) {
+        if (b.coverCachePath.length > 0 && b.bookId > 0) {
+            [self.database updateCoverCachePath:@"" forBookId:b.bookId];
+        }
+    }
+}
+
+- (K93CacheStats *)cacheStats {
+    K93CacheStats *stats = [[K93CacheStats alloc] init];
+    NSArray<K93Book *> *books = [self.database allBooksSortedBy:K93SortOrderRecent searchQuery:nil];
+    stats.bookCount = (NSInteger)books.count;
+    int64_t libBytes = 0;
+    for (K93Book *b in books) {
+        if (b.fileSize > 0) libBytes += b.fileSize;
+    }
+    stats.libraryTotalBytes = libBytes;
+
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray<NSString *> *coverFiles = [fm contentsOfDirectoryAtPath:self.coversDirectory error:nil];
+    NSInteger coverCount = 0;
+    int64_t coverBytes = 0;
+    for (NSString *f in coverFiles) {
+        if ([f hasPrefix:@"."]) continue;
+        NSString *full = [self.coversDirectory stringByAppendingPathComponent:f];
+        NSDictionary *attrs = [fm attributesOfItemAtPath:full error:nil];
+        if (attrs != nil) {
+            coverCount++;
+            coverBytes += [attrs[NSFileSize] longLongValue];
+        }
+    }
+    stats.coverDiskFileCount = coverCount;
+    stats.coverDiskBytes = coverBytes;
+    stats.chapterCacheEntryCount = [self.database chapterCacheCount];
+    return stats;
 }
 
 - (BOOL)ensureDirectoriesExist {
@@ -259,11 +317,11 @@ static UIImage *K93DownsampleImageData(NSData *data, CGSize maxSize) {
                 coverImg = [cbz thumbnailForCoverSize:thumbSize];
             }
         } else if (fmt == K93BookFormatMD) {
-            NSData *data = [NSData dataWithContentsOfFile:filePath];
-            if (data.length > 0) {
-                NSUInteger headLen = MIN(data.length, (NSUInteger)4096);
-                NSString *head = [K93MarkupParser decodeTextDataWithUTF8OrWin1250:
-                                  [data subdataWithRange:NSMakeRange(0, headLen)]];
+            NSFileHandle *fh = [NSFileHandle fileHandleForReadingAtPath:filePath];
+            NSData *headData = [fh readDataOfLength:4096];
+            [fh closeFile];
+            if (headData.length > 0) {
+                NSString *head = [K93MarkupParser decodeTextDataWithUTF8OrWin1250:headData];
                 NSArray<NSString *> *lines = [head componentsSeparatedByCharactersInSet:
                                               [NSCharacterSet newlineCharacterSet]];
                 for (NSString *line in lines) {
@@ -283,6 +341,14 @@ static UIImage *K93DownsampleImageData(NSData *data, CGSize maxSize) {
 
     if (coverImg != nil && book.partialMD5.length > 0) {
         book.coverCachePath = [self writeCoverThumbnailImage:coverImg forMD5:book.partialMD5];
+    }
+
+    @synchronized(self.coverMissPaths) {
+        [self.coverMissPaths removeObject:filePath];
+    }
+    [self.coverCache removeObjectForKey:filePath];
+    if (existing != nil && existing.bookId > 0) {
+        [self.database invalidateChapterCacheForBookId:existing.bookId];
     }
 
     return [self.database upsertBook:book];
@@ -448,6 +514,30 @@ static UIImage *K93DownsampleImageData(NSData *data, CGSize maxSize) {
     return ok;
 }
 
+- (BOOL)renameBook:(K93Book *)book toTitle:(NSString *)newTitle {
+    if (book == nil || book.bookId <= 0) return NO;
+    BOOL ok = [self.database updateTitle:newTitle forBookId:book.bookId];
+    if (ok) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [[NSNotificationCenter defaultCenter] postNotificationName:K93LibraryDidChangeNotification
+                                                                object:self];
+        });
+    }
+    return ok;
+}
+
+- (BOOL)resetProgressForBook:(K93Book *)book {
+    if (book == nil || book.bookId <= 0) return NO;
+    BOOL ok = [self.database resetProgressForBookId:book.bookId];
+    if (ok) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [[NSNotificationCenter defaultCenter] postNotificationName:K93LibraryDidChangeNotification
+                                                                object:self];
+        });
+    }
+    return ok;
+}
+
 - (UIImage *)coverImageForBook:(K93Book *)book targetSize:(CGSize)targetSize {
     if (book == nil || book.filePath.length == 0) return nil;
 
@@ -527,8 +617,60 @@ static UIImage *K93DownsampleImageData(NSData *data, CGSize maxSize) {
     if (img != nil) {
         NSUInteger cost = (NSUInteger)(img.size.width * img.scale * img.size.height * img.scale * 4.0);
         [self.coverCache setObject:img forKey:cacheKey cost:cost];
+    } else {
+        @synchronized(self.coverMissPaths) {
+            [self.coverMissPaths addObject:cacheKey];
+        }
     }
     return img;
+}
+
+- (void)coverImageForBook:(K93Book *)book
+               targetSize:(CGSize)targetSize
+               completion:(void (^)(UIImage *image))completion {
+    if (!completion) return;
+    if (book == nil || book.filePath.length == 0) {
+        if ([NSThread isMainThread]) {
+            completion(nil);
+        } else {
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(nil); });
+        }
+        return;
+    }
+
+    NSString *cacheKey = book.filePath;
+    UIImage *cached = [self.coverCache objectForKey:cacheKey];
+    if (cached != nil) {
+        if ([NSThread isMainThread]) {
+            completion(cached);
+        } else {
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(cached); });
+        }
+        return;
+    }
+
+    BOOL knownMiss = NO;
+    @synchronized(self.coverMissPaths) {
+        knownMiss = [self.coverMissPaths containsObject:cacheKey];
+    }
+    if (knownMiss) {
+        if ([NSThread isMainThread]) {
+            completion(nil);
+        } else {
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(nil); });
+        }
+        return;
+    }
+
+    K93Book *bookCopy = [book copy];
+    dispatch_async(self.coverQueue, ^{
+        @autoreleasepool {
+            UIImage *img = [self coverImageForBook:bookCopy targetSize:targetSize];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                completion(img);
+            });
+        }
+    });
 }
 
 @end

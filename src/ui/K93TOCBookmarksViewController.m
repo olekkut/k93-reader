@@ -1,15 +1,71 @@
 #import "K93TOCBookmarksViewController.h"
 
+static UIImage *k93_tocEmptyIcon(NSInteger segmentIndex) {
+    CGSize sz = CGSizeMake(44.0, 44.0);
+    UIGraphicsBeginImageContextWithOptions(sz, NO, 0.0);
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    CGContextSetStrokeColorWithColor(ctx, [UIColor blackColor].CGColor);
+    CGContextSetFillColorWithColor(ctx, [UIColor blackColor].CGColor);
+    CGContextSetLineWidth(ctx, 2.0);
+    CGContextSetLineCap(ctx, kCGLineCapRound);
+    CGContextSetLineJoin(ctx, kCGLineJoinRound);
+
+    if (segmentIndex == 0) {
+        /* TOC lines */
+        CGFloat ys[4] = {12.0, 19.0, 26.0, 33.0};
+        for (int i = 0; i < 4; i++) {
+            CGContextFillEllipseInRect(ctx, CGRectMake(8.0, ys[i] - 1.5, 3.0, 3.0));
+            CGContextMoveToPoint(ctx, 15.0, ys[i]);
+            CGContextAddLineToPoint(ctx, (i % 2 == 1) ? 31.0 : 36.0, ys[i]);
+            CGContextStrokePath(ctx);
+        }
+    } else if (segmentIndex == 1) {
+        /* Bookmark ribbon */
+        CGContextMoveToPoint(ctx, 13.0, 8.0);
+        CGContextAddLineToPoint(ctx, 31.0, 8.0);
+        CGContextAddLineToPoint(ctx, 31.0, 36.0);
+        CGContextAddLineToPoint(ctx, 22.0, 28.0);
+        CGContextAddLineToPoint(ctx, 13.0, 36.0);
+        CGContextClosePath(ctx);
+        CGContextStrokePath(ctx);
+    } else if (segmentIndex == 2) {
+        /* Highlight pen */
+        CGContextMoveToPoint(ctx, 27.0, 9.0);
+        CGContextAddLineToPoint(ctx, 35.0, 17.0);
+        CGContextAddLineToPoint(ctx, 17.0, 35.0);
+        CGContextAddLineToPoint(ctx, 9.0, 35.0);
+        CGContextAddLineToPoint(ctx, 9.0, 27.0);
+        CGContextClosePath(ctx);
+        CGContextStrokePath(ctx);
+    } else {
+        /* Magnifying glass */
+        CGContextStrokeEllipseInRect(ctx, CGRectMake(9.0, 9.0, 19.0, 19.0));
+        CGContextMoveToPoint(ctx, 25.5, 25.5);
+        CGContextAddLineToPoint(ctx, 35.0, 35.0);
+        CGContextStrokePath(ctx);
+    }
+
+    UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return [img imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+}
+
 @interface K93TOCBookmarksViewController () <UITableViewDataSource, UITableViewDelegate, UISearchBarDelegate>
 @property (nonatomic, strong) NSMutableArray<K93TOCItem *> *flatTOC;
 @property (nonatomic, strong) NSMutableArray<K93Bookmark *> *bookmarks;
 @property (nonatomic, strong) NSMutableArray<K93Highlight *> *highlights;
 @property (nonatomic, strong) NSArray<K93SearchResult *> *searchResults;
 @property (nonatomic, assign) BOOL searchEnabled;
+@property (nonatomic, copy) NSString *activeSearchQuery;
 
 @property (nonatomic, strong) UISegmentedControl *segmentControl;
 @property (nonatomic, strong) UISearchBar *searchBar;
 @property (nonatomic, strong) UITableView *tableView;
+
+@property (nonatomic, strong) UIView *emptyStateView;
+@property (nonatomic, strong) UIImageView *emptyIconView;
+@property (nonatomic, strong) UILabel *emptyTitleLabel;
+@property (nonatomic, strong) UILabel *emptySubtitleLabel;
 @end
 
 @implementation K93TOCBookmarksViewController
@@ -26,6 +82,10 @@
         _highlights = [highlights mutableCopy] ?: [NSMutableArray array];
         _searchResults = @[];
         _searchEnabled = searchEnabled;
+        _activeSearchQuery = @"";
+        _currentChapterIndex = -1;
+        _currentPageIndex = -1;
+        _initialSegmentIndex = 0;
         self.title = @"Navigation";
     }
     return self;
@@ -40,9 +100,13 @@
     }
 }
 
+- (K93Theme *)resolvedTheme {
+    return self.theme ?: [K93Theme currentGlobalTheme];
+}
+
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.view.backgroundColor = [UIColor whiteColor];
+    K93Theme *theme = [self resolvedTheme];
 
     self.navigationItem.rightBarButtonItem =
         [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
@@ -53,12 +117,14 @@
         ? @[@"Contents", @"Bookmarks", @"Highlights", @"Search"]
         : @[@"Contents", @"Bookmarks", @"Highlights"];
     self.segmentControl = [[UISegmentedControl alloc] initWithItems:segItems];
-    self.segmentControl.selectedSegmentIndex = 0;
+    NSInteger clampedSeg = MAX(0, MIN(self.initialSegmentIndex, (NSInteger)segItems.count - 1));
+    self.segmentControl.selectedSegmentIndex = clampedSeg;
     [self.segmentControl addTarget:self action:@selector(segmentChanged:) forControlEvents:UIControlEventValueChanged];
     self.navigationItem.titleView = self.segmentControl;
 
     self.searchBar = [[UISearchBar alloc] initWithFrame:CGRectZero];
     self.searchBar.placeholder = @"Search inside book...";
+    self.searchBar.searchBarStyle = UISearchBarStyleMinimal;
     self.searchBar.delegate = self;
     self.searchBar.hidden = YES;
     [self.view addSubview:self.searchBar];
@@ -66,9 +132,61 @@
     self.tableView = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
     self.tableView.dataSource = self;
     self.tableView.delegate = self;
-    self.tableView.rowHeight = 58.0;
+    self.tableView.rowHeight = 60.0;
     self.tableView.tableFooterView = [[UIView alloc] initWithFrame:CGRectZero];
     [self.view addSubview:self.tableView];
+
+    /* Crisp Empty State View */
+    self.emptyStateView = [[UIView alloc] initWithFrame:CGRectZero];
+    self.emptyIconView = [[UIImageView alloc] initWithFrame:CGRectZero];
+    self.emptyIconView.contentMode = UIViewContentModeCenter;
+    [self.emptyStateView addSubview:self.emptyIconView];
+
+    self.emptyTitleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.emptyTitleLabel.font = [UIFont boldSystemFontOfSize:16.0];
+    self.emptyTitleLabel.textAlignment = NSTextAlignmentCenter;
+    [self.emptyStateView addSubview:self.emptyTitleLabel];
+
+    self.emptySubtitleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.emptySubtitleLabel.font = [UIFont systemFontOfSize:13.5];
+    self.emptySubtitleLabel.textAlignment = NSTextAlignmentCenter;
+    self.emptySubtitleLabel.numberOfLines = 0;
+    [self.emptyStateView addSubview:self.emptySubtitleLabel];
+
+    self.tableView.backgroundView = self.emptyStateView;
+
+    [self applyThemeStyling:theme];
+    [self updateEmptyState];
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    if (self.searchEnabled && self.segmentControl.selectedSegmentIndex == 3) {
+        [self.searchBar becomeFirstResponder];
+    }
+}
+
+- (void)applyThemeStyling:(K93Theme *)theme {
+    self.view.backgroundColor = theme.surfaceColor;
+    self.tableView.backgroundColor = theme.surfaceColor;
+    self.tableView.separatorColor = theme.borderColor;
+    self.segmentControl.tintColor = theme.accentColor;
+
+    if (self.navigationController) {
+        UINavigationBar *bar = self.navigationController.navigationBar;
+        bar.barStyle = theme.isDark ? UIBarStyleBlack : UIBarStyleDefault;
+        bar.barTintColor = theme.chromeBackgroundColor;
+        bar.tintColor = theme.accentColor;
+        bar.translucent = YES;
+    }
+
+    self.searchBar.barStyle = theme.isDark ? UIBarStyleBlack : UIBarStyleDefault;
+    self.searchBar.tintColor = theme.accentColor;
+    self.searchBar.backgroundColor = theme.surfaceColor;
+
+    self.emptyIconView.tintColor = [theme.secondaryTextColor colorWithAlphaComponent:0.55];
+    self.emptyTitleLabel.textColor = theme.textColor;
+    self.emptySubtitleLabel.textColor = theme.secondaryTextColor;
 }
 
 - (void)viewDidLayoutSubviews {
@@ -82,10 +200,53 @@
     CGFloat searchH = showSearch ? 44.0 : 0.0;
     self.searchBar.frame = CGRectMake(0.0, topY, w, searchH);
     self.tableView.frame = CGRectMake(0.0, topY + searchH, w, MAX(0.0, h - topY - searchH));
+
+    CGFloat tw = CGRectGetWidth(self.tableView.bounds);
+    CGFloat th = CGRectGetHeight(self.tableView.bounds);
+    self.emptyStateView.frame = CGRectMake(0.0, 0.0, tw, th);
+    CGFloat cy = MAX(60.0, th * 0.36);
+    self.emptyIconView.frame = CGRectMake((tw - 44.0) * 0.5, cy - 22.0, 44.0, 44.0);
+    self.emptyTitleLabel.frame = CGRectMake(28.0, cy + 32.0, MAX(120.0, tw - 56.0), 22.0);
+    self.emptySubtitleLabel.frame = CGRectMake(36.0, cy + 58.0, MAX(120.0, tw - 72.0), 44.0);
 }
 
 - (void)closeModal {
     [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (void)updateEmptyState {
+    NSInteger seg = self.segmentControl.selectedSegmentIndex;
+    NSInteger count = [self tableView:self.tableView numberOfRowsInSection:0];
+    self.emptyStateView.hidden = (count > 0);
+    if (count > 0) return;
+
+    self.emptyIconView.image = k93_tocEmptyIcon(seg);
+    switch (seg) {
+        case 0:
+            self.emptyTitleLabel.text = @"No Table of Contents";
+            self.emptySubtitleLabel.text = @"This book does not contain an embedded chapter index.";
+            break;
+        case 1:
+            self.emptyTitleLabel.text = @"No Bookmarks Yet";
+            self.emptySubtitleLabel.text = @"Tap the ribbon icon in the reader bar to bookmark any page.";
+            break;
+        case 2:
+            self.emptyTitleLabel.text = @"No Highlights Yet";
+            self.emptySubtitleLabel.text = @"Tap the marker icon while reading to save passages and notes.";
+            break;
+        case 3:
+            if (self.activeSearchQuery.length >= 2) {
+                self.emptyTitleLabel.text = @"No Matches Found";
+                self.emptySubtitleLabel.text = [NSString stringWithFormat:@"No occurrences of \"%@\" in this book.",
+                                                self.activeSearchQuery];
+            } else {
+                self.emptyTitleLabel.text = @"Search Inside Book";
+                self.emptySubtitleLabel.text = @"Enter at least 2 characters to search across chapters.";
+            }
+            break;
+        default:
+            break;
+    }
 }
 
 - (void)segmentChanged:(UISegmentedControl *)sender {
@@ -97,6 +258,7 @@
         [self.searchBar resignFirstResponder];
     }
     [self.tableView reloadData];
+    [self updateEmptyState];
 }
 
 #pragma mark - UISearchBarDelegate
@@ -108,21 +270,25 @@
 
 - (void)searchBar:(UISearchBar *)searchBar textDidChange:(NSString *)searchText {
     (void)searchBar;
+    self.activeSearchQuery = searchText ?: @"";
     if (searchText.length >= 2) {
         [self runSearchWithQuery:searchText];
     } else {
         self.searchResults = @[];
         [self.tableView reloadData];
+        [self updateEmptyState];
     }
 }
 
 - (void)runSearchWithQuery:(NSString *)query {
+    self.activeSearchQuery = query ?: @"";
     if (!self.searchHandler || query.length == 0) {
         self.searchResults = @[];
     } else {
         self.searchResults = self.searchHandler(query) ?: @[];
     }
     [self.tableView reloadData];
+    [self updateEmptyState];
 }
 
 #pragma mark - UITableViewDataSource
@@ -145,11 +311,21 @@
     if (!cell) {
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:cellID];
     }
+
+    K93Theme *theme = [self resolvedTheme];
+    cell.backgroundColor = theme.surfaceColor;
+    cell.contentView.backgroundColor = theme.surfaceColor;
+    cell.textLabel.textColor = theme.textColor;
     cell.textLabel.font = [UIFont systemFontOfSize:15.0];
     cell.detailTextLabel.font = [UIFont systemFontOfSize:12.0];
-    cell.detailTextLabel.textColor = [UIColor grayColor];
+    cell.detailTextLabel.textColor = theme.secondaryTextColor;
     cell.indentationLevel = 0;
     cell.indentationWidth = 18.0;
+    cell.accessoryType = UITableViewCellAccessoryNone;
+
+    UIView *selBg = [[UIView alloc] initWithFrame:CGRectZero];
+    selBg.backgroundColor = [theme.accentColor colorWithAlphaComponent:theme.isDark ? 0.22 : 0.12];
+    cell.selectedBackgroundView = selBg;
 
     NSUInteger row = (NSUInteger)indexPath.row;
     switch (self.segmentControl.selectedSegmentIndex) {
@@ -157,6 +333,14 @@
             K93TOCItem *item = self.flatTOC[row];
             cell.textLabel.text = item.title.length > 0 ? item.title : @"Untitled";
             cell.indentationLevel = MIN(4, MAX(0, item.level));
+            BOOL isCurrent = ((self.currentChapterIndex >= 0 && item.chapterIndex == self.currentChapterIndex && item.pageIndex < 0) ||
+                              (self.currentPageIndex >= 0 && item.pageIndex >= 0 && item.pageIndex == self.currentPageIndex));
+            if (isCurrent) {
+                cell.textLabel.font = [UIFont boldSystemFontOfSize:15.0];
+                cell.textLabel.textColor = theme.accentColor;
+                cell.accessoryType = UITableViewCellAccessoryCheckmark;
+                cell.tintColor = theme.accentColor;
+            }
             if (item.pageIndex >= 0) {
                 cell.detailTextLabel.text = [NSString stringWithFormat:@"Page %ld", (long)(item.pageIndex + 1)];
             } else {
@@ -213,11 +397,13 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
         [self.bookmarks removeObjectAtIndex:row];
         if (self.onDeleteBookmark) self.onDeleteBookmark(bm);
         [tableView deleteRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationAutomatic];
+        [self updateEmptyState];
     } else if (self.segmentControl.selectedSegmentIndex == 2 && row < self.highlights.count) {
         K93Highlight *hl = self.highlights[row];
         [self.highlights removeObjectAtIndex:row];
         if (self.onDeleteHighlight) self.onDeleteHighlight(hl);
         [tableView deleteRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationAutomatic];
+        [self updateEmptyState];
     }
 }
 

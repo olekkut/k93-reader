@@ -11,6 +11,7 @@
 @interface K93EPUBParser : NSObject
 
 + (K93TextDocument *)parseEPUBAtPath:(NSString *)filePath error:(NSError **)error;
++ (K93TextDocument *)parseEPUBAtPath:(NSString *)filePath targetChapter:(NSInteger)targetChapter error:(NSError **)error;
 
 /*
  * Fast metadata + cover-only extraction for library indexing (does not parse all chapters).

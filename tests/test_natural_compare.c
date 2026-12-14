@@ -108,9 +108,8 @@ static void test_sample_cbz_archive(const char *cbz_path) {
 }
 
 int main(int argc, char **argv) {
-    const char *cbz_path = (argc >= 2)
-        ? argv[1]
-        : "build/sample-books/sample-comic.cbz";
+    CHECK(argc >= 2, "Usage: test_natural_compare <sample-comic.cbz>");
+    const char *cbz_path = argv[1];
 
     test_basic_natural_order();
     test_cbz_image_filter();

@@ -56,12 +56,26 @@ int  k93_rtf_parser_finish(k93_rtf_parser_t *parser);
 
 void k93_rtf_parser_get_metadata(const k93_rtf_parser_t *parser, k93_rtf_metadata_t *out_meta);
 
+/* Requests early termination of an active parser (safe to call from on_paragraph callback). */
+void k93_rtf_parser_stop(k93_rtf_parser_t *parser);
+
 /* Streams an RTF file strictly in 64 KB fread() chunks. Returns 0 on success, -1 on error. */
 int  k93_rtf_parse_file(const char *path,
                         k93_rtf_paragraph_cb on_paragraph,
                         void *user_data,
                         int metadata_only,
                         k93_rtf_metadata_t *out_meta);
+
+/*
+ * Streams an RTF file in 64 KB chunks with an optional stop/cancel predicate checked
+ * after each paragraph/chunk (if should_stop(user_data) != 0, stops early and returns 0).
+ */
+int  k93_rtf_parse_file_ex(const char *path,
+                           k93_rtf_paragraph_cb on_paragraph,
+                           void *user_data,
+                           int metadata_only,
+                           int (*should_stop)(void *user_data),
+                           k93_rtf_metadata_t *out_meta);
 
 /* Decodes a single 8-bit byte under codepage (1251, 1250, 1252, 20866) to a Unicode code point. */
 uint32_t k93_rtf_decode_byte(uint8_t byte, int codepage);

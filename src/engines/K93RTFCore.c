@@ -767,6 +767,12 @@ void k93_rtf_parser_destroy(k93_rtf_parser_t *parser) {
     free(parser);
 }
 
+void k93_rtf_parser_stop(k93_rtf_parser_t *parser) {
+    if (parser) {
+        parser->stop_early = 1;
+    }
+}
+
 int k93_rtf_parser_feed(k93_rtf_parser_t *p, const uint8_t *data, size_t len) {
     if (!p || (!data && len > 0)) return -1;
 
@@ -775,12 +781,32 @@ int k93_rtf_parser_feed(k93_rtf_parser_t *p, const uint8_t *data, size_t len) {
             return 1;
         }
 
+        /* Fast-path skip for huge ignored destinations (\pict hex blobs, \object, etc.) */
+        if (p->lex_state == K93_LEX_NORMAL &&
+            p->bin_skip_remaining == 0 &&
+            p->stack[p->depth].dest == K93_DEST_SKIP) {
+            size_t start_i = i;
+            while (i < len) {
+                uint8_t sc = data[i];
+                if (sc == '{' || sc == '}' || sc == '\\') break;
+                i++;
+            }
+            if (i > start_i) {
+                p->meta.bytes_read += (i - start_i);
+                if (i >= len) break;
+            }
+        }
+
         uint8_t c = data[i];
         p->meta.bytes_read++;
 
         if (p->lex_state == K93_LEX_BIN_SKIP) {
             if (p->bin_skip_remaining > 0) {
-                p->bin_skip_remaining--;
+                size_t avail = len - i;
+                size_t skip = (p->bin_skip_remaining < avail) ? p->bin_skip_remaining : avail;
+                p->bin_skip_remaining -= skip;
+                p->meta.bytes_read += (skip - 1);
+                i += (skip - 1);
                 if (p->bin_skip_remaining == 0) {
                     p->lex_state = K93_LEX_NORMAL;
                 }
@@ -974,6 +1000,32 @@ int k93_rtf_parse_file(const char *path,
                        void *user_data,
                        int metadata_only,
                        k93_rtf_metadata_t *out_meta) {
+    return k93_rtf_parse_file_ex(path, on_paragraph, user_data, metadata_only, NULL, out_meta);
+}
+
+typedef struct {
+    k93_rtf_paragraph_cb user_cb;
+    void *user_data;
+    int (*should_stop)(void *user_data);
+    k93_rtf_parser_t *parser;
+} k93_rtf_stop_ctx_t;
+
+static void k93_rtf_stop_wrapper_cb(const k93_rtf_paragraph_t *para, void *ctx_ptr) {
+    k93_rtf_stop_ctx_t *ctx = (k93_rtf_stop_ctx_t *)ctx_ptr;
+    if (ctx->user_cb) {
+        ctx->user_cb(para, ctx->user_data);
+    }
+    if (ctx->should_stop && ctx->should_stop(ctx->user_data)) {
+        k93_rtf_parser_stop(ctx->parser);
+    }
+}
+
+int k93_rtf_parse_file_ex(const char *path,
+                          k93_rtf_paragraph_cb on_paragraph,
+                          void *user_data,
+                          int metadata_only,
+                          int (*should_stop)(void *user_data),
+                          k93_rtf_metadata_t *out_meta) {
     if (!path || path[0] == '\0') return -1;
 
     FILE *fp = fopen(path, "rb");
@@ -1008,22 +1060,38 @@ int k93_rtf_parse_file(const char *path,
         return -1;
     }
 
-    k93_rtf_parser_t *parser = k93_rtf_parser_create(on_paragraph, user_data, metadata_only);
+    k93_rtf_stop_ctx_t stop_ctx;
+    stop_ctx.user_cb = on_paragraph;
+    stop_ctx.user_data = user_data;
+    stop_ctx.should_stop = should_stop;
+    stop_ctx.parser = NULL;
+
+    k93_rtf_parser_t *parser = k93_rtf_parser_create(
+        should_stop ? k93_rtf_stop_wrapper_cb : on_paragraph,
+        should_stop ? (void *)&stop_ctx : user_data,
+        metadata_only);
     if (!parser) {
         free(chunk);
         fclose(fp);
         return -1;
     }
+    stop_ctx.parser = parser;
 
     int rc = k93_rtf_parser_feed(parser, chunk + sig_off, first_read - sig_off);
     while (rc == 0) {
+        if (should_stop && should_stop(user_data)) {
+            rc = 1;
+            break;
+        }
         size_t n = fread(chunk, 1, K93_RTF_CHUNK_SIZE, fp);
         if (n == 0) break;
         rc = k93_rtf_parser_feed(parser, chunk, n);
     }
 
     if (rc >= 0) {
-        k93_rtf_parser_finish(parser);
+        if (rc == 0) {
+            k93_rtf_parser_finish(parser);
+        }
         if (out_meta) {
             k93_rtf_parser_get_metadata(parser, out_meta);
         }

@@ -1,7 +1,9 @@
+#define _POSIX_C_SOURCE 200809L
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "K93MOBICore.h"
 #include "K93XMLHelpers.h"
@@ -12,6 +14,12 @@
         exit(1); \
     } \
 } while (0)
+
+static double now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+}
 
 static uint8_t *read_file_all(const char *path, size_t *out_len) {
     FILE *fp = fopen(path, "rb");
@@ -69,6 +77,15 @@ static void test_synth_palmdoc(const char *path) {
     CHECK(strstr((const char *)text, "<mbp:pagebreak/>") != NULL,
           "PalmDOC pagebreak missing");
 
+    /* Prefix decompression (1 record) must match exact prefix of full text */
+    uint8_t *prefix = NULL;
+    size_t prefix_len = 0;
+    err = k93_mobi_decompress_text_prefix(raw, len, &info, 1, &prefix, &prefix_len);
+    CHECK(err == K93_MOBI_OK && prefix != NULL && prefix_len > 0 && prefix_len < text_len,
+          "PalmDOC prefix decompression failed");
+    CHECK(memcmp(prefix, text, prefix_len) == 0, "PalmDOC prefix bytes mismatch full text");
+
+    free(prefix);
     free(text);
     k93_mobi_info_free(&info);
     free(raw);
@@ -101,6 +118,15 @@ static void test_synth_huffcdic(const char *path) {
           "HuffCDIC Cyrillic text missing");
     CHECK(strstr((const char *)text, ": OK ") != NULL, "HuffCDIC recursive slice 'OK' missing");
 
+    /* Prefix decompression on HuffCDIC */
+    uint8_t *prefix = NULL;
+    size_t prefix_len = 0;
+    err = k93_mobi_decompress_text_prefix(raw, len, &info, 1, &prefix, &prefix_len);
+    CHECK(err == K93_MOBI_OK && prefix != NULL && prefix_len > 0 && prefix_len <= text_len,
+          "HuffCDIC prefix decompression failed");
+    CHECK(memcmp(prefix, text, prefix_len) == 0, "HuffCDIC prefix bytes mismatch full text");
+
+    free(prefix);
     free(text);
     k93_mobi_info_free(&info);
     free(raw);
@@ -131,10 +157,23 @@ static void test_real_mobi(const char *path) {
     k93_mobi_error_t err = k93_mobi_parse_headers(raw, len, &info);
     CHECK(err == K93_MOBI_OK, "Real MOBI header parse failed");
 
+    /* v0.3.0 fast 12-record prefix decompression timing */
+    uint8_t *prefix = NULL;
+    size_t prefix_len = 0;
+    double t0 = now_ms();
+    err = k93_mobi_decompress_text_prefix(raw, len, &info, 12, &prefix, &prefix_len);
+    double prefix_ms = now_ms() - t0;
+    CHECK(err == K93_MOBI_OK && prefix != NULL && prefix_len > 10000, "Real MOBI prefix decompression failed");
+    CHECK(prefix_ms < 50.0, "Real MOBI 12-record prefix decompression exceeded 50 ms host budget");
+
     uint8_t *text = NULL;
     size_t text_len = 0;
+    double t1 = now_ms();
     err = k93_mobi_decompress_text(raw, len, &info, &text, &text_len);
+    double full_ms = now_ms() - t1;
     CHECK(err == K93_MOBI_OK && text != NULL && text_len > 10000, "Real MOBI text decompression failed");
+    CHECK(prefix_len <= text_len && memcmp(prefix, text, prefix_len) == 0,
+          "Real MOBI prefix bytes mismatch full decompressed text");
     if (info.text_encoding == K93_MOBI_ENC_UTF8) {
         CHECK(k93_is_valid_utf8(text, text_len) == 1, "Real UTF-8 MOBI decompressed output invalid UTF-8");
     }
@@ -142,10 +181,11 @@ static void test_real_mobi(const char *path) {
     const uint8_t *cov = NULL;
     size_t cov_len = 0;
     int has_cov = k93_mobi_get_cover_image(raw, len, &info, &cov, &cov_len);
-    printf("  real MOBI OK: comp=%u cp=%u text=%zuB cover=%s(%zuB)\n",
-           info.compression, info.text_encoding, text_len,
+    printf("  real MOBI OK: comp=%u cp=%u prefix12=%.2fms(%zuB) full=%.2fms(%zuB) cover=%s(%zuB)\n",
+           info.compression, info.text_encoding, prefix_ms, prefix_len, full_ms, text_len,
            has_cov ? "yes" : "no", cov_len);
 
+    free(prefix);
     free(text);
     k93_mobi_info_free(&info);
     free(raw);
@@ -162,7 +202,7 @@ int main(int argc, char **argv) {
         test_real_mobi(argv[i]);
         real_count++;
     }
-    printf("PASS: test_mobi_core (PalmDOC + extra_data_flags + HuffCDIC recursive + DRM + %d real MOBIs)\n",
+    printf("PASS: test_mobi_core (PalmDOC + prefix12 + extra_data_flags + HuffCDIC recursive + DRM + %d real MOBIs)\n",
            real_count);
     return 0;
 }

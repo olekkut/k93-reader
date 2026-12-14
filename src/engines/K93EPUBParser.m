@@ -1319,4 +1319,256 @@ static NSArray<K93TextChapter *> *K93ParseXHTMLChapter(NSData *rawXhtmlData,
     return doc;
 }
 
++ (K93TextDocument *)parseEPUBAtPath:(NSString *)filePath targetChapter:(NSInteger)targetChapter error:(NSError **)error {
+    if (filePath.length == 0) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"K93EPUBParser" code:1
+                                     userInfo:@{ NSLocalizedDescriptionKey: @"Empty file path" }];
+        }
+        return nil;
+    }
+
+    mz_zip_archive zip;
+    memset(&zip, 0, sizeof(zip));
+    if (!mz_zip_reader_init_file(&zip, filePath.UTF8String, 0)) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"K93EPUBParser" code:2
+                                     userInfo:@{ NSLocalizedDescriptionKey: @"Invalid EPUB ZIP archive" }];
+        }
+        return nil;
+    }
+
+    NSString *opfPath = K93FindOPFPath(&zip);
+    if (opfPath.length == 0) {
+        mz_zip_reader_end(&zip);
+        if (error) {
+            *error = [NSError errorWithDomain:@"K93EPUBParser" code:3
+                                     userInfo:@{ NSLocalizedDescriptionKey: @"Missing META-INF/container.xml rootfile" }];
+        }
+        return nil;
+    }
+
+    K93OPFPackage *pkg = K93ParseOPF(&zip, opfPath);
+    if (pkg == nil) {
+        mz_zip_reader_end(&zip);
+        if (error) {
+            *error = [NSError errorWithDomain:@"K93EPUBParser" code:4
+                                     userInfo:@{ NSLocalizedDescriptionKey: @"Failed to parse OPF package" }];
+        }
+        return nil;
+    }
+
+    K93TextDocument *doc = [[K93TextDocument alloc] init];
+    doc.filePath = filePath;
+    doc.title = pkg.title.length > 0 ? pkg.title : filePath.lastPathComponent.stringByDeletingPathExtension;
+    doc.author = pkg.author ?: @"";
+    doc.language = pkg.language ?: @"";
+    doc.coverImageHref = pkg.coverHref;
+    /* Skip decompressing cover image bytes during lazy reader open (K93LibraryManager handles thumbnails). */
+
+    NSMutableDictionary<NSString *, NSNumber *> *spineMap = [NSMutableDictionary dictionaryWithCapacity:pkg.spineHrefs.count * 2];
+    NSMutableDictionary<NSString *, NSNumber *> *basenameMap = [NSMutableDictionary dictionaryWithCapacity:pkg.spineHrefs.count];
+    NSMutableArray<K93TextChapter *> *chapters = [NSMutableArray arrayWithCapacity:pkg.spineHrefs.count];
+
+    NSInteger clampedTarget = 0;
+    if (pkg.spineHrefs.count > 0) {
+        clampedTarget = MAX(0, MIN(targetChapter, (NSInteger)pkg.spineHrefs.count - 1));
+    }
+
+    for (NSUInteger i = 0; i < pkg.spineHrefs.count; i++) {
+        NSString *href = pkg.spineHrefs[i];
+        if (spineMap[href] == nil) {
+            spineMap[href] = @((NSInteger)i);
+            spineMap[href.lowercaseString] = @((NSInteger)i);
+        }
+        NSString *base = href.lastPathComponent.lowercaseString;
+        if (base.length > 0 && basenameMap[base] == nil) {
+            basenameMap[base] = @((NSInteger)i);
+        }
+
+        K93TextChapter *ch = [[K93TextChapter alloc] init];
+        ch.index = (NSInteger)i;
+        ch.href = href;
+        ch.title = [NSString stringWithFormat:@"Chapter %lu", (unsigned long)(i + 1)];
+        ch.estimatedCharCount = 4096;
+
+        if ((NSInteger)i == clampedTarget) {
+            @autoreleasepool {
+                NSData *chData = K93ZipReadEntry(&zip, href);
+                NSArray<K93TextChapter *> *parsed = K93ParseXHTMLChapter(chData, href, (NSInteger)i);
+                NSMutableArray<K93TextBlock *> *mergedBlocks = [NSMutableArray array];
+                NSUInteger actualChars = 0;
+                for (K93TextChapter *sub in parsed) {
+                    if (sub.blocks.count > 0) {
+                        [mergedBlocks addObjectsFromArray:sub.blocks];
+                        for (K93TextBlock *b in sub.blocks) {
+                            actualChars += b.text.length + 1;
+                        }
+                    }
+                }
+                if (parsed.count > 0 && parsed[0].title.length > 0) {
+                    ch.title = parsed[0].title;
+                }
+                ch.blocks = mergedBlocks;
+                ch.estimatedCharCount = MAX((NSUInteger)1, actualChars);
+                ch.isLoaded = YES;
+            }
+        } else {
+            ch.blocks = @[];
+            ch.isLoaded = NO;
+        }
+        [chapters addObject:ch];
+    }
+
+    /* Parse TOC: prefer the smaller TOC file (e.g. compact toc.ncx over large nav.xhtml)
+     * and memoize by (filePath, href, crc32, uncomp_size) so warm re-opens skip re-parsing 20+ KB nav.xhtml! */
+    static NSCache *sEPUBTOCCache = nil;
+    static dispatch_once_t tocCacheOnce;
+    dispatch_once(&tocCacheOnce, ^{
+        sEPUBTOCCache = [[NSCache alloc] init];
+        sEPUBTOCCache.countLimit = 8;
+    });
+
+    NSArray<K93TOCItem *> *toc = @[];
+    NSString *primaryTOCHref = nil;
+    NSString *fallbackTOCHref = nil;
+    BOOL primaryIsNCX = NO;
+    mz_uint32 primaryCRC = 0;
+    mz_uint64 primarySize = 0;
+
+    mz_uint64 ncxSize = UINT64_MAX, navSize = UINT64_MAX;
+    mz_uint32 ncxCRC = 0, navCRC = 0;
+    if (pkg.ncxHref.length > 0) {
+        int ncxIdx = mz_zip_reader_locate_file(&zip, pkg.ncxHref.UTF8String, NULL, 0);
+        mz_zip_archive_file_stat st;
+        if (ncxIdx >= 0 && mz_zip_reader_file_stat(&zip, (mz_uint)ncxIdx, &st)) {
+            ncxSize = st.m_uncomp_size;
+            ncxCRC = st.m_crc32;
+        }
+    }
+    if (pkg.navHref.length > 0) {
+        int navIdx = mz_zip_reader_locate_file(&zip, pkg.navHref.UTF8String, NULL, 0);
+        mz_zip_archive_file_stat st;
+        if (navIdx >= 0 && mz_zip_reader_file_stat(&zip, (mz_uint)navIdx, &st)) {
+            navSize = st.m_uncomp_size;
+            navCRC = st.m_crc32;
+        }
+    }
+
+    if (pkg.ncxHref.length > 0 && (pkg.navHref.length == 0 || ncxSize <= navSize)) {
+        primaryTOCHref = pkg.ncxHref;
+        fallbackTOCHref = pkg.navHref;
+        primaryIsNCX = YES;
+        primaryCRC = ncxCRC;
+        primarySize = ncxSize;
+    } else if (pkg.navHref.length > 0) {
+        primaryTOCHref = pkg.navHref;
+        fallbackTOCHref = pkg.ncxHref;
+        primaryIsNCX = NO;
+        primaryCRC = navCRC;
+        primarySize = navSize;
+    }
+
+    NSString *tocCacheKey = primaryTOCHref.length > 0
+        ? [NSString stringWithFormat:@"%@|%@|%u|%llu|%lu",
+           filePath, primaryTOCHref, (unsigned)primaryCRC, (unsigned long long)primarySize, (unsigned long)chapters.count]
+        : nil;
+    NSArray<K93TOCItem *> *cachedTOC = tocCacheKey ? [sEPUBTOCCache objectForKey:tocCacheKey] : nil;
+
+    if (cachedTOC != nil) {
+        toc = cachedTOC;
+    } else {
+        if (primaryTOCHref.length > 0) {
+            toc = primaryIsNCX
+                ? K93ParseNCX(&zip, primaryTOCHref, spineMap, basenameMap)
+                : K93ParseNavXHTML(&zip, primaryTOCHref, spineMap, basenameMap);
+        }
+        if (toc.count == 0 && fallbackTOCHref.length > 0) {
+            toc = primaryIsNCX
+                ? K93ParseNavXHTML(&zip, fallbackTOCHref, spineMap, basenameMap)
+                : K93ParseNCX(&zip, fallbackTOCHref, spineMap, basenameMap);
+        }
+        if (tocCacheKey && toc.count > 0) {
+            [sEPUBTOCCache setObject:toc forKey:tocCacheKey];
+        }
+    }
+    if (toc.count == 0) {
+        NSMutableArray<K93TOCItem *> *fallback = [NSMutableArray arrayWithCapacity:chapters.count];
+        for (K93TextChapter *ch in chapters) {
+            K93TOCItem *item = [[K93TOCItem alloc] init];
+            item.title = ch.title;
+            item.href = ch.href;
+            item.chapterIndex = ch.index;
+            item.pageIndex = -1;
+            [fallback addObject:item];
+        }
+        toc = fallback;
+    } else {
+        for (K93TOCItem *it in toc) {
+            if (it.chapterIndex >= 0 && (NSUInteger)it.chapterIndex < chapters.count && it.title.length > 0) {
+                K93TextChapter *ch = chapters[(NSUInteger)it.chapterIndex];
+                BOOL isGeneric = (ch.title.length == 0 ||
+                                  [ch.title hasPrefix:@"Chapter "] ||
+                                  (pkg.title.length > 0 && [ch.title isEqualToString:pkg.title]));
+                if (isGeneric) {
+                    ch.title = it.title;
+                }
+            }
+        }
+    }
+
+    mz_zip_reader_end(&zip);
+
+    if (chapters.count == 0) {
+        K93TextChapter *emptyCh = [[K93TextChapter alloc] init];
+        emptyCh.index = 0;
+        emptyCh.title = doc.title;
+        emptyCh.blocks = @[];
+        emptyCh.isLoaded = YES;
+        [chapters addObject:emptyCh];
+    }
+
+    doc.chapters = chapters;
+    doc.tableOfContents = toc;
+
+    NSString *epubPathCopy = [filePath copy];
+    NSArray<NSString *> *spineCopy = [pkg.spineHrefs copy];
+
+    doc.chapterLoader = ^NSArray<K93TextBlock *> *(NSInteger chIdx) {
+        if (chIdx < 0 || (NSUInteger)chIdx >= spineCopy.count) return @[];
+        NSString *href = spineCopy[(NSUInteger)chIdx];
+        mz_zip_archive z;
+        memset(&z, 0, sizeof(z));
+        if (!mz_zip_reader_init_file(&z, epubPathCopy.UTF8String, 0)) {
+            return @[];
+        }
+        NSData *chData = K93ZipReadEntry(&z, href);
+        mz_zip_reader_end(&z);
+        if (chData.length == 0) return @[];
+
+        NSArray<K93TextChapter *> *parsed = K93ParseXHTMLChapter(chData, href, chIdx);
+        NSMutableArray<K93TextBlock *> *merged = [NSMutableArray array];
+        for (K93TextChapter *sub in parsed) {
+            if (sub.blocks.count > 0) {
+                [merged addObjectsFromArray:sub.blocks];
+            }
+        }
+        return merged;
+    };
+
+    doc.resourceLoader = ^NSData *(NSString *href) {
+        if (href.length == 0) return nil;
+        mz_zip_archive z;
+        memset(&z, 0, sizeof(z));
+        if (!mz_zip_reader_init_file(&z, epubPathCopy.UTF8String, 0)) {
+            return nil;
+        }
+        NSData *res = K93ZipReadEntry(&z, href);
+        mz_zip_reader_end(&z);
+        return res;
+    };
+
+    return doc;
+}
+
 @end

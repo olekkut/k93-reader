@@ -1,8 +1,10 @@
+#define _POSIX_C_SOURCE 200809L
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <time.h>
 
 #include "K93RTFCore.h"
 #include "K93XMLHelpers.h"
@@ -13,6 +15,12 @@
         exit(1); \
     } \
 } while (0)
+
+static double now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+}
 
 typedef struct {
     size_t count;
@@ -63,6 +71,7 @@ typedef struct {
     size_t count;
     size_t total_utf8;
     size_t cyrillic_bytes;
+    size_t stop_budget;
 } real_rtf_stats_t;
 
 static void real_cb(const k93_rtf_paragraph_t *para, void *user_data) {
@@ -79,6 +88,11 @@ static void real_cb(const k93_rtf_paragraph_t *para, void *user_data) {
             i++;
         }
     }
+}
+
+static int stop_after_ch0_budget(void *user_data) {
+    real_rtf_stats_t *st = (real_rtf_stats_t *)user_data;
+    return (st->stop_budget > 0 && st->total_utf8 >= st->stop_budget) ? 1 : 0;
 }
 
 static void test_synth_rtf(const char *path) {
@@ -107,24 +121,54 @@ static void test_synth_rtf(const char *path) {
     CHECK(k93_rtf_parse_file(path, NULL, NULL, 1, &meta2) == 0, "Metadata-only RTF parse failed");
     CHECK(meta2.bytes_read < meta.bytes_read, "Metadata-only should stop early before 2.5MB pict");
     CHECK(strstr(meta2.title, "RTF") != NULL, "Metadata-only title mismatch");
+
+    /* Early-stop streaming Chapter 0 test via k93_rtf_parse_file_ex */
+    real_rtf_stats_t fast;
+    memset(&fast, 0, sizeof(fast));
+    fast.stop_budget = 64;
+    k93_rtf_metadata_t meta3;
+    memset(&meta3, 0, sizeof(meta3));
+    CHECK(k93_rtf_parse_file_ex(path, real_cb, &fast, 0, stop_after_ch0_budget, &meta3) == 0,
+          "Early-stop RTF parse failed");
+    CHECK(fast.count >= 1 && fast.total_utf8 >= 64, "Early-stop emitted too few chars");
+    CHECK(meta3.bytes_read < meta.bytes_read, "Early-stop should stop before full file");
 }
 
 static void test_real_rtf(const char *path) {
+    /* 1. Fast Chapter 0 early-stop latency check (v0.3.0 cold-open path) */
+    real_rtf_stats_t fast;
+    memset(&fast, 0, sizeof(fast));
+    fast.stop_budget = 16384;
+    k93_rtf_metadata_t fast_meta;
+    memset(&fast_meta, 0, sizeof(fast_meta));
+
+    double t0 = now_ms();
+    CHECK(k93_rtf_parse_file_ex(path, real_cb, &fast, 0, stop_after_ch0_budget, &fast_meta) == 0,
+          "Real RTF fast Ch0 parse failed");
+    double fast_ms = now_ms() - t0;
+    CHECK(fast.count >= 5 && fast.total_utf8 >= 16384, "Real RTF fast Ch0 emitted too little text");
+    CHECK(fast_ms < 50.0, "Real RTF fast Ch0 parse exceeded 50 ms host budget");
+
+    /* 2. Full streaming parse check */
     real_rtf_stats_t st;
     memset(&st, 0, sizeof(st));
     k93_rtf_metadata_t meta;
     memset(&meta, 0, sizeof(meta));
 
+    double t1 = now_ms();
     CHECK(k93_rtf_parse_file(path, real_cb, &st, 0, &meta) == 0, "Real RTF parse failed");
+    double full_ms = now_ms() - t1;
     CHECK(st.count > 50, "Real RTF emitted too few paragraphs");
     CHECK(st.total_utf8 > 20000, "Real RTF emitted too little text");
     CHECK(st.cyrillic_bytes > 10000, "Real Russian RTF missing Cyrillic characters");
-
     struct rusage ru;
     getrusage(RUSAGE_SELF, &ru);
     double peak_mb = (double)ru.ru_maxrss / 1024.0; /* Linux ru_maxrss is in KB */
-    printf("  real RTF OK: in=%zuB cp=%d paras=%zu utf8=%zuB picts_skipped=%zu peak_rss=%.2fMB\n",
-           meta.bytes_read, meta.codepage, st.count, st.total_utf8, meta.skipped_picts, peak_mb);
+    printf("  real RTF OK: in=%zuB cp=%d ch0=%.2fms(%zuB read) full=%.2fms paras=%zu utf8=%zuB picts=%zu peak_rss=%.2fMB\n",
+           meta.bytes_read, meta.codepage, fast_ms, fast_meta.bytes_read, full_ms,
+           st.count, st.total_utf8, meta.skipped_picts, peak_mb);
+    CHECK(fast_meta.bytes_read < meta.bytes_read,
+          "Fast Ch0 early-stop did not stop before EOF on large RTF");
     CHECK(peak_mb < 30.0, "Streaming RTF exceeded 30 MB host RSS budget!");
 }
 
@@ -137,7 +181,7 @@ int main(int argc, char **argv) {
         test_real_rtf(argv[i]);
         real_count++;
     }
-    printf("PASS: test_rtf_core (Win1251 + \\uN/\\uc2 + 2.5MB \\pict skip + metadata_only + %d real RTFs)\n",
+    printf("PASS: test_rtf_core (Win1251 + \\uN/\\uc2 + 2.5MB \\pict skip + early-stop Ch0 + %d real RTFs)\n",
            real_count);
     return 0;
 }

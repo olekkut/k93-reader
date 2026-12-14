@@ -29,6 +29,8 @@ FOUNDATION_EXPORT NSString *const K93DefaultDatabasePath;
                      charOffset:(NSInteger)charOffset
                        progress:(double)progress;
 - (BOOL)updateCoverCachePath:(NSString *)coverPath forBookId:(int64_t)bookId;
+- (BOOL)updateTitle:(NSString *)title forBookId:(int64_t)bookId;
+- (BOOL)resetProgressForBookId:(int64_t)bookId;
 - (BOOL)deleteBookWithId:(int64_t)bookId;
 - (BOOL)deleteBookAtPath:(NSString *)filePath;
 
@@ -46,5 +48,16 @@ FOUNDATION_EXPORT NSString *const K93DefaultDatabasePath;
 #pragma mark - Per-Book Settings
 - (K93BookSettings *)settingsForBookId:(int64_t)bookId;
 - (BOOL)saveSettings:(K93BookSettings *)settings;
+
+#pragma mark - Chapter Pagination Cache (Schema v2)
+- (K93ChapterCacheEntry *)chapterCacheForBookId:(int64_t)bookId
+                                      fileMtime:(double)fileMtime
+                                       fileSize:(int64_t)fileSize
+                                        fontKey:(NSString *)fontKey
+                                    viewportKey:(NSString *)viewportKey;
+- (BOOL)upsertChapterCache:(K93ChapterCacheEntry *)entry;
+- (BOOL)invalidateChapterCacheForBookId:(int64_t)bookId;
+- (BOOL)clearChapterCache;
+- (NSInteger)chapterCacheCount;
 
 @end

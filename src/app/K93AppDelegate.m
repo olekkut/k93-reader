@@ -1,6 +1,7 @@
 #import "K93AppDelegate.h"
 #import "K93LibraryViewController.h"
 #import "K93LibraryManager.h"
+#import "K93Theme.h"
 
 @interface K93AppDelegate ()
 @property (nonatomic, strong) UINavigationController *navController;
@@ -15,7 +16,11 @@
 
     [[K93LibraryManager sharedManager] ensureDirectoriesExist];
 
+    K93Theme *theme = [K93Theme currentGlobalTheme];
     self.window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
+    self.window.backgroundColor = theme.libraryBackgroundColor;
+    self.window.tintColor = theme.accentColor;
+
     self.libraryVC = [[K93LibraryViewController alloc] init];
     self.navController = [[UINavigationController alloc] initWithRootViewController:self.libraryVC];
     self.window.rootViewController = self.navController;

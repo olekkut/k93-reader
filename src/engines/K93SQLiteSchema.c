@@ -107,6 +107,23 @@ static const char *k93_migration_v1_sql =
     "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version', '1');"
     "PRAGMA user_version = 1;";
 
+static const char *k93_migration_v2_sql =
+    "CREATE TABLE IF NOT EXISTS chapter_cache ("
+    "  book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,"
+    "  file_mtime REAL NOT NULL,"
+    "  file_size INTEGER NOT NULL,"
+    "  font_key TEXT NOT NULL,"
+    "  viewport_key TEXT NOT NULL,"
+    "  chapter_page_counts_json TEXT NOT NULL DEFAULT '[]',"
+    "  total_pages INTEGER NOT NULL DEFAULT 0,"
+    "  toc_json TEXT NOT NULL DEFAULT '[]',"
+    "  updated_at REAL NOT NULL DEFAULT 0,"
+    "  PRIMARY KEY (book_id, file_mtime, file_size, font_key, viewport_key)"
+    ");"
+    "CREATE INDEX IF NOT EXISTS idx_chapter_cache_book ON chapter_cache(book_id);"
+    "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version', '2');"
+    "PRAGMA user_version = 2;";
+
 int k93_db_apply_migrations(sqlite3 *db, char *err_buf, size_t err_cap) {
     if (db == NULL) {
         k93_set_err(err_buf, err_cap, "db handle is NULL");
@@ -132,6 +149,23 @@ int k93_db_apply_migrations(sqlite3 *db, char *err_buf, size_t err_cap) {
         if (rc != SQLITE_OK) return rc;
 
         rc = k93_exec_sql(db, k93_migration_v1_sql, err_buf, err_cap);
+        if (rc != SQLITE_OK) {
+            (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+            return rc;
+        }
+
+        rc = k93_exec_sql(db, "COMMIT;", err_buf, err_cap);
+        if (rc != SQLITE_OK) {
+            (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+            return rc;
+        }
+    }
+
+    if (version < 2) {
+        rc = k93_exec_sql(db, "BEGIN IMMEDIATE;", err_buf, err_cap);
+        if (rc != SQLITE_OK) return rc;
+
+        rc = k93_exec_sql(db, k93_migration_v2_sql, err_buf, err_cap);
         if (rc != SQLITE_OK) {
             (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
             return rc;

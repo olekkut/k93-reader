@@ -11,6 +11,7 @@
 @interface K93FB2Parser : NSObject
 
 + (K93TextDocument *)parseFB2AtPath:(NSString *)filePath error:(NSError **)error;
++ (K93TextDocument *)parseFB2AtPath:(NSString *)filePath targetChapter:(NSInteger)targetChapter error:(NSError **)error;
 
 /*
  * Fast metadata + cover-only extraction for library indexing.

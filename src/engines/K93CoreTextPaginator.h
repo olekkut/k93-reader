@@ -4,6 +4,8 @@
 #import <CoreText/CoreText.h>
 #import "K93BookModel.h"
 
+@class K93Database;
+
 @interface K93TextLayoutConfig : NSObject <NSCopying>
 @property (nonatomic, copy) NSString *fontFamily;
 @property (nonatomic, assign) CGFloat fontSize;
@@ -21,6 +23,10 @@
 
 + (instancetype)configFromSettings:(K93BookSettings *)settings viewportSize:(CGSize)viewportSize;
 + (NSArray<NSString *> *)availableFontFamilies;
+
+/* Deterministic cache keys for SQLite v2 chapter_cache (theme colors excluded so theme switch is instant). */
+- (NSString *)fontCacheKey;
+- (NSString *)viewportCacheKey;
 @end
 
 @interface K93PageSlice : NSObject
@@ -33,10 +39,17 @@
 @property (nonatomic, copy) NSString *chapterTitle;
 @end
 
+typedef void (^K93PaginatorProgressBlock)(NSInteger totalPageCount,
+                                          NSInteger paginatedChapters,
+                                          NSInteger totalChapters,
+                                          BOOL finished);
+
 /*
- * Native CoreText (CTFramesetter) paginator & renderer for EPUB, Markdown, and TXT.
- * Supports dynamic reflow with exact charOffset <-> pageIndex preservation,
- * inline image attachments, highlight overlays, and full-text search.
+ * Native CoreText (CTFramesetter) paginator & renderer for EPUB, FB2, MOBI, RTF,
+ * HTML, DOCX, Markdown, and TXT.
+ * v0.3.0 supports instant-open lazy chapter-first pagination, SQLite v2 chapter_cache,
+ * cancellable background pagination via generation tokens, bounded attributed-string
+ * NSCache, dynamic reflow with charOffset preservation, inline images, highlights, and search.
  */
 @interface K93CoreTextPaginator : NSObject
 
@@ -44,13 +57,65 @@
 @property (nonatomic, readonly, strong) K93TextLayoutConfig *layoutConfig;
 @property (nonatomic, readonly) NSInteger totalPageCount;
 @property (nonatomic, readonly) NSInteger totalCharacterCount;
+@property (nonatomic, readonly) BOOL isPaginationComplete;
+@property (nonatomic, readonly) NSInteger paginatedChapterCount;
+@property (nonatomic, readonly) BOOL usedChapterCache;
 
 - (instancetype)initWithDocument:(K93TextDocument *)document;
 
-/* Rebuilds attributed strings and page slices for the given layout config. */
+/* Optional: bind book metadata & DB so paginator reads/writes SQLite v2 chapter_cache. */
+- (void)attachBook:(K93Book *)book database:(K93Database *)database;
+
+/* Rebuilds attributed strings and page slices synchronously for all chapters (v0.2.0 compatible). */
 - (void)paginateWithConfig:(K93TextLayoutConfig *)config;
 
+/*
+ * Fast lazy pagination (v0.3.0):
+ * Cancels any prior background pagination, consults SQLite v2 chapter_cache (if attached),
+ * paginates ONLY targetChapter synchronously so Page 1 is immediately renderable, and
+ * optionally launches low-priority serial background pagination for remaining chapters
+ * (calling progressBlock on main queue and saving chapter_cache on completion).
+ */
+- (void)paginateConfig:(K93TextLayoutConfig *)config
+         targetChapter:(NSInteger)targetChapter
+    startBackgroundAll:(BOOL)startBackgroundAll
+         progressBlock:(K93PaginatorProgressBlock)progressBlock;
+
+/* Instant theme-only color switch without repaginating when font/margins/viewport are unchanged. */
+- (void)updateThemeConfig:(K93TextLayoutConfig *)config;
+
+/* Cancels any in-flight background pagination / streaming document completion. */
+- (void)cancelBackgroundPagination;
+
+/* Unified lazy document loader dispatching to the format-specific targetChapter parser. */
++ (K93TextDocument *)loadDocumentAtPath:(NSString *)filePath
+                                 format:(K93BookFormat)format
+                          targetChapter:(NSInteger)targetChapter
+                                  error:(NSError **)error;
+
+/* Synchronous cold/warm single-chapter open (ideal for --self-test latency benchmarks). */
++ (instancetype)openBookSyncForTargetChapter:(K93Book *)book
+                                    database:(K93Database *)database
+                                      config:(K93TextLayoutConfig *)config
+                               targetChapter:(NSInteger)targetChapter
+                          startBackgroundAll:(BOOL)startBackgroundAll
+                                       error:(NSError **)error;
+
+/* Async non-blocking open: parses + paginates ONLY targetChapter on a high-priority GCD queue,
+ * delivers paginator to readyBlock on main queue so Page 1 renders immediately, then completes
+ * remaining chapters on a low-priority serial queue (reporting to progressBlock on main queue).
+ */
++ (void)openBookAsync:(K93Book *)book
+             database:(K93Database *)database
+               config:(K93TextLayoutConfig *)config
+        targetChapter:(NSInteger)targetChapter
+           readyBlock:(void (^)(K93CoreTextPaginator *paginator, NSError *error))readyBlock
+        progressBlock:(K93PaginatorProgressBlock)progressBlock;
+
 - (K93PageSlice *)pageSliceAtIndex:(NSInteger)globalPageIndex;
+- (NSInteger)firstGlobalPageIndexForChapter:(NSInteger)chapterIndex;
+- (NSInteger)globalPageIndexForChapter:(NSInteger)chapterIndex pageInChapter:(NSInteger)pageInChapter;
+- (NSInteger)pageCountForChapter:(NSInteger)chapterIndex;
 - (NSInteger)globalPageIndexForChapter:(NSInteger)chapterIndex charOffsetInChapter:(NSInteger)offset;
 - (NSInteger)globalPageIndexForGlobalCharOffset:(NSInteger)globalCharOffset;
 - (NSInteger)globalCharOffsetForPageIndex:(NSInteger)globalPageIndex;

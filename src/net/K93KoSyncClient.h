@@ -19,11 +19,19 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy, readonly) NSString *passwordMD5;
 @property (nonatomic, copy, readonly) NSString *deviceId;
 @property (nonatomic, readonly, getter=isConfigured) BOOL configured;
+@property (nonatomic, copy, readonly, nullable) NSString *lastSyncStatusMessage;
+@property (nonatomic, strong, readonly, nullable) NSDate *lastSyncDate;
 
 /* Stores server URL, username, and hashes plainPassword via MD5 (if non-empty) into NSUserDefaults. */
 - (void)configureServerURL:(NSString *)serverURL
                   username:(NSString *)username
              plainPassword:(nullable NSString *)plainPassword;
+
+/* Clears stored username and password hash (preserves serverURL and deviceId). */
+- (void)clearCredentials;
+
+/* Checks server connectivity & credentials via GET /users/auth. Completion runs on main queue. */
+- (void)testConnectionWithCompletion:(void (^)(BOOL reachable, NSString *statusMessage))completion;
 
 /* Computes KOReader util.partialMD5 hex digest for a local book file. */
 + (nullable NSString *)partialMD5ForFileAtPath:(NSString *)filePath;

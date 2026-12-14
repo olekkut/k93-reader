@@ -154,9 +154,8 @@ static void test_sample_epub(const char *epub_path) {
 }
 
 int main(int argc, char **argv) {
-    const char *epub_path = (argc >= 2)
-        ? argv[1]
-        : "build/sample-books/sample-guide.epub";
+    CHECK(argc >= 2, "Usage: test_epub_miniz <sample-guide.epub>");
+    const char *epub_path = argv[1];
 
     test_xml_and_entities();
     test_sample_epub(epub_path);

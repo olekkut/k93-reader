@@ -3,9 +3,22 @@
 #import <stdlib.h>
 #import <string.h>
 
-static const NSUInteger kK93PDFMaxCachePages = 2;
-static const NSUInteger kK93PDFMaxCacheBytes = 24 * 1024 * 1024; /* Strict < 25 MB peak bitmap budget */
-static const CGFloat    kK93PDFMaxBitmapDim  = 2048.0;
+static const NSUInteger kK93PDFMaxCachePages   = 2;
+static const NSUInteger kK93PDFMaxPreheatPages = 2;
+static const NSUInteger kK93PDFMaxCacheBytes   = 16 * 1024 * 1024; /* Legacy render cache cap */
+static const NSUInteger kK93PDFMaxPreheatBytes = 12 * 1024 * 1024; /* Strict 2-page 1x neighbor budget */
+static const CGFloat    kK93PDFMaxBitmapDim    = 2048.0;
+
+static NSUInteger K93PDFImageByteCost(UIImage *image) {
+    if (!image) return 0;
+    CGImageRef cg = image.CGImage;
+    if (cg != NULL) {
+        return (NSUInteger)(CGImageGetBytesPerRow(cg) * CGImageGetHeight(cg));
+    }
+    CGFloat w = fmax(1.0, image.size.width * fmax(1.0, image.scale));
+    CGFloat h = fmax(1.0, image.size.height * fmax(1.0, image.scale));
+    return (NSUInteger)(w * h * 4.0);
+}
 
 @interface K93PDFCacheEntry : NSObject
 @property (nonatomic, copy) NSString *key;
@@ -16,12 +29,32 @@ static const CGFloat    kK93PDFMaxBitmapDim  = 2048.0;
 @implementation K93PDFCacheEntry
 @end
 
+@interface K93PDFPreheatEntry : NSObject
+@property (nonatomic, assign) NSInteger pageIndex;
+@property (nonatomic, assign) NSInteger viewportW;
+@property (nonatomic, assign) NSInteger viewportH;
+@property (nonatomic, assign) K93PDFCropMode cropMode;
+@property (nonatomic, assign) K93ThemeMode theme;
+@property (nonatomic, assign) CGRect cropRect;
+@property (nonatomic, strong) UIImage *image;
+@property (nonatomic, assign) NSUInteger byteCost;
+@end
+
+@implementation K93PDFPreheatEntry
+@end
+
 @interface K93PDFDocument () {
     CGPDFDocumentRef _document;
     dispatch_queue_t _pdfQueue;
     dispatch_queue_t _cacheQueue;
+    dispatch_queue_t _preheatQueue;
+    dispatch_group_t _preheatGroup;
+    uint64_t _preheatGeneration;
     NSMutableArray<K93PDFCacheEntry *> *_lruCache;
     NSUInteger _cachedBytes;
+    NSMutableArray<K93PDFPreheatEntry *> *_preheatCache;
+    NSUInteger _preheatBytes;
+    NSMutableDictionary<NSNumber *, NSValue *> *_uprightRectCache;
     NSMutableDictionary<NSNumber *, NSValue *> *_perPageCropCache;
     BOOL _hasOddEvenCrop;
     CGRect _oddCropRect;
@@ -51,7 +84,13 @@ static const CGFloat    kK93PDFMaxBitmapDim  = 2048.0;
     _pageCount = (NSInteger)CGPDFDocumentGetNumberOfPages(_document);
     _pdfQueue = dispatch_queue_create("org.olekkut.k93reader.pdf", DISPATCH_QUEUE_SERIAL);
     _cacheQueue = dispatch_queue_create("org.olekkut.k93reader.pdf.cache", DISPATCH_QUEUE_SERIAL);
+    _preheatQueue = dispatch_queue_create("org.olekkut.k93reader.pdf.preheat", DISPATCH_QUEUE_SERIAL);
+    dispatch_set_target_queue(_preheatQueue, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0));
+    _preheatGroup = dispatch_group_create();
+    _preheatGeneration = 1;
     _lruCache = [NSMutableArray arrayWithCapacity:kK93PDFMaxCachePages + 1];
+    _preheatCache = [NSMutableArray arrayWithCapacity:kK93PDFMaxPreheatPages + 1];
+    _uprightRectCache = [NSMutableDictionary dictionary];
     _perPageCropCache = [NSMutableDictionary dictionary];
 
     [self extractMetadataAndOutlines];
@@ -65,6 +104,11 @@ static const CGFloat    kK93PDFMaxBitmapDim  = 2048.0;
 
 - (void)dealloc {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
+    _preheatGeneration++;
+    [_preheatCache removeAllObjects];
+    _preheatBytes = 0;
+    [_lruCache removeAllObjects];
+    _cachedBytes = 0;
     if (_document != NULL) {
         CGPDFDocumentRelease(_document);
         _document = NULL;
@@ -78,8 +122,16 @@ static const CGFloat    kK93PDFMaxBitmapDim  = 2048.0;
 
 - (void)clearCache {
     dispatch_sync(_cacheQueue, ^{
+        self->_preheatGeneration++;
+        [self->_preheatCache removeAllObjects];
+        self->_preheatBytes = 0;
         [self->_lruCache removeAllObjects];
         self->_cachedBytes = 0;
+        [self->_perPageCropCache removeAllObjects];
+        [self->_uprightRectCache removeAllObjects];
+        self->_hasOddEvenCrop = NO;
+        self->_oddCropRect = CGRectZero;
+        self->_evenCropRect = CGRectZero;
     });
 }
 
@@ -225,19 +277,47 @@ static NSString *K93PDFStringFromDict(CGPDFDictionaryRef dict, const char *key) 
     if (_document == NULL || pageIndex < 0 || pageIndex >= _pageCount) {
         return CGRectZero;
     }
+    NSNumber *key = @(pageIndex);
+    __block NSValue *cached = nil;
+    dispatch_sync(_cacheQueue, ^{
+        cached = self->_uprightRectCache[key];
+    });
+    if (cached != nil) {
+        return [cached CGRectValue];
+    }
+
     CGPDFPageRef page = CGPDFDocumentGetPage(_document, (size_t)(pageIndex + 1));
     if (page == NULL) return CGRectZero;
 
     CGRect box = CGPDFPageGetBoxRect(page, kCGPDFMediaBox);
     int rot = CGPDFPageGetRotationAngle(page) % 360;
     if (rot < 0) rot += 360;
+    CGRect upright;
     if (rot == 90 || rot == 270) {
-        return CGRectMake(0, 0, fabs(box.size.height), fabs(box.size.width));
+        upright = CGRectMake(0, 0, fabs(box.size.height), fabs(box.size.width));
+    } else {
+        upright = CGRectMake(0, 0, fabs(box.size.width), fabs(box.size.height));
     }
-    return CGRectMake(0, 0, fabs(box.size.width), fabs(box.size.height));
+    dispatch_sync(_cacheQueue, ^{
+        if (self->_uprightRectCache.count > 512) {
+            [self->_uprightRectCache removeAllObjects];
+        }
+        self->_uprightRectCache[key] = [NSValue valueWithCGRect:upright];
+    });
+    return upright;
 }
 
 - (CGRect)mediaBoxForPage:(NSInteger)pageIndex {
+    if (pageIndex < 0 || pageIndex >= _pageCount) {
+        return CGRectZero;
+    }
+    __block NSValue *cached = nil;
+    dispatch_sync(_cacheQueue, ^{
+        cached = self->_uprightRectCache[@(pageIndex)];
+    });
+    if (cached != nil) {
+        return [cached CGRectValue];
+    }
     __block CGRect rect = CGRectZero;
     dispatch_sync(_pdfQueue, ^{
         rect = [self uprightRectForPageLocked:pageIndex];
@@ -245,9 +325,31 @@ static NSString *K93PDFStringFromDict(CGPDFDictionaryRef dict, const char *key) 
     return rect;
 }
 
++ (CGSize)targetSizeForCropRect:(CGRect)cropRect
+                     inViewport:(CGSize)viewportSize
+                       cropMode:(K93PDFCropMode)cropMode {
+    if (viewportSize.width < 1.0 || viewportSize.height < 1.0) {
+        return CGSizeZero;
+    }
+    CGFloat aspect = (cropRect.size.height > 0.5 && cropRect.size.width > 0.5)
+        ? (cropRect.size.width / cropRect.size.height)
+        : 0.75;
+    if (cropMode == K93PDFCropModeFitWidth) {
+        CGFloat fitH = viewportSize.width / fmax(0.1, aspect);
+        return CGSizeMake(viewportSize.width, fitH);
+    }
+    if (viewportSize.width / viewportSize.height > aspect) {
+        return CGSizeMake(viewportSize.height * aspect, viewportSize.height);
+    }
+    return CGSizeMake(viewportSize.width, viewportSize.width / fmax(0.1, aspect));
+}
+
 - (CGRect)computeTightCropBoxForPageLocked:(NSInteger)pageIndex {
     NSNumber *key = @(pageIndex);
-    NSValue *cached = _perPageCropCache[key];
+    __block NSValue *cached = nil;
+    dispatch_sync(_cacheQueue, ^{
+        cached = self->_perPageCropCache[key];
+    });
     if (cached != nil) {
         return [cached CGRectValue];
     }
@@ -338,15 +440,21 @@ static NSString *K93PDFStringFromDict(CGPDFDictionaryRef dict, const char *key) 
     }
 
     /* Cap crop cache dictionary size */
-    if (_perPageCropCache.count > 256) {
-        [_perPageCropCache removeAllObjects];
-    }
-    _perPageCropCache[key] = [NSValue valueWithCGRect:result];
+    dispatch_sync(_cacheQueue, ^{
+        if (self->_perPageCropCache.count > 256) {
+            [self->_perPageCropCache removeAllObjects];
+        }
+        self->_perPageCropCache[key] = [NSValue valueWithCGRect:result];
+    });
     return result;
 }
 
 - (void)ensureOddEvenCropLocked {
-    if (_hasOddEvenCrop || _pageCount <= 0) return;
+    __block BOOL alreadyComputed = NO;
+    dispatch_sync(_cacheQueue, ^{
+        alreadyComputed = self->_hasOddEvenCrop;
+    });
+    if (alreadyComputed || _pageCount <= 0) return;
 
     CGRect oddUnion = CGRectNull;
     CGRect evenUnion = CGRectNull;
@@ -373,9 +481,11 @@ static NSString *K93PDFStringFromDict(CGPDFDictionaryRef dict, const char *key) 
         oddUnion = (_pageCount > 1) ? [self computeTightCropBoxForPageLocked:1] : evenUnion;
     }
 
-    _evenCropRect = evenUnion;
-    _oddCropRect = oddUnion;
-    _hasOddEvenCrop = YES;
+    dispatch_sync(_cacheQueue, ^{
+        self->_evenCropRect = evenUnion;
+        self->_oddCropRect = oddUnion;
+        self->_hasOddEvenCrop = YES;
+    });
 }
 
 - (CGRect)autoCropBoxForPageLocked:(NSInteger)pageIndex mode:(K93PDFCropMode)cropMode {
@@ -386,7 +496,10 @@ static NSString *K93PDFStringFromDict(CGPDFDictionaryRef dict, const char *key) 
         return [self computeTightCropBoxForPageLocked:pageIndex];
     } else if (cropMode == K93PDFCropModeAutoCropOddEven) {
         [self ensureOddEvenCropLocked];
-        CGRect parityRect = ((pageIndex % 2) == 0) ? _evenCropRect : _oddCropRect;
+        __block CGRect parityRect = CGRectZero;
+        dispatch_sync(_cacheQueue, ^{
+            parityRect = ((pageIndex % 2) == 0) ? self->_evenCropRect : self->_oddCropRect;
+        });
         CGRect clipped = CGRectIntersection(parityRect, fullRect);
         return CGRectIsEmpty(clipped) ? fullRect : clipped;
     }
@@ -394,6 +507,40 @@ static NSString *K93PDFStringFromDict(CGPDFDictionaryRef dict, const char *key) 
 }
 
 - (CGRect)autoCropBoxForPage:(NSInteger)pageIndex mode:(K93PDFCropMode)cropMode {
+    if (pageIndex < 0 || pageIndex >= _pageCount) {
+        return CGRectZero;
+    }
+    /* Fast lock-free-of-render path: return cached Auto-Crop / upright rect without waiting on _pdfQueue */
+    __block BOOL cacheHit = NO;
+    __block CGRect cachedRect = CGRectZero;
+    dispatch_sync(_cacheQueue, ^{
+        if (cropMode == K93PDFCropModeAutoCrop) {
+            NSValue *v = self->_perPageCropCache[@(pageIndex)];
+            if (v != nil) {
+                cachedRect = [v CGRectValue];
+                cacheHit = YES;
+            }
+        } else if (cropMode == K93PDFCropModeAutoCropOddEven) {
+            NSValue *fullVal = self->_uprightRectCache[@(pageIndex)];
+            if (self->_hasOddEvenCrop && fullVal != nil) {
+                CGRect fullRect = [fullVal CGRectValue];
+                CGRect parityRect = ((pageIndex % 2) == 0) ? self->_evenCropRect : self->_oddCropRect;
+                CGRect clipped = CGRectIntersection(parityRect, fullRect);
+                cachedRect = CGRectIsEmpty(clipped) ? fullRect : clipped;
+                cacheHit = YES;
+            }
+        } else {
+            NSValue *fullVal = self->_uprightRectCache[@(pageIndex)];
+            if (fullVal != nil) {
+                cachedRect = [fullVal CGRectValue];
+                cacheHit = YES;
+            }
+        }
+    });
+    if (cacheHit) {
+        return cachedRect;
+    }
+
     __block CGRect result = CGRectZero;
     dispatch_sync(_pdfQueue, ^{
         result = [self autoCropBoxForPageLocked:pageIndex mode:cropMode];
@@ -687,6 +834,23 @@ static void K93ApplyThemeToCGContext(CGContextRef ctx, CGRect rect, K93ThemeMode
     return img;
 }
 
+- (nullable UIImage *)renderUnderlayForPage:(NSInteger)pageIndex
+                                   cropRect:(CGRect)cropRect
+                                 targetSize:(CGSize)targetSize
+                                      theme:(K93ThemeMode)theme {
+    if (pageIndex < 0 || pageIndex >= _pageCount) return nil;
+    __block UIImage *img = nil;
+    dispatch_sync(_pdfQueue, ^{
+        img = [self renderPageLocked:pageIndex
+                            cropRect:cropRect
+                          targetSize:targetSize
+                               scale:1.0
+                               theme:theme
+                         outByteCost:NULL];
+    });
+    return img;
+}
+
 - (BOOL)drawPage:(NSInteger)pageIndex
         cropRect:(CGRect)cropRect
         inBounds:(CGRect)viewBounds
@@ -770,6 +934,274 @@ static void K93ApplyThemeToCGContext(CGContextRef ctx, CGRect rect, K93ThemeMode
     return didDraw;
 }
 
+#pragma mark - Background (page±1) Pre-Heat & Strict 2-Page LRU Cache
+
+- (BOOL)isGenerationCurrent:(uint64_t)generation {
+    __block BOOL current = NO;
+    dispatch_sync(_cacheQueue, ^{
+        current = (self->_preheatGeneration == generation);
+    });
+    return current;
+}
+
+- (void)storePreheatEntryLocked:(K93PDFPreheatEntry *)entry {
+    if (!entry || !entry.image || entry.byteCost > kK93PDFMaxPreheatBytes) {
+        return;
+    }
+    /* Remove any existing entry for the same pageIndex */
+    for (NSUInteger i = 0; i < _preheatCache.count; i++) {
+        if (_preheatCache[i].pageIndex == entry.pageIndex) {
+            NSUInteger oldCost = _preheatCache[i].byteCost;
+            _preheatBytes = (_preheatBytes >= oldCost) ? (_preheatBytes - oldCost) : 0;
+            [_preheatCache removeObjectAtIndex:i];
+            break;
+        }
+    }
+    /* Strict 2-page LRU cap + bounded byte budget */
+    while (_preheatCache.count >= kK93PDFMaxPreheatPages ||
+           (_preheatBytes + entry.byteCost > kK93PDFMaxPreheatBytes && _preheatCache.count > 0)) {
+        K93PDFPreheatEntry *evict = _preheatCache[0];
+        _preheatBytes = (_preheatBytes >= evict.byteCost) ? (_preheatBytes - evict.byteCost) : 0;
+        [_preheatCache removeObjectAtIndex:0];
+    }
+    /* Keep total document bitmap footprint tightly bounded */
+    while (_lruCache.count > 0 && (_cachedBytes + _preheatBytes + entry.byteCost > kK93PDFMaxCacheBytes)) {
+        K93PDFCacheEntry *evict = _lruCache[0];
+        _cachedBytes = (_cachedBytes >= evict.byteCost) ? (_cachedBytes - evict.byteCost) : 0;
+        [_lruCache removeObjectAtIndex:0];
+    }
+    [_preheatCache addObject:entry];
+    _preheatBytes += entry.byteCost;
+}
+
+- (void)cancelPendingPreheat {
+    dispatch_sync(_cacheQueue, ^{
+        self->_preheatGeneration++;
+    });
+}
+
+- (nullable UIImage *)preheatedUnderlayForPage:(NSInteger)pageIndex
+                                  viewportSize:(CGSize)viewportSize
+                                      cropMode:(K93PDFCropMode)cropMode
+                                         theme:(K93ThemeMode)theme
+                                   outCropRect:(nullable CGRect *)outCropRect {
+    if (pageIndex < 0 || pageIndex >= _pageCount ||
+        viewportSize.width < 1.0 || viewportSize.height < 1.0) {
+        return nil;
+    }
+    NSInteger vw = (NSInteger)llround(viewportSize.width);
+    NSInteger vh = (NSInteger)llround(viewportSize.height);
+
+    __block UIImage *foundImg = nil;
+    __block CGRect foundCrop = CGRectZero;
+    dispatch_sync(_cacheQueue, ^{
+        for (NSUInteger i = 0; i < self->_preheatCache.count; i++) {
+            K93PDFPreheatEntry *e = self->_preheatCache[i];
+            if (e.pageIndex == pageIndex &&
+                labs(e.viewportW - vw) <= 1 &&
+                labs(e.viewportH - vh) <= 1 &&
+                e.cropMode == cropMode &&
+                e.theme == theme) {
+                foundImg = e.image;
+                foundCrop = e.cropRect;
+                if (i != self->_preheatCache.count - 1) {
+                    [self->_preheatCache removeObjectAtIndex:i];
+                    [self->_preheatCache addObject:e];
+                }
+                break;
+            }
+        }
+    });
+    if (foundImg != nil && outCropRect != NULL) {
+        *outCropRect = foundCrop;
+    }
+    return foundImg;
+}
+
+- (void)seedPreheatUnderlay:(UIImage *)image
+                   cropRect:(CGRect)cropRect
+                    forPage:(NSInteger)pageIndex
+               viewportSize:(CGSize)viewportSize
+                   cropMode:(K93PDFCropMode)cropMode
+                      theme:(K93ThemeMode)theme {
+    if (!image || pageIndex < 0 || pageIndex >= _pageCount ||
+        viewportSize.width < 1.0 || viewportSize.height < 1.0) {
+        return;
+    }
+    K93PDFPreheatEntry *entry = [[K93PDFPreheatEntry alloc] init];
+    entry.pageIndex = pageIndex;
+    entry.viewportW = (NSInteger)llround(viewportSize.width);
+    entry.viewportH = (NSInteger)llround(viewportSize.height);
+    entry.cropMode = cropMode;
+    entry.theme = theme;
+    entry.cropRect = cropRect;
+    entry.image = image;
+    entry.byteCost = K93PDFImageByteCost(image);
+
+    dispatch_sync(_cacheQueue, ^{
+        [self storePreheatEntryLocked:entry];
+    });
+}
+
+- (void)preheatNeighborsForPage:(NSInteger)pageIndex
+                   viewportSize:(CGSize)viewportSize
+                       cropMode:(K93PDFCropMode)cropMode
+                          theme:(K93ThemeMode)theme {
+    if (_pageCount <= 1 || pageIndex < 0 || pageIndex >= _pageCount ||
+        viewportSize.width < 10.0 || viewportSize.height < 10.0) {
+        return;
+    }
+
+    NSInteger nextPage = (pageIndex + 1 < _pageCount) ? (pageIndex + 1) : -1;
+    NSInteger prevPage = (pageIndex - 1 >= 0) ? (pageIndex - 1) : -1;
+    NSInteger vw = (NSInteger)llround(viewportSize.width);
+    NSInteger vh = (NSInteger)llround(viewportSize.height);
+
+    __block uint64_t gen = 0;
+    __block BOOL needNext = (nextPage >= 0);
+    __block BOOL needPrev = (prevPage >= 0);
+
+    dispatch_sync(_cacheQueue, ^{
+        self->_preheatGeneration++;
+        gen = self->_preheatGeneration;
+
+        /* Evict anything outside {page-1, page+1} or mismatched viewport/cropMode/theme */
+        for (NSInteger i = (NSInteger)self->_preheatCache.count - 1; i >= 0; i--) {
+            K93PDFPreheatEntry *e = self->_preheatCache[(NSUInteger)i];
+            BOOL isNeighbor = ((nextPage >= 0 && e.pageIndex == nextPage) ||
+                               (prevPage >= 0 && e.pageIndex == prevPage));
+            BOOL matchesParams = (labs(e.viewportW - vw) <= 1 &&
+                                  labs(e.viewportH - vh) <= 1 &&
+                                  e.cropMode == cropMode &&
+                                  e.theme == theme);
+            if (!isNeighbor || !matchesParams) {
+                self->_preheatBytes = (self->_preheatBytes >= e.byteCost)
+                    ? (self->_preheatBytes - e.byteCost) : 0;
+                [self->_preheatCache removeObjectAtIndex:(NSUInteger)i];
+            } else {
+                if (e.pageIndex == nextPage) needNext = NO;
+                if (e.pageIndex == prevPage) needPrev = NO;
+            }
+        }
+    });
+
+    if (!needNext && !needPrev) {
+        return;
+    }
+
+    __weak typeof(self) weakSelf = self;
+    dispatch_group_async(_preheatGroup, _preheatQueue, ^{
+        NSInteger targets[2];
+        NSInteger count = 0;
+        if (needNext && nextPage >= 0) targets[count++] = nextPage;
+        if (needPrev && prevPage >= 0) targets[count++] = prevPage;
+
+        for (NSInteger i = 0; i < count; i++) {
+            @autoreleasepool {
+                K93PDFDocument *strongSelf = weakSelf;
+                if (!strongSelf || ![strongSelf isGenerationCurrent:gen]) {
+                    return;
+                }
+                NSInteger targetPage = targets[i];
+
+                __block CGRect cropRect = CGRectZero;
+                __block BOOL cancelled = NO;
+                dispatch_sync(strongSelf->_pdfQueue, ^{
+                    if (![strongSelf isGenerationCurrent:gen]) {
+                        cancelled = YES;
+                        return;
+                    }
+                    cropRect = [strongSelf autoCropBoxForPageLocked:targetPage mode:cropMode];
+                });
+                if (cancelled || CGRectIsEmpty(cropRect) || ![strongSelf isGenerationCurrent:gen]) {
+                    if (cancelled || ![strongSelf isGenerationCurrent:gen]) return;
+                    continue;
+                }
+
+                CGSize targetSize = [K93PDFDocument targetSizeForCropRect:cropRect
+                                                               inViewport:viewportSize
+                                                                 cropMode:cropMode];
+                if (targetSize.width < 1.0 || targetSize.height < 1.0) {
+                    continue;
+                }
+
+                __block UIImage *img = nil;
+                __block NSUInteger cost = 0;
+                dispatch_sync(strongSelf->_pdfQueue, ^{
+                    if (![strongSelf isGenerationCurrent:gen]) {
+                        cancelled = YES;
+                        return;
+                    }
+                    img = [strongSelf renderPageLocked:targetPage
+                                              cropRect:cropRect
+                                            targetSize:targetSize
+                                                 scale:1.0
+                                                 theme:theme
+                                           outByteCost:&cost];
+                });
+                if (cancelled || img == nil) {
+                    if (cancelled) return;
+                    continue;
+                }
+
+                K93PDFPreheatEntry *entry = [[K93PDFPreheatEntry alloc] init];
+                entry.pageIndex = targetPage;
+                entry.viewportW = vw;
+                entry.viewportH = vh;
+                entry.cropMode = cropMode;
+                entry.theme = theme;
+                entry.cropRect = cropRect;
+                entry.image = img;
+                entry.byteCost = (cost > 0) ? cost : K93PDFImageByteCost(img);
+
+                dispatch_sync(strongSelf->_cacheQueue, ^{
+                    if (strongSelf->_preheatGeneration != gen) {
+                        return;
+                    }
+                    [strongSelf storePreheatEntryLocked:entry];
+                });
+            }
+        }
+    });
+}
+
+- (NSUInteger)preheatCacheCount {
+    __block NSUInteger count = 0;
+    dispatch_sync(_cacheQueue, ^{
+        count = self->_preheatCache.count;
+    });
+    return count;
+}
+
+- (NSUInteger)preheatCacheBytes {
+    __block NSUInteger bytes = 0;
+    dispatch_sync(_cacheQueue, ^{
+        bytes = self->_preheatBytes;
+    });
+    return bytes;
+}
+
+- (BOOL)hasPreheatedPage:(NSInteger)pageIndex {
+    __block BOOL found = NO;
+    dispatch_sync(_cacheQueue, ^{
+        for (K93PDFPreheatEntry *e in self->_preheatCache) {
+            if (e.pageIndex == pageIndex) {
+                found = YES;
+                break;
+            }
+        }
+    });
+    return found;
+}
+
+- (BOOL)waitForPreheatWithTimeout:(NSTimeInterval)timeout {
+    if (timeout <= 0.0) {
+        return (dispatch_group_wait(_preheatGroup, DISPATCH_TIME_NOW) == 0);
+    }
+    int64_t ns = (int64_t)(timeout * (double)NSEC_PER_SEC);
+    return (dispatch_group_wait(_preheatGroup, dispatch_time(DISPATCH_TIME_NOW, ns)) == 0);
+}
+
 - (void)prerenderPageAsync:(NSInteger)pageIndex
                 targetSize:(CGSize)targetSize
                      scale:(CGFloat)scale
@@ -777,16 +1209,22 @@ static void K93ApplyThemeToCGContext(CGContextRef ctx, CGRect rect, K93ThemeMode
                      theme:(K93ThemeMode)theme {
     if (pageIndex < 0 || pageIndex >= _pageCount) return;
     __weak typeof(self) weakSelf = self;
-    dispatch_async(_pdfQueue, ^{
+    dispatch_async(_preheatQueue, ^{
         K93PDFDocument *strongSelf = weakSelf;
         if (!strongSelf) return;
-        CGRect cropRect = [strongSelf autoCropBoxForPageLocked:pageIndex mode:cropMode];
+        __block CGRect cropRect = CGRectZero;
+        dispatch_sync(strongSelf->_pdfQueue, ^{
+            cropRect = [strongSelf autoCropBoxForPageLocked:pageIndex mode:cropMode];
+        });
         if (CGRectIsEmpty(cropRect)) return;
         NSString *key = [strongSelf cacheKeyForPage:pageIndex cropRect:cropRect targetSize:targetSize scale:scale theme:theme];
         if ([strongSelf cachedImageForKey:key] != nil) return;
 
-        NSUInteger cost = 0;
-        UIImage *img = [strongSelf renderPageLocked:pageIndex cropRect:cropRect targetSize:targetSize scale:scale theme:theme outByteCost:&cost];
+        __block NSUInteger cost = 0;
+        __block UIImage *img = nil;
+        dispatch_sync(strongSelf->_pdfQueue, ^{
+            img = [strongSelf renderPageLocked:pageIndex cropRect:cropRect targetSize:targetSize scale:scale theme:theme outByteCost:&cost];
+        });
         if (img != nil) {
             [strongSelf storeImage:img byteCost:cost forKey:key];
         }

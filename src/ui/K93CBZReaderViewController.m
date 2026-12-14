@@ -7,6 +7,8 @@
 #import "K93TOCBookmarksViewController.h"
 #import "K93KoSyncClient.h"
 
+static NSString * const kK93CBZShowProgressBarKey = @"K93PrefShowProgressBar";
+
 @interface K93CBZReaderViewController () <UIScrollViewDelegate, UIGestureRecognizerDelegate, K93ReaderChromeDelegate>
 @property (nonatomic, strong) K93Book *book;
 @property (nonatomic, strong) K93BookSettings *settings;
@@ -84,8 +86,11 @@
     self.chrome = [[K93ReaderChrome alloc] init];
     self.chrome.delegate = self;
     self.chrome.footerVisible = self.settings.showFooter;
+    NSNumber *pbPref = [[NSUserDefaults standardUserDefaults] objectForKey:kK93CBZShowProgressBarKey];
+    self.chrome.showProgressBar = pbPref ? [pbPref boolValue] : YES;
     self.chrome.rightToLeft = (self.settings.readingDirection == K93ReadingDirectionRTL);
     self.chrome.showHighlightButton = NO;
+    self.chrome.showSearchButton = NO;
     [self.chrome attachToView:self.view];
     [self.chrome setBookTitle:(self.book.title.length > 0 ? self.book.title : self.book.fileName)];
 
@@ -482,6 +487,35 @@
     [self goToPage:pageIndex];
 }
 
+- (nullable NSString *)readerChrome:(K93ReaderChrome *)chrome previewSubtitleForPageIndex:(NSInteger)pageIndex {
+    (void)chrome;
+    if (pageIndex >= 0 && pageIndex < (NSInteger)self.cbzDoc.entryNames.count) {
+        return self.cbzDoc.entryNames[(NSUInteger)pageIndex].lastPathComponent;
+    }
+    return nil;
+}
+
+- (void)readerChrome:(K93ReaderChrome *)chrome didSelectThemeMode:(K93ThemeMode)themeMode {
+    (void)chrome;
+    self.settings.themeMode = themeMode;
+    [K93Theme setSavedGlobalThemeMode:themeMode];
+    [[K93Database sharedDatabase] saveSettings:self.settings];
+    [self applyTheme];
+}
+
+- (void)readerChromeDidRequestGoToPage:(K93ReaderChrome *)chrome {
+    (void)chrome;
+    if (!self.cbzDoc || self.cbzDoc.pageCount <= 0) return;
+    __weak typeof(self) weakSelf = self;
+    UIAlertController *alert =
+        [K93ReaderChrome goToPageAlertWithCurrentPage:self.currentPage
+                                           totalPages:self.cbzDoc.pageCount
+                                            onConfirm:^(NSInteger pageIndex) {
+            [weakSelf goToPage:pageIndex];
+        }];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
 - (void)readerChrome:(K93ReaderChrome *)chrome didToggleHUD:(BOOL)visible {
     (void)chrome;
     (void)visible;
@@ -534,6 +568,8 @@
                                                       bookmarks:[db bookmarksForBookId:self.book.bookId]
                                                      highlights:[db highlightsForBookId:self.book.bookId]
                                                   searchEnabled:NO];
+    tocVC.theme = [K93Theme themeForMode:self.settings.themeMode];
+    tocVC.currentPageIndex = self.currentPage;
     __weak typeof(self) weakSelf = self;
     tocVC.onSelectTOCItem = ^(K93TOCItem *item) {
         if (item.pageIndex >= 0) [weakSelf goToPage:item.pageIndex];
@@ -554,21 +590,33 @@
     (void)chrome;
     K93SettingsPanel *panel = [[K93SettingsPanel alloc] initWithSettings:self.settings
                                                                     mode:K93SettingsPanelModeCBZ];
+    panel.showProgressBar = self.chrome.showProgressBar;
     __weak typeof(self) weakSelf = self;
+    panel.onProgressBarChanged = ^(BOOL showProgressBar) {
+        __strong typeof(weakSelf) s = weakSelf;
+        if (!s) return;
+        s.chrome.showProgressBar = showProgressBar;
+        [[NSUserDefaults standardUserDefaults] setBool:showProgressBar forKey:kK93CBZShowProgressBarKey];
+    };
     panel.onSettingsChanged = ^(K93BookSettings *updated) {
         __strong typeof(weakSelf) s = weakSelf;
         if (!s) return;
+        BOOL layoutChanged = (s.settings.readingDirection != updated.readingDirection ||
+                              s.settings.twoPageSpread != updated.twoPageSpread ||
+                              s.settings.pdfCropMode != updated.pdfCropMode ||
+                              s.settings.showFooter != updated.showFooter);
         s.settings = updated;
         s.chrome.footerVisible = updated.showFooter;
         s.chrome.rightToLeft = (updated.readingDirection == K93ReadingDirectionRTL);
         [[K93Database sharedDatabase] saveSettings:updated];
         [s applyTheme];
-        [s.view setNeedsLayout];
-        [s renderCurrentPagesResetZoom:YES];
+        if (layoutChanged) {
+            [s.view setNeedsLayout];
+            [s renderCurrentPagesResetZoom:YES];
+        }
     };
-    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:panel];
-    nav.modalPresentationStyle = UIModalPresentationFormSheet;
-    [self presentViewController:nav animated:YES completion:nil];
+    [panel presentAsFloatingCardFromViewController:self
+                                        anchorRect:[self.chrome settingsButtonRectInHostView]];
 }
 
 - (void)readerChromeDidTapSync:(K93ReaderChrome *)chrome {

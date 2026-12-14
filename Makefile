@@ -1,4 +1,4 @@
-# K93Reader — Linux -> iOS 8.4.1 (armv7) Cross-Compile Makefile
+# K93Reader - Linux -> iOS 8.4.1 (armv7) Cross-Compile Makefile
 # Target: Apple iPad 2 (iPad2,4, armv7, iOS 8.4.1)
 
 SDK           ?= $(HOME)/ios-toolchain/sdks/iPhoneOS9.3.sdk
@@ -46,7 +46,10 @@ FRAMEWORKS    := -framework Foundation \
                  -framework ImageIO \
                  -framework QuartzCore \
                  -framework MobileCoreServices \
-                 -framework CFNetwork
+                 -framework CFNetwork \
+                 -framework AVFoundation \
+                 -framework CoreMedia \
+                 -framework MediaPlayer
 
 LIBS          := -lobjc -lsqlite3 -lz
 
@@ -68,7 +71,7 @@ OBJC_CFLAGS   := $(COMMON_CFLAGS) -fobjc-arc -fobjc-abi-version=2
 C_CFLAGS      := $(COMMON_CFLAGS) -std=c99
 MINIZ_CFLAGS  := $(TARGET_FLAGS) -Os -std=c99 -Wno-unused-function -Wno-unused-parameter
 
-INCLUDES      := -Isrc -Isrc/app -Isrc/engines -Isrc/ui -Isrc/net -Ithird_party/miniz
+INCLUDES      := -Isrc -Isrc/core -Isrc/app -Isrc/engines -Isrc/ui -Isrc/net -Ithird_party/miniz
 
 LDFLAGS       := $(TARGET_FLAGS) -fuse-ld=$(LD_BIN) -Wl,-dead_strip $(FRAMEWORKS) $(LIBS)
 
@@ -80,13 +83,13 @@ APP_BUNDLE    := $(BUILD_DIR)/$(APP_NAME).app
 APP_BIN       := $(APP_BUNDLE)/$(APP_NAME)
 DEB_STAGE     := $(BUILD_DIR)/deb-stage
 DEB_OUT_DIR   ?= $(CURDIR)/dist
-DEB_VERSION   := 0.3.0
+DEB_VERSION   := 0.4.0
 DEB_PKG       := org.olekkut.k93reader
 DEB_OUT       := $(DEB_OUT_DIR)/$(DEB_PKG)_$(DEB_VERSION)_iphoneos-arm.deb
 
 # App sources (automatically discovered)
-APP_M_SRCS    := $(wildcard src/app/*.m src/engines/*.m src/ui/*.m src/net/*.m)
-APP_C_SRCS    := $(wildcard src/app/*.c src/engines/*.c src/ui/*.c src/net/*.c)
+APP_M_SRCS    := $(wildcard src/app/*.m src/core/*.m src/engines/*.m src/ui/*.m src/net/*.m)
+APP_C_SRCS    := $(wildcard src/app/*.c src/core/*.c src/engines/*.c src/ui/*.c src/net/*.c)
 MINIZ_SRC     := $(wildcard third_party/miniz/miniz.c)
 
 APP_M_OBJS    := $(patsubst %.m,$(OBJ_DIR)/%.o,$(APP_M_SRCS))
@@ -139,7 +142,7 @@ app: check-sdk $(APP_BIN) $(BUNDLE_PLIST) $(BUNDLE_ICONS)
 	@chmod 0755 $(APP_BIN)
 
 $(APP_BIN): $(APP_OBJS)
-	@test -n "$(APP_OBJS)" || (echo "ERROR: No app source files found under src/{app,engines,ui,net}"; exit 1)
+	@test -n "$(APP_OBJS)" || (echo "ERROR: No app source files found under src/{app,core,engines,ui,net}"; exit 1)
 	@mkdir -p $(APP_BUNDLE)
 	$(FLOCK) env $(LD_ENV) $(CC) $(LDFLAGS) -o $@ $(APP_OBJS)
 	$(LDID) -S $@

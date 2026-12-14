@@ -8,9 +8,9 @@ FOUNDATION_EXPORT NSString *const K93DefaultLibraryDirectory;
 
 /*
  * Manages the K93Reader book directory (/var/mobile/Documents/K93Reader/ by default),
- * scanning supported formats (EPUB, PDF, DjVu, FB2/FB2.ZIP, MOBI/PRC/AZW, RTF, HTML,
- * DOCX, CBZ, MD, TXT), metadata & cover thumbnail caching (bounded NSCache + disk
- * JPEG cache), search, sorting, import, and deletion.
+ * scanning enabled formats via K93ModuleRegistry (EPUB, PDF, DjVu, FB2/FB2.ZIP,
+ * MOBI/PRC/AZW, RTF, HTML, DOCX, CBZ, MD, TXT, M4B/MP3 audiobooks), metadata & cover
+ * thumbnail caching (bounded NSCache + disk JPEG cache), search, sorting, import, and deletion.
  */
 @interface K93LibraryManager : NSObject
 
@@ -28,8 +28,11 @@ FOUNDATION_EXPORT NSString *const K93DefaultLibraryDirectory;
 - (NSArray<K93Book *> *)scanLibrary;
 - (void)scanLibraryAsyncWithCompletion:(void (^)(NSArray<K93Book *> *books))completion;
 
-/* Queries indexed books from SQLite sorted & filtered. */
+/* Queries indexed books from SQLite sorted & filtered (respecting enabled format modules). */
 - (NSArray<K93Book *> *)booksSortedBy:(K93SortOrder)sortOrder searchQuery:(NSString *)query;
+
+/* Queries all indexed books from SQLite regardless of module toggle state. */
+- (NSArray<K93Book *> *)allBooksIncludingDisabledSortedBy:(K93SortOrder)sortOrder searchQuery:(NSString *)query;
 
 /* Imports a book from an external path (e.g., Open In / Inbox) into rootDirectory. */
 - (K93Book *)importFileAtPath:(NSString *)sourcePath moveFile:(BOOL)moveFile error:(NSError **)error;
@@ -57,8 +60,9 @@ FOUNDATION_EXPORT NSString *const K93DefaultLibraryDirectory;
 /* Flushes in-memory cover NSCache on UIApplicationDidReceiveMemoryWarningNotification. */
 - (void)clearMemoryCache;
 
-/* Clears in-memory cover NSCache, disk cover JPEGs, and SQLite v2 chapter_cache. */
+/* Clears in-memory cover NSCache, disk cover JPEGs, and SQLite chapter_cache. */
 - (void)clearAllCaches;
+- (void)clearThumbnailAndPaginationCaches;
 
 /* Returns current library size, cover disk cache bytes/count, and chapter cache entry count. */
 - (K93CacheStats *)cacheStats;

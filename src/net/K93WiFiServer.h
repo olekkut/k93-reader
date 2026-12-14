@@ -4,6 +4,13 @@ NS_ASSUME_NONNULL_BEGIN
 
 @class K93WiFiServer;
 
+typedef NS_ENUM(NSInteger, K93ServerMode) {
+    K93ServerModeOff          = 0, /* Server completely stopped (0 RAM, 0 open sockets/ports) */
+    K93ServerModeReadOnly     = 1, /* GET Overview, Library list/download, Bookmarks export, Backup; 403 on mutations */
+    K93ServerModeSimpleUpload = 2, /* Minimal UI and API: drag-and-drop upload and file list only; 403 on all else */
+    K93ServerModeFullControl  = 3  /* Full Control Center management with optional 4-digit PIN */
+};
+
 extern NSString * const K93WiFiServerDidUploadFileNotification;
 extern NSString * const K93WiFiServerDidDeleteFileNotification;
 extern NSString * const K93WiFiServerStateDidChangeNotification;
@@ -12,6 +19,17 @@ extern NSString * const K93WiFiServerFilenameKey;
 extern NSString * const K93WiFiServerFilePathKey;
 extern NSString * const K93WiFiServerBytesKey;
 extern NSString * const K93WiFiServerUploadCountKey;
+extern NSString * const K93WiFiServerModeKey;
+
+/* Global default reader preference keys shared between Control Center and reader settings. */
+extern NSString * const K93DefaultFontFamilyKey;
+extern NSString * const K93DefaultFontSizeKey;
+extern NSString * const K93DefaultLineHeightKey;
+extern NSString * const K93DefaultMarginHorizontalKey;
+extern NSString * const K93DefaultMarginVerticalKey;
+extern NSString * const K93DefaultTextAlignmentKey;
+extern NSString * const K93DefaultTapZonePresetKey;
+extern NSString * const K93DefaultShowProgressBarKey;
 
 typedef void (^K93WiFiServerChangeBlock)(NSString * _Nullable affectedFilePath);
 
@@ -30,6 +48,10 @@ typedef void (^K93WiFiServerChangeBlock)(NSString * _Nullable affectedFilePath);
 @property (nonatomic, copy, readonly) NSString *rootDirectory;
 @property (nonatomic, assign, readonly) uint16_t boundPort;
 @property (nonatomic, assign, readonly, getter=isRunning) BOOL running;
+@property (nonatomic, assign) K93ServerMode serverMode;
+@property (nonatomic, assign, getter=isPinEnabled) BOOL pinEnabled;
+@property (nonatomic, copy) NSString *pinCode;
+
 @property (nonatomic, copy, nullable) K93WiFiServerChangeBlock onBooksChanged;
 @property (nonatomic, weak, nullable) id<K93WiFiServerDelegate> delegate;
 
@@ -41,14 +63,40 @@ typedef void (^K93WiFiServerChangeBlock)(NSString * _Nullable affectedFilePath);
 - (instancetype)initWithRootDirectory:(NSString *)rootDirectory;
 
 /* Start listening on the given port (pass 0 for an ephemeral port, 8080 for default).
- * If loopbackOnly is YES, binds to 127.0.0.1 instead of 0.0.0.0. */
+ * If loopbackOnly is YES, binds to 127.0.0.1 instead of 0.0.0.0.
+ * Respects K93ModuleRegistry ("control_center") and rejects start if serverMode == K93ServerModeOff. */
 - (BOOL)startOnPort:(uint16_t)port
        loopbackOnly:(BOOL)loopbackOnly
               error:(NSError * _Nullable * _Nullable)error;
 
 - (BOOL)startOnPort:(uint16_t)port error:(NSError * _Nullable * _Nullable)error;
+
+/* Sets serverMode and starts or stops the server accordingly.
+ * Passing K93ServerModeOff stops the server cleanly and returns YES. */
+- (BOOL)startWithMode:(K93ServerMode)mode
+                 port:(uint16_t)port
+         loopbackOnly:(BOOL)loopbackOnly
+                error:(NSError * _Nullable * _Nullable)error;
+
 - (void)stop;
 - (void)resetUploadStats;
+
+/* Load/save serverMode, pinEnabled, and pinCode from/to NSUserDefaults. */
+- (void)loadSavedPreferences;
+- (void)savePreferences;
+
+/* Persisted NSUserDefaults configuration helpers. */
++ (K93ServerMode)savedServerMode;
++ (void)setSavedServerMode:(K93ServerMode)mode;
++ (BOOL)savedPinEnabled;
++ (void)setSavedPinEnabled:(BOOL)enabled;
++ (NSString *)savedPinCode;
++ (void)setSavedPinCode:(NSString *)pin;
++ (NSString *)generateRandomPin;
+
++ (NSString *)modeIdentifier:(K93ServerMode)mode;
++ (NSString *)displayNameForMode:(K93ServerMode)mode;
++ (NSString *)shortNameForMode:(K93ServerMode)mode;
 
 /* Full URL string for display, e.g. "http://192.168.1.42:8080". */
 - (NSString *)serverURLString;

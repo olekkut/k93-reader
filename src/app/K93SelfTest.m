@@ -13,9 +13,11 @@
 #import <unistd.h>
 
 #import "K93BookModel.h"
+#import "K93ModuleRegistry.h"
 #import "K93SQLiteSchema.h"
 #import "K93Database.h"
 #import "K93LibraryManager.h"
+#import "K93AudiobookDocument.h"
 #import "K93EPUBParser.h"
 #import "K93FB2Parser.h"
 #import "K93MOBIParser.h"
@@ -36,6 +38,7 @@
 #import "K93HTTPClient.h"
 #import "K93KoSyncClient.h"
 #import "K93OPDSClient.h"
+#import "K93DictionaryService.h"
 
 static volatile sig_atomic_t gK93StopServerFlag = 0;
 
@@ -105,6 +108,53 @@ static BOOL k93_split_http_response(NSData *resp, NSString **outHeader, NSData *
         }
     }
     return NO;
+}
+
+static NSInteger k93_loopback_http_request(uint16_t port,
+                                           NSString *method,
+                                           NSString *path,
+                                           NSDictionary<NSString *, NSString *> *headers,
+                                           NSData *body,
+                                           NSString **outBodyStr) {
+    if (outBodyStr) *outBodyStr = @"";
+    NSMutableString *reqHdr = [NSMutableString stringWithFormat:
+                               @"%@ %@ HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nConnection: close\r\n",
+                               method, path, (unsigned)port];
+    for (NSString *k in headers) {
+        [reqHdr appendFormat:@"%@: %@\r\n", k, headers[k]];
+    }
+    if (body.length > 0) {
+        [reqHdr appendFormat:@"Content-Length: %lu\r\n", (unsigned long)body.length];
+    }
+    [reqHdr appendString:@"\r\n"];
+
+    NSMutableData *reqData = [NSMutableData dataWithData:[reqHdr dataUsingEncoding:NSUTF8StringEncoding]];
+    if (body.length > 0) {
+        [reqData appendData:body];
+    }
+
+    NSData *resp = k93_loopback_http_exchange(port, reqData);
+    NSString *hdr = nil;
+    NSData *respBody = nil;
+    if (!k93_split_http_response(resp, &hdr, &respBody) || hdr.length == 0) {
+        return -1;
+    }
+    if (outBodyStr && respBody) {
+        *outBodyStr = [[NSString alloc] initWithData:respBody encoding:NSUTF8StringEncoding] ?: @"";
+    }
+    NSRange eol = [hdr rangeOfString:@"\r\n"];
+    NSString *statusLine = (eol.location != NSNotFound) ? [hdr substringToIndex:eol.location] : hdr;
+    NSArray<NSString *> *parts = [statusLine componentsSeparatedByString:@" "];
+    if (parts.count < 2) return -1;
+    return [parts[1] integerValue];
+}
+
+static BOOL k93_wait_on_main_runloop(BOOL (^isDone)(void), NSTimeInterval timeoutSeconds) {
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:timeoutSeconds];
+    while (!isDone() && [deadline timeIntervalSinceNow] > 0.0) {
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, true);
+    }
+    return isDone();
 }
 
 static BOOL k93_sample_image_corner_luma(UIImage *img, double *outLuma) {
@@ -442,7 +492,7 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
         fflush(stdout);
     };
 
-    printf("=== K93Reader v0.3.0 On-Device Silicon Self-Test ===\n");
+    printf("=== K93Reader v0.4.0 On-Device Silicon Self-Test ===\n");
     printf("Books directory: %s\n", rootDir.UTF8String);
     if (realBooksDir.length > 0) {
         printf("Real books directory: %s\n", realBooksDir.UTF8String);
@@ -812,7 +862,121 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
             [migDB close];
         }
         k93_remove_sqlite_files(fm, migDBPath);
-        record(migOK, @"SQLite Schema v1->v2 & chapter_cache", migDetail);
+        record(migOK, @"SQLite Schema v1->v3 & chapter_cache", migDetail);
+    }
+
+    /* 6c. SQLite Schema v2 -> v3 Migration (dictionary_cache + audiobook duration/position) */
+    @autoreleasepool {
+        NSString *migV2Path = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                               [NSString stringWithFormat:@"k93_mig_v2v3_%d.sqlite", getpid()]];
+        k93_remove_sqlite_files(fm, migV2Path);
+
+        BOOL v2Seeded = NO;
+        sqlite3 *rawV2 = NULL;
+        if (sqlite3_open(migV2Path.UTF8String, &rawV2) == SQLITE_OK && rawV2 != NULL) {
+            const char *v2DDL =
+                "CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+                "CREATE TABLE books ("
+                "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                "  path TEXT NOT NULL UNIQUE, filename TEXT NOT NULL, title TEXT NOT NULL,"
+                "  author TEXT NOT NULL DEFAULT '', language TEXT NOT NULL DEFAULT '',"
+                "  format INTEGER NOT NULL DEFAULT 0, file_size INTEGER NOT NULL DEFAULT 0,"
+                "  file_mtime REAL NOT NULL DEFAULT 0, partial_md5 TEXT NOT NULL DEFAULT '',"
+                "  cover_path TEXT NOT NULL DEFAULT '', total_pages INTEGER NOT NULL DEFAULT 0,"
+                "  current_page INTEGER NOT NULL DEFAULT 0, current_chapter INTEGER NOT NULL DEFAULT 0,"
+                "  char_offset INTEGER NOT NULL DEFAULT 0, progress REAL NOT NULL DEFAULT 0.0,"
+                "  last_opened REAL NOT NULL DEFAULT 0, added_at REAL NOT NULL DEFAULT 0"
+                ");"
+                "CREATE TABLE bookmarks ("
+                "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                "  book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,"
+                "  page_index INTEGER NOT NULL DEFAULT 0, chapter_index INTEGER NOT NULL DEFAULT 0,"
+                "  char_offset INTEGER NOT NULL DEFAULT 0, label TEXT NOT NULL DEFAULT '',"
+                "  excerpt TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL DEFAULT 0"
+                ");"
+                "CREATE TABLE highlights ("
+                "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                "  book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,"
+                "  chapter_index INTEGER NOT NULL DEFAULT 0, char_offset INTEGER NOT NULL DEFAULT 0,"
+                "  char_length INTEGER NOT NULL DEFAULT 0, page_index INTEGER NOT NULL DEFAULT 0,"
+                "  selected_text TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '',"
+                "  color_hex TEXT NOT NULL DEFAULT '#FFE58F', created_at REAL NOT NULL DEFAULT 0"
+                ");"
+                "CREATE TABLE book_settings ("
+                "  book_id INTEGER PRIMARY KEY REFERENCES books(id) ON DELETE CASCADE,"
+                "  theme_mode INTEGER NOT NULL DEFAULT 0, font_family TEXT NOT NULL DEFAULT 'Georgia',"
+                "  font_size REAL NOT NULL DEFAULT 19.0, line_height REAL NOT NULL DEFAULT 1.45,"
+                "  margin_h REAL NOT NULL DEFAULT 44.0, margin_v REAL NOT NULL DEFAULT 36.0,"
+                "  text_alignment INTEGER NOT NULL DEFAULT 1, pdf_crop_mode INTEGER NOT NULL DEFAULT 3,"
+                "  reading_direction INTEGER NOT NULL DEFAULT 0, two_page_spread INTEGER NOT NULL DEFAULT 0,"
+                "  show_footer INTEGER NOT NULL DEFAULT 1, updated_at REAL NOT NULL DEFAULT 0"
+                ");"
+                "CREATE TABLE chapter_cache ("
+                "  book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,"
+                "  file_mtime REAL NOT NULL, file_size INTEGER NOT NULL,"
+                "  font_key TEXT NOT NULL, viewport_key TEXT NOT NULL,"
+                "  chapter_page_counts_json TEXT NOT NULL DEFAULT '[]',"
+                "  total_pages INTEGER NOT NULL DEFAULT 0, toc_json TEXT NOT NULL DEFAULT '[]',"
+                "  updated_at REAL NOT NULL DEFAULT 0,"
+                "  PRIMARY KEY (book_id, file_mtime, file_size, font_key, viewport_key)"
+                ");"
+                "INSERT INTO schema_meta(key, value) VALUES('schema_version', '2');"
+                "INSERT INTO books(id, path, filename, title, author, format, file_size, file_mtime, total_pages, current_page, progress) "
+                "  VALUES(1, '/tmp/v2-classic.fb2', 'v2-classic.fb2', 'V2 Book', 'V2 Author', 7, 55555, 1732000000.0, 200, 44, 0.22);"
+                "INSERT INTO chapter_cache(book_id, file_mtime, file_size, font_key, viewport_key, chapter_page_counts_json, total_pages, toc_json, updated_at) "
+                "  VALUES(1, 1732000000.0, 55555, 'Georgia:19.0', '768x960', '[10,20]', 30, '[]', 1732000100.0);"
+                "PRAGMA user_version = 2;";
+            v2Seeded = (sqlite3_exec(rawV2, v2DDL, NULL, NULL, NULL) == SQLITE_OK);
+            sqlite3_close(rawV2);
+        }
+
+        NSError *v2Err = nil;
+        K93Database *v2DB = v2Seeded ? [[K93Database alloc] initWithPath:migV2Path error:&v2Err] : nil;
+        BOOL v2MigOK = NO;
+        NSString *v2Detail = v2Err.localizedDescription ?: @"v2 seed failed";
+
+        if (v2DB) {
+            K93Book *v2Book = [v2DB bookForId:1];
+            K93ChapterCacheEntry *v2Cache = [v2DB chapterCacheForBookId:1
+                                                              fileMtime:1732000000.0
+                                                               fileSize:55555
+                                                                fontKey:@"Georgia:19.0"
+                                                            viewportKey:@"768x960"];
+            BOOL preserved = (v2DB.schemaVersion == 3 &&
+                              v2Book != nil && [v2Book.title isEqualToString:@"V2 Book"] &&
+                              v2Book.currentPage == 44 && v2Cache != nil && v2Cache.totalPages == 30);
+
+            BOOL audioWriteOK = [v2DB updateAudiobookPosition:1234.5
+                                                     duration:21600.0
+                                               currentChapter:3
+                                                     progress:0.057
+                                                    forBookId:1];
+            double readPos = 0.0, readDur = 0.0;
+            BOOL audioReadOK = [v2DB readAudiobookPosition:&readPos duration:&readDur forBookId:1] &&
+                               fabs(readPos - 1234.5) < 0.01 && fabs(readDur - 21600.0) < 0.01;
+
+            K93DictionaryCacheRecord *rec = [[K93DictionaryCacheRecord alloc] init];
+            rec.word = @"selftest";
+            rec.lang = @"en";
+            rec.phonetic = @"/self-test/";
+            rec.definitionsJSON = @"[{\"partOfSpeech\":\"noun\",\"definitions\":[\"automated check\"]}]";
+            rec.source = @"dictionaryapi.dev";
+            rec.updatedAt = 1734200000.0;
+            BOOL dictUpsertOK = [v2DB upsertDictionaryCache:rec];
+            K93DictionaryCacheRecord *dictHit = [v2DB dictionaryCacheForWord:@"selftest" lang:@"en"];
+            BOOL dictReadOK = (dictHit != nil && [dictHit.phonetic isEqualToString:@"/self-test/"] &&
+                               [v2DB dictionaryCacheCount] == 1);
+            BOOL dictDelOK = [v2DB deleteDictionaryCacheForWord:@"selftest" lang:@"en"] &&
+                             ([v2DB dictionaryCacheCount] == 0);
+
+            v2MigOK = (preserved && audioWriteOK && audioReadOK && dictUpsertOK && dictReadOK && dictDelOK);
+            v2Detail = [NSString stringWithFormat:@"v2->v%ld preserved=%d audioCols=%d/%d dictCRUD=%d/%d/%d",
+                        (long)v2DB.schemaVersion, preserved, audioWriteOK, audioReadOK,
+                        dictUpsertOK, dictReadOK, dictDelOK];
+            [v2DB close];
+        }
+        k93_remove_sqlite_files(fm, migV2Path);
+        record(v2MigOK, @"SQLite Schema v2->v3 Migration", v2Detail);
     }
 
     /* 7. Live Wi-Fi HTTP Server (GET / + 80 KB POST /upload + stats + GET /books + GET /books/<name> + DELETE) */
@@ -822,9 +986,20 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
         [fm removeItemAtPath:tmpWifiDir error:nil];
         [fm createDirectoryAtPath:tmpWifiDir withIntermediateDirectories:YES attributes:nil error:nil];
 
+        K93ModuleRegistry *reg = [K93ModuleRegistry sharedRegistry];
+        BOOL prevCCEnabled = [reg isModuleEnabled:K93ModuleIdControlCenter];
+        K93ServerMode prevMode = [K93WiFiServer savedServerMode];
+        BOOL prevPinEnabled = [K93WiFiServer savedPinEnabled];
+        NSString *prevPinCode = [K93WiFiServer savedPinCode];
+        [reg setModule:K93ModuleIdControlCenter enabled:YES];
+
         K93WiFiServer *srv = [[K93WiFiServer alloc] initWithRootDirectory:tmpWifiDir];
+        srv.pinEnabled = NO;
         NSError *srvErr = nil;
-        BOOL started = [srv startOnPort:wifiPort loopbackOnly:YES error:&srvErr];
+        BOOL started = [srv startWithMode:K93ServerModeFullControl
+                                     port:wifiPort
+                             loopbackOnly:YES
+                                    error:&srvErr];
         BOOL wifiOK = NO;
         NSString *wifiDetail = srvErr.localizedDescription ?: @"start failed";
 
@@ -837,7 +1012,7 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
             NSData *getResp = k93_loopback_http_exchange(port, getReq);
             NSString *getStr = getResp ? [[NSString alloc] initWithData:getResp encoding:NSUTF8StringEncoding] : @"";
             BOOL getOK = ([getStr rangeOfString:@"200 OK"].location != NSNotFound &&
-                          [getStr rangeOfString:@"K93Reader Wi-Fi Transfer"].location != NSNotFound &&
+                          [getStr rangeOfString:@"K93Reader Control Center"].location != NSNotFound &&
                           [getStr rangeOfString:@"DjVu"].location != NSNotFound &&
                           [getStr rangeOfString:@".fb2.zip"].location != NSNotFound);
 
@@ -917,11 +1092,114 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
             [srv stop];
         }
 
+        [K93WiFiServer setSavedServerMode:prevMode];
+        [K93WiFiServer setSavedPinEnabled:prevPinEnabled];
+        [K93WiFiServer setSavedPinCode:prevPinCode];
+        [reg setModule:K93ModuleIdControlCenter enabled:prevCCEnabled];
+
         [fm removeItemAtPath:tmpWifiDir error:nil];
         record(wifiOK, @"Wi-Fi Streaming HTTP Server", wifiDetail);
     }
 
-    /* 8. PartialMD5 / kosync Payload + Embedded TLS 1.3 Context + OPDS Parser */
+    /* 7b. Control Center Modes (Read-Only, Simple Upload, Full Control, 4-Digit PIN) */
+    @autoreleasepool {
+        NSString *tmpCCDir = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                              [NSString stringWithFormat:@"k93_cc_st_%d", getpid()]];
+        [fm removeItemAtPath:tmpCCDir error:nil];
+        [fm createDirectoryAtPath:tmpCCDir withIntermediateDirectories:YES attributes:nil error:nil];
+
+        K93ModuleRegistry *reg = [K93ModuleRegistry sharedRegistry];
+        BOOL prevCCEnabled = [reg isModuleEnabled:K93ModuleIdControlCenter];
+        K93ServerMode prevMode = [K93WiFiServer savedServerMode];
+        BOOL prevPinEnabled = [K93WiFiServer savedPinEnabled];
+        NSString *prevPinCode = [K93WiFiServer savedPinCode];
+        [reg setModule:K93ModuleIdControlCenter enabled:YES];
+
+        K93WiFiServer *ccSrv = [[K93WiFiServer alloc] initWithRootDirectory:tmpCCDir];
+        NSError *ccErr = nil;
+
+        /* Mode 1: Read-Only */
+        ccSrv.pinEnabled = NO;
+        BOOL roStarted = [ccSrv startWithMode:K93ServerModeReadOnly port:0 loopbackOnly:YES error:&ccErr];
+        NSInteger roStatusCode = -1, roMutCode = -1;
+        NSString *roMutBody = @"";
+        if (roStarted && ccSrv.boundPort > 0) {
+            usleep(40000);
+            roStatusCode = k93_loopback_http_request(ccSrv.boundPort, @"GET", @"/api/status", nil, nil, nil);
+            roMutCode = k93_loopback_http_request(ccSrv.boundPort, @"POST", @"/api/cache/clear", nil, nil, &roMutBody);
+            [ccSrv stop];
+        }
+        BOOL roOK = (roStarted && roStatusCode == 200 && roMutCode == 403);
+
+        /* Mode 2: Simple Upload */
+        ccSrv.pinEnabled = NO;
+        BOOL suStarted = [ccSrv startWithMode:K93ServerModeSimpleUpload port:0 loopbackOnly:YES error:&ccErr];
+        NSInteger suBooksCode = -1, suStatusCode = -1, suModCode = -1;
+        NSString *suRootBody = @"";
+        NSInteger suRootCode = -1;
+        if (suStarted && ccSrv.boundPort > 0) {
+            usleep(40000);
+            suRootCode = k93_loopback_http_request(ccSrv.boundPort, @"GET", @"/", nil, nil, &suRootBody);
+            suBooksCode = k93_loopback_http_request(ccSrv.boundPort, @"GET", @"/api/books", nil, nil, nil);
+            suStatusCode = k93_loopback_http_request(ccSrv.boundPort, @"GET", @"/api/status", nil, nil, nil);
+            suModCode = k93_loopback_http_request(ccSrv.boundPort, @"GET", @"/api/modules", nil, nil, nil);
+            [ccSrv stop];
+        }
+        BOOL suOK = (suStarted && suRootCode == 200 &&
+                     [suRootBody rangeOfString:@"K93Reader Simple Upload"].location != NSNotFound &&
+                     suBooksCode == 200 && suStatusCode == 403 && suModCode == 403);
+
+        /* Mode 3: Full Control without PIN */
+        ccSrv.pinEnabled = NO;
+        BOOL fcStarted = [ccSrv startWithMode:K93ServerModeFullControl port:0 loopbackOnly:YES error:&ccErr];
+        NSInteger fcStatusCode = -1, fcModCode = -1;
+        if (fcStarted && ccSrv.boundPort > 0) {
+            usleep(40000);
+            fcStatusCode = k93_loopback_http_request(ccSrv.boundPort, @"GET", @"/api/status", nil, nil, nil);
+            fcModCode = k93_loopback_http_request(ccSrv.boundPort, @"GET", @"/api/modules", nil, nil, nil);
+            [ccSrv stop];
+        }
+        BOOL fcOK = (fcStarted && fcStatusCode == 200 && fcModCode == 200);
+
+        /* Mode 4: Full Control with 4-digit PIN */
+        ccSrv.pinEnabled = YES;
+        ccSrv.pinCode = @"4291";
+        BOOL pinStarted = [ccSrv startWithMode:K93ServerModeFullControl port:0 loopbackOnly:YES error:&ccErr];
+        NSInteger pinNoAuthCode = -1, pinBadCode = -1, pinGoodStatusCode = -1, pinGoodModCode = -1;
+        if (pinStarted && ccSrv.boundPort > 0) {
+            usleep(40000);
+            pinNoAuthCode = k93_loopback_http_request(ccSrv.boundPort, @"GET", @"/api/status", nil, nil, nil);
+            pinBadCode = k93_loopback_http_request(ccSrv.boundPort, @"GET", @"/api/status",
+                                                   @{@"X-K93-Pin": @"0000"}, nil, nil);
+            pinGoodStatusCode = k93_loopback_http_request(ccSrv.boundPort, @"GET", @"/api/status",
+                                                          @{@"X-K93-Pin": @"4291"}, nil, nil);
+            pinGoodModCode = k93_loopback_http_request(ccSrv.boundPort, @"GET", @"/api/modules",
+                                                       @{@"X-K93-Pin": @"4291"}, nil, nil);
+            [ccSrv stop];
+        }
+        BOOL pinOK = (pinStarted && pinNoAuthCode == 401 && pinBadCode == 401 &&
+                      pinGoodStatusCode == 200 && pinGoodModCode == 200);
+
+        /* Restore server to Off/previous state cleanly */
+        [ccSrv startWithMode:K93ServerModeOff port:0 loopbackOnly:YES error:nil];
+        BOOL stoppedClean = !ccSrv.running;
+        [K93WiFiServer setSavedServerMode:prevMode];
+        [K93WiFiServer setSavedPinEnabled:prevPinEnabled];
+        [K93WiFiServer setSavedPinCode:prevPinCode];
+        [reg setModule:K93ModuleIdControlCenter enabled:prevCCEnabled];
+
+        [fm removeItemAtPath:tmpCCDir error:nil];
+        record(roOK && suOK && fcOK && pinOK && stoppedClean,
+               @"Control Center 4-Mode & PIN Access Control",
+               [NSString stringWithFormat:@"RO=(%ld/%ld) Simple=(%ld/%ld/%ld) Full=(%ld/%ld) PIN=(%ld/%ld/%ld/%ld) cleanStop=%d",
+                (long)roStatusCode, (long)roMutCode,
+                (long)suBooksCode, (long)suStatusCode, (long)suModCode,
+                (long)fcStatusCode, (long)fcModCode,
+                (long)pinNoAuthCode, (long)pinBadCode, (long)pinGoodStatusCode, (long)pinGoodModCode,
+                stoppedClean]);
+    }
+
+    /* 8. PartialMD5 / kosync Payload + Embedded TLS 1.3 Context (Full Mozilla CA) + OPDS Parser */
     @autoreleasepool {
         NSString *hash = [fm fileExistsAtPath:epubPath]
             ? [K93KoSyncClient partialMD5ForFileAtPath:epubPath]
@@ -933,6 +1211,8 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
 
         NSString *tlsDetails = nil;
         BOOL tlsOK = [K93HTTPClient verifyEmbeddedTLSContext:&tlsDetails];
+        NSInteger rootCACount = [K93HTTPClient loadedRootCACount];
+        BOOL caCountOK = (rootCACount >= 100);
 
         NSString *sampleOPDS = @"<?xml version=\"1.0\" encoding=\"utf-8\"?>"
             "<feed xmlns=\"http://www.w3.org/2005/Atom\"><title>Test OPDS</title>"
@@ -945,11 +1225,214 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
         BOOL opdsOK = (feed != nil && feed.entries.count == 1 &&
                        [[feed.entries[0] primaryAcquisitionLink].href isEqualToString:@"http://127.0.0.1:8083/dl/guide.epub"]);
 
-        BOOL netOK = (hash.length == K93_MD5_HEX_LEN && jsonData.length > 20 && tlsOK && opdsOK);
+        BOOL netOK = (hash.length == K93_MD5_HEX_LEN && jsonData.length > 20 && tlsOK && caCountOK && opdsOK);
         record(netOK, @"KoSync PartialMD5 & TLS/OPDS",
-               [NSString stringWithFormat:@"md5=%@ tls=[%@] opds_entries=%lu",
-                hash ?: @"nil", tlsDetails ?: @"", (unsigned long)feed.entries.count]);
+               [NSString stringWithFormat:@"md5=%@ roots=%ld tls=[%@] opds_entries=%lu",
+                hash ?: @"nil", (long)rootCACount, tlsDetails ?: @"", (unsigned long)feed.entries.count]);
     }
+
+    /* 8a. Live Project Gutenberg TLS + All Built-In Free OPDS 1.2 Catalogs over Mbed TLS 3.6.8 */
+    @autoreleasepool {
+        NSArray<K93OPDSCatalog *> *freeCatalogs = [K93OPDSClient defaultFreeCatalogs];
+        BOOL foundGutenberg = NO;
+        K93OPDSClient *opdsClient = [K93OPDSClient sharedClient];
+
+        for (K93OPDSCatalog *cat in freeCatalogs) {
+            if ([cat.urlString.lowercaseString rangeOfString:@"gutenberg.org"].location != NSNotFound) {
+                foundGutenberg = YES;
+            }
+            __block BOOL done = NO;
+            __block K93OPDSFeed *liveFeed = nil;
+            __block NSError *liveErr = nil;
+            CFTimeInterval t0 = CACurrentMediaTime();
+            [opdsClient fetchFeedAtURL:cat.urlString
+                              username:nil
+                              password:nil
+                            completion:^(K93OPDSFeed *feed, NSError *error) {
+                liveFeed = feed;
+                liveErr = error;
+                done = YES;
+            }];
+            BOOL finished = k93_wait_on_main_runloop(^BOOL { return done; }, 30.0);
+            double ms = (CACurrentMediaTime() - t0) * 1000.0;
+            BOOL ok = (finished && liveErr == nil && liveFeed != nil && liveFeed.entries.count > 0);
+            NSString *checkName = [NSString stringWithFormat:@"Live OPDS TLS (%@)", cat.name ?: cat.urlString];
+            NSString *detail = ok
+                ? [NSString stringWithFormat:@"HTTP 200 entries=%lu title='%@' ms=%.0f url=%@",
+                   (unsigned long)liveFeed.entries.count, liveFeed.title ?: @"", ms, cat.urlString]
+                : [NSString stringWithFormat:@"finished=%d entries=%lu ms=%.0f err=%@ url=%@",
+                   finished, (unsigned long)liveFeed.entries.count, ms,
+                   liveErr.localizedDescription ?: @"timeout", cat.urlString];
+            record(ok, checkName, detail);
+        }
+
+        record(freeCatalogs.count >= 1 && foundGutenberg,
+               @"Built-In Free OPDS Defaults (incl. Project Gutenberg)",
+               [NSString stringWithFormat:@"count=%lu hasGutenberg=%@",
+                (unsigned long)freeCatalogs.count, foundGutenberg ? @"YES" : @"NO"]);
+    }
+    k93_print_rss_checkpoint("After Live OPDS TLS checks");
+
+    /* 8b. Live Dictionary Lookup + Offline SQLite dictionary_cache Hit */
+    @autoreleasepool {
+        NSString *dictDBPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                                [NSString stringWithFormat:@"k93_dict_st_%d.sqlite", getpid()]];
+        k93_remove_sqlite_files(fm, dictDBPath);
+
+        K93ModuleRegistry *reg = [K93ModuleRegistry sharedRegistry];
+        BOOL prevDictEnabled = [reg isModuleEnabled:K93ModuleIdDictionary];
+        [reg setModule:K93ModuleIdDictionary enabled:YES];
+
+        NSError *dictDBErr = nil;
+        K93Database *dictDB = [[K93Database alloc] initWithPath:dictDBPath error:&dictDBErr];
+        K93DictionaryService *dictSvc = dictDB ? [[K93DictionaryService alloc] initWithDatabase:dictDB] : nil;
+
+        BOOL langDetectOK = ([[K93DictionaryService detectLanguageForWord:@"reader"] isEqualToString:@"en"] &&
+                             [[K93DictionaryService detectLanguageForWord:@"ksi\u0105\u017cka"] isEqualToString:@"pl"] &&
+                             [[K93DictionaryService detectLanguageForWord:@"\u043a\u043d\u0438\u0433\u0430"] isEqualToString:@"ru"]);
+
+        __block BOOL done1 = NO;
+        __block K93DictionaryEntry *entry1 = nil;
+        __block NSError *err1 = nil;
+        CFTimeInterval t0 = CACurrentMediaTime();
+        [dictSvc lookupWord:@"book" language:@"en" completion:^(K93DictionaryEntry *entry, NSError *error) {
+            entry1 = entry;
+            err1 = error;
+            done1 = YES;
+        }];
+        BOOL fin1 = k93_wait_on_main_runloop(^BOOL { return done1; }, 25.0);
+        double liveMs = (CACurrentMediaTime() - t0) * 1000.0;
+        BOOL liveOK = (fin1 && err1 == nil && entry1 != nil && entry1.meanings.count > 0 &&
+                       !entry1.fromCache && dictSvc.cachedEntryCount >= 1);
+
+        __block BOOL done2 = NO;
+        __block K93DictionaryEntry *entry2 = nil;
+        __block NSError *err2 = nil;
+        CFTimeInterval t1 = CACurrentMediaTime();
+        [dictSvc lookupWord:@"book" language:@"en" completion:^(K93DictionaryEntry *entry, NSError *error) {
+            entry2 = entry;
+            err2 = error;
+            done2 = YES;
+        }];
+        BOOL fin2 = k93_wait_on_main_runloop(^BOOL { return done2; }, 5.0);
+        double cacheMs = (CACurrentMediaTime() - t1) * 1000.0;
+        K93DictionaryEntry *syncCached = [dictSvc cachedEntryForWord:@"book" language:@"en"];
+        BOOL cacheOK = (fin2 && err2 == nil && entry2 != nil && entry2.fromCache &&
+                        entry2.meanings.count > 0 && syncCached != nil);
+
+        [dictDB close];
+        k93_remove_sqlite_files(fm, dictDBPath);
+        [reg setModule:K93ModuleIdDictionary enabled:prevDictEnabled];
+
+        record(langDetectOK && liveOK && cacheOK,
+               @"Live Dictionary HTTPS & SQLite Offline Cache",
+               [NSString stringWithFormat:@"word='book' src=%@ meanings=%lu live_ms=%.0f cacheHit=%d cache_ms=%.1f langDetect=%d%@",
+                entry1.source ?: @"none",
+                (unsigned long)entry1.meanings.count,
+                liveMs,
+                cacheOK,
+                cacheMs,
+                langDetectOK,
+                err1 ? [NSString stringWithFormat:@" err=%@", err1.localizedDescription] : @""]);
+    }
+
+    /* 8c. K93ModuleRegistry Toggle Verification (disable -> reject -> re-enable & restore) */
+    @autoreleasepool {
+        K93ModuleRegistry *reg = [K93ModuleRegistry sharedRegistry];
+        BOOL countOK = (reg.formatModules.count == 11 &&
+                        reg.featureModules.count == 4 &&
+                        reg.allModules.count == 15);
+        BOOL prevMobi = [reg isModuleEnabled:K93ModuleIdMOBI];
+
+        BOOL disOK = [reg setModule:K93ModuleIdMOBI enabled:NO] &&
+                     ![reg isModuleEnabled:K93ModuleIdMOBI] &&
+                     ![reg isFileExtensionEnabled:@"mobi"] &&
+                     ![reg isFilePathEnabled:@"/tmp/sample.mobi"] &&
+                     ![reg isBookFormatEnabled:K93BookFormatMOBI] &&
+                     ![[reg enabledExtensions] containsObject:@"mobi"];
+
+        BOOL reEnOK = [reg setModule:K93ModuleIdMOBI enabled:YES] &&
+                      [reg isModuleEnabled:K93ModuleIdMOBI] &&
+                      [reg isFileExtensionEnabled:@"mobi"] &&
+                      [reg isFilePathEnabled:@"/tmp/sample.mobi"] &&
+                      [reg isBookFormatEnabled:K93BookFormatMOBI] &&
+                      [[reg enabledExtensions] containsObject:@"mobi"];
+
+        [reg setModule:K93ModuleIdMOBI enabled:prevMobi];
+        BOOL restoredOK = ([reg isModuleEnabled:K93ModuleIdMOBI] == prevMobi);
+
+        record(countOK && disOK && reEnOK && restoredOK,
+               @"K93ModuleRegistry Toggle & Extension Filter",
+               [NSString stringWithFormat:@"formats=%lu features=%lu disableReject=%d reEnable=%d restored=%d",
+                (unsigned long)reg.formatModules.count,
+                (unsigned long)reg.featureModules.count,
+                disOK, reEnOK, restoredOK]);
+    }
+
+    /* 8d. Real Audiobook Verification (strictly read-only on first discovered .m4b in library) */
+    @autoreleasepool {
+        NSMutableArray<NSString *> *searchDirs = [NSMutableArray array];
+        [searchDirs addObject:K93DefaultLibraryDirectory];
+        if (rootDir.length > 0 && ![searchDirs containsObject:rootDir]) {
+            [searchDirs addObject:rootDir];
+        }
+        if (realBooksDir.length > 0 && ![searchDirs containsObject:realBooksDir]) {
+            [searchDirs addObject:realBooksDir];
+        }
+
+        NSString *audioPath = nil;
+        for (NSString *dir in searchDirs) {
+            NSArray<NSString *> *entries = [[fm contentsOfDirectoryAtPath:dir error:nil]
+                                            sortedArrayUsingSelector:@selector(localizedStandardCompare:)];
+            for (NSString *entry in entries) {
+                if ([entry hasPrefix:@"."]) continue;
+                if ([entry.pathExtension.lowercaseString isEqualToString:@"m4b"]) {
+                    NSString *cand = [dir stringByAppendingPathComponent:entry];
+                    BOOL isDir = NO;
+                    if ([fm fileExistsAtPath:cand isDirectory:&isDir] && !isDir) {
+                        audioPath = cand;
+                        break;
+                    }
+                }
+            }
+            if (audioPath) break;
+        }
+
+        if (!audioPath) {
+            record(NO, @"Real Audiobook (.m4b Read-Only)",
+                   [NSString stringWithFormat:@"No .m4b audiobook found in %@", K93DefaultLibraryDirectory]);
+        } else {
+            CFTimeInterval t0 = CACurrentMediaTime();
+            K93AudiobookDocument *adoc = [[K93AudiobookDocument alloc] initWithFilePath:audioPath loadArtwork:YES];
+            double openMs = (CACurrentMediaTime() - t0) * 1000.0;
+
+            uint64_t curA = 0, machPeakA = 0, ruPeakA = 0;
+            k93_query_rss_bytes(&curA, &machPeakA, &ruPeakA);
+            uint64_t peakA = (machPeakA > ruPeakA) ? machPeakA : ruPeakA;
+            double peakAMB = (double)peakA / (1024.0 * 1024.0);
+            double curAMB = (double)curA / (1024.0 * 1024.0);
+
+            NSString *firstChTitle = (adoc.chapters.count > 0) ? (adoc.chapters[0].title ?: @"") : @"";
+            BOOL audioOK = (adoc != nil &&
+                            adoc.durationSeconds > 0.0 &&
+                            adoc.title.length > 0 &&
+                            adoc.chapters.count > 0 &&
+                            peakAMB < 28.0);
+            record(audioOK, @"Real Audiobook (.m4b Read-Only)",
+                   [NSString stringWithFormat:@"title='%@' author='%@' dur=%@ (%.1fs) chapters=%lu ch0='%@' art=%luKB open_ms=%.1f cur_rss=%.2fMB peak_rss=%.2fMB",
+                    adoc.title ?: @"",
+                    adoc.author ?: @"",
+                    K93FormatDurationSeconds(adoc.durationSeconds),
+                    adoc.durationSeconds,
+                    (unsigned long)adoc.chapters.count,
+                    firstChTitle,
+                    (unsigned long)(adoc.artworkData.length / 1024),
+                    openMs,
+                    curAMB,
+                    peakAMB]);
+        }
+    }
+    k93_print_rss_checkpoint("After Real Audiobook (.m4b)");
 
     /* 8b. Sample EPUB Cold-Open vs Warm-Open Page 1 Latency */
     if ([fm fileExistsAtPath:epubPath]) {
@@ -980,7 +1463,7 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
 
     /* 9. Real-World Multi-Format Library Verification (--real-books-dir / --test-dir) */
     if (realBooksDir.length > 0) {
-        printf("\n--- Real-World v0.3.0 Latency & Multi-Format Verification (%s) ---\n", realBooksDir.UTF8String);
+        printf("\n--- Real-World v0.4.0 Latency & Multi-Format Verification (%s) ---\n", realBooksDir.UTF8String);
         fflush(stdout);
 
         NSString *benchDBPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
@@ -1022,7 +1505,9 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
             K93BookFormatEPUB,
             K93BookFormatCBZ,
             K93BookFormatMD,
-            K93BookFormatTXT
+            K93BookFormatTXT,
+            K93BookFormatM4B,
+            K93BookFormatMP3
         };
 
         for (size_t fi = 0; fi < sizeof(formatOrder) / sizeof(formatOrder[0]); fi++) {
@@ -1091,6 +1576,21 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
                                 (long)(cbz ? cbz.pageCount : 0), coldMs, img.size.width, img.size.height]);
                         [cbz clearCache];
 
+                    } else if (K93BookFormatIsAudiobook(fmt)) {
+                        CFTimeInterval t0 = CACurrentMediaTime();
+                        K93AudiobookDocument *adoc = [[K93AudiobookDocument alloc] initWithFilePath:path loadArtwork:YES];
+                        double openMs = (CACurrentMediaTime() - t0) * 1000.0;
+                        BOOL ok = (adoc != nil && adoc.durationSeconds > 0.0 && adoc.title.length > 0);
+                        NSString *firstCh = (adoc.chapters.count > 0) ? (adoc.chapters[0].title ?: @"") : @"";
+                        record(ok, tag,
+                               [NSString stringWithFormat:@"title='%@' dur=%@ chapters=%lu ch0='%@' art=%luKB open_ms=%.1f",
+                                adoc.title ?: @"",
+                                K93FormatDurationSeconds(adoc.durationSeconds),
+                                (unsigned long)adoc.chapters.count,
+                                firstCh,
+                                (unsigned long)(adoc.artworkData.length / 1024),
+                                openMs]);
+
                     } else {
                         double coldMs = 0.0, warmMs = 0.0;
                         BOOL warmHit = NO;
@@ -1127,7 +1627,7 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
         k93_remove_sqlite_files(fm, benchDBPath);
     }
 
-    /* 10. Real Peak RSS Telemetry via Mach task_info + getrusage (< 25 MB budget for v0.3.0) */
+    /* 10. Real Peak RSS Telemetry via Mach task_info + getrusage (< 28 MB budget for v0.4.0) */
     uint64_t curRSS = 0, machPeakRSS = 0, ruPeakRSS = 0;
     k93_query_rss_bytes(&curRSS, &machPeakRSS, &ruPeakRSS);
     uint64_t peakBytes = (machPeakRSS > ruPeakRSS) ? machPeakRSS : ruPeakRSS;
@@ -1135,7 +1635,7 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
     double machPeakMB = (double)machPeakRSS / (1024.0 * 1024.0);
     double ruPeakMB = (double)ruPeakRSS / (1024.0 * 1024.0);
     double peakMB = (double)peakBytes / (1024.0 * 1024.0);
-    double budgetMB = 25.0;
+    double budgetMB = 28.0;
     BOOL rssOK = (peakBytes > 0 && peakMB < budgetMB);
     record(rssOK,
            [NSString stringWithFormat:@"Peak RSS Memory Budget (<%.0f MB)", budgetMB],
@@ -1156,8 +1656,9 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
     signal(SIGTERM, k93_handle_stop_signal);
 
     K93WiFiServer *srv = [[K93WiFiServer alloc] initWithRootDirectory:rootDir];
+    srv.pinEnabled = NO;
     NSError *err = nil;
-    if (![srv startOnPort:port loopbackOnly:NO error:&err]) {
+    if (![srv startWithMode:K93ServerModeFullControl port:port loopbackOnly:NO error:&err]) {
         fprintf(stderr, "WIFI_SERVER_ERROR: %s\n", (err.localizedDescription ?: @"failed").UTF8String);
         return 1;
     }

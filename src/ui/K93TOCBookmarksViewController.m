@@ -360,7 +360,7 @@ static UIImage *k93_tocEmptyIcon(NSInteger segmentIndex) {
             K93Highlight *hl = self.highlights[row];
             cell.textLabel.text = hl.selectedText.length > 0 ? hl.selectedText : @"Highlight";
             if (hl.note.length > 0) {
-                cell.detailTextLabel.text = [NSString stringWithFormat:@"Page %ld · %@",
+                cell.detailTextLabel.text = [NSString stringWithFormat:@"Page %ld - %@",
                                              (long)(hl.pageIndex + 1), hl.note];
             } else {
                 cell.detailTextLabel.text = [NSString stringWithFormat:@"Page %ld", (long)(hl.pageIndex + 1)];
@@ -370,7 +370,7 @@ static UIImage *k93_tocEmptyIcon(NSInteger segmentIndex) {
         case 3: {
             K93SearchResult *res = self.searchResults[row];
             cell.textLabel.text = res.snippet ?: @"";
-            cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · Page %ld",
+            cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ - Page %ld",
                                          res.chapterTitle ?: @"", (long)(res.pageIndex + 1)];
             break;
         }

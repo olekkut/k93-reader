@@ -11,6 +11,8 @@
 #import "K93DOCXParser.h"
 #import "K93CBZDocument.h"
 #import "K93MarkupParser.h"
+#import "K93AudiobookDocument.h"
+#import "K93ModuleRegistry.h"
 #import "K93PartialMD5.h"
 
 #import <ImageIO/ImageIO.h>
@@ -69,6 +71,10 @@ NSString *const K93DefaultLibraryDirectory      = @"/var/mobile/Documents/K93Rea
                                              selector:@selector(handleMemoryWarning:)
                                                  name:UIApplicationDidReceiveMemoryWarningNotification
                                                object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(handleModuleRegistryChange:)
+                                                 name:K93ModuleRegistryDidChangeNotification
+                                               object:nil];
     return self;
 }
 
@@ -79,6 +85,20 @@ NSString *const K93DefaultLibraryDirectory      = @"/var/mobile/Documents/K93Rea
 - (void)handleMemoryWarning:(NSNotification *)note {
     (void)note;
     [self clearMemoryCache];
+}
+
+- (void)handleModuleRegistryChange:(NSNotification *)note {
+    NSString *modId = note.userInfo[K93ModuleRegistryChangedModuleIdKey];
+    if (modId.length > 0) {
+        K93ModuleDescriptor *desc = [[K93ModuleRegistry sharedRegistry] moduleWithId:modId];
+        if (desc != nil && desc.category == K93ModuleCategoryFormat && desc.enabled) {
+            [self scanLibraryAsyncWithCompletion:nil];
+        }
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[NSNotificationCenter defaultCenter] postNotificationName:K93LibraryDidChangeNotification
+                                                            object:self];
+    });
 }
 
 - (void)clearMemoryCache {
@@ -107,6 +127,10 @@ NSString *const K93DefaultLibraryDirectory      = @"/var/mobile/Documents/K93Rea
             [self.database updateCoverCachePath:@"" forBookId:b.bookId];
         }
     }
+}
+
+- (void)clearThumbnailAndPaginationCaches {
+    [self clearAllCaches];
 }
 
 - (K93CacheStats *)cacheStats {
@@ -197,11 +221,14 @@ static UIImage *K93DownsampleImageData(NSData *data, CGSize maxSize) {
 
     K93BookFormat fmt = K93BookFormatFromPath(filePath);
     if (fmt == K93BookFormatUnknown) return nil;
+    if (![[K93ModuleRegistry sharedRegistry] isBookFormatEnabled:fmt]) return nil;
 
     int64_t fsize = [attrs[NSFileSize] longLongValue];
     double fmtime = [attrs[NSFileModificationDate] timeIntervalSince1970];
 
+    BOOL needsAudioMetadata = (K93BookFormatIsAudiobook(fmt) && existing.durationSeconds <= 0.0);
     if (existing != nil &&
+        !needsAudioMetadata &&
         existing.fileSize == fsize &&
         fabs(existing.fileMtime - fmtime) < 1.0 &&
         existing.partialMD5.length == 32) {
@@ -336,6 +363,21 @@ static UIImage *K93DownsampleImageData(NSData *data, CGSize maxSize) {
                     }
                 }
             }
+        } else if (K93BookFormatIsAudiobook(fmt)) {
+            NSData *artworkData = nil;
+            NSDictionary<NSString *, id> *meta = [K93AudiobookDocument extractMetadataAtPath:filePath
+                                                                                 artworkData:&artworkData];
+            if (meta != nil) {
+                if ([meta[@"title"] length] > 0) book.title = meta[@"title"];
+                if ([meta[@"author"] length] > 0) book.author = meta[@"author"];
+                double dur = [meta[@"durationSeconds"] doubleValue];
+                if (dur > 0.0) book.durationSeconds = dur;
+                NSInteger chapterCount = [meta[@"chapterCount"] integerValue];
+                if (chapterCount > 0) book.totalPages = chapterCount;
+            }
+            if (artworkData.length > 0) {
+                coverImg = K93DownsampleImageData(artworkData, thumbSize);
+            }
         }
     }
 
@@ -370,12 +412,15 @@ static UIImage *K93DownsampleImageData(NSData *data, CGSize maxSize) {
     NSMutableSet<NSString *> *seenPaths = [NSMutableSet set];
     BOOL changed = NO;
 
+    K93ModuleRegistry *registry = [K93ModuleRegistry sharedRegistry];
     for (NSString *entry in entries) {
         if ([entry hasPrefix:@"."]) continue;
         NSString *fullPath = [self.rootDirectory stringByAppendingPathComponent:entry];
         BOOL isDir = NO;
         if (![fm fileExistsAtPath:fullPath isDirectory:&isDir] || isDir) continue;
-        if (K93BookFormatFromPath(fullPath) == K93BookFormatUnknown) continue;
+        K93BookFormat fmt = K93BookFormatFromPath(fullPath);
+        if (fmt == K93BookFormatUnknown) continue;
+        if (![registry isBookFormatEnabled:fmt]) continue;
 
         [seenPaths addObject:fullPath];
         K93Book *prev = existingByPath[fullPath];
@@ -405,7 +450,7 @@ static UIImage *K93DownsampleImageData(NSData *data, CGSize maxSize) {
         });
     }
 
-    return [self.database allBooksSortedBy:K93SortOrderRecent searchQuery:nil];
+    return [self booksSortedBy:K93SortOrderRecent searchQuery:nil];
 }
 
 - (void)scanLibraryAsyncWithCompletion:(void (^)(NSArray<K93Book *> *books))completion {
@@ -420,15 +465,36 @@ static UIImage *K93DownsampleImageData(NSData *data, CGSize maxSize) {
 }
 
 - (NSArray<K93Book *> *)booksSortedBy:(K93SortOrder)sortOrder searchQuery:(NSString *)query {
+    NSArray<K93Book *> *all = [self.database allBooksSortedBy:sortOrder searchQuery:query];
+    K93ModuleRegistry *registry = [K93ModuleRegistry sharedRegistry];
+    NSMutableArray<K93Book *> *filtered = [NSMutableArray arrayWithCapacity:all.count];
+    for (K93Book *b in all) {
+        if ([registry isBookFormatEnabled:b.format]) {
+            [filtered addObject:b];
+        }
+    }
+    return filtered;
+}
+
+- (NSArray<K93Book *> *)allBooksIncludingDisabledSortedBy:(K93SortOrder)sortOrder searchQuery:(NSString *)query {
     return [self.database allBooksSortedBy:sortOrder searchQuery:query];
 }
 
 - (K93Book *)importFileAtPath:(NSString *)sourcePath moveFile:(BOOL)moveFile error:(NSError **)error {
-    if (sourcePath.length == 0 || K93BookFormatFromPath(sourcePath) == K93BookFormatUnknown) {
+    K93BookFormat fmt = K93BookFormatFromPath(sourcePath);
+    if (sourcePath.length == 0 || fmt == K93BookFormatUnknown) {
         if (error) {
             *error = [NSError errorWithDomain:@"K93LibraryManager"
                                          code:1
                                      userInfo:@{ NSLocalizedDescriptionKey: @"Unsupported book format" }];
+        }
+        return nil;
+    }
+    if (![[K93ModuleRegistry sharedRegistry] isBookFormatEnabled:fmt]) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"K93LibraryManager"
+                                         code:2
+                                     userInfo:@{ NSLocalizedDescriptionKey: @"Format module is disabled" }];
         }
         return nil;
     }
@@ -563,6 +629,9 @@ static UIImage *K93DownsampleImageData(NSData *data, CGSize maxSize) {
     }
 
     if (img == nil) {
+        if (![[K93ModuleRegistry sharedRegistry] isBookFormatEnabled:book.format]) {
+            return nil;
+        }
         CGSize thumbSize = (targetSize.width > 10 && targetSize.height > 10)
             ? targetSize
             : CGSizeMake(240.0, 340.0);
@@ -603,6 +672,12 @@ static UIImage *K93DownsampleImageData(NSData *data, CGSize maxSize) {
             } else if (book.format == K93BookFormatCBZ) {
                 K93CBZDocument *cbz = [[K93CBZDocument alloc] initWithFilePath:book.filePath];
                 img = [cbz thumbnailForCoverSize:thumbSize];
+            } else if (K93BookFormatIsAudiobook(book.format)) {
+                NSData *artworkData = nil;
+                [K93AudiobookDocument extractMetadataAtPath:book.filePath artworkData:&artworkData];
+                if (artworkData.length > 0) {
+                    img = K93DownsampleImageData(artworkData, thumbSize);
+                }
             }
         }
 

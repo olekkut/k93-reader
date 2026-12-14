@@ -13,7 +13,9 @@ typedef NS_ENUM(NSInteger, K93BookFormat) {
     K93BookFormatMOBI    = 8,
     K93BookFormatRTF     = 9,
     K93BookFormatHTML    = 10,
-    K93BookFormatDOCX    = 11
+    K93BookFormatDOCX    = 11,
+    K93BookFormatM4B     = 12,
+    K93BookFormatMP3     = 13
 };
 
 typedef NS_ENUM(NSInteger, K93ThemeMode) {
@@ -51,8 +53,11 @@ typedef NS_ENUM(NSInteger, K93TextAlignment) {
 
 FOUNDATION_EXPORT K93BookFormat K93BookFormatFromPath(NSString *path);
 FOUNDATION_EXPORT NSString *K93BookFormatBadgeTitle(K93BookFormat format);
+FOUNDATION_EXPORT NSString *K93BookFormatCategoryBadgeTitle(K93BookFormat format);
 FOUNDATION_EXPORT NSString *K93BookFormatString(K93BookFormat format);
 FOUNDATION_EXPORT K93BookFormat K93BookFormatFromString(NSString *str);
+FOUNDATION_EXPORT BOOL K93BookFormatIsAudiobook(K93BookFormat format);
+FOUNDATION_EXPORT NSString *K93FormatDurationSeconds(double seconds);
 
 #pragma mark - Library & Persistence Models
 
@@ -73,8 +78,11 @@ FOUNDATION_EXPORT K93BookFormat K93BookFormatFromString(NSString *str);
 @property (nonatomic, assign) NSInteger currentChapter;
 @property (nonatomic, assign) NSInteger charOffset;
 @property (nonatomic, assign) double progress; /* 0.0 .. 1.0 */
+@property (nonatomic, assign) double durationSeconds;     /* Audiobook total duration in seconds */
+@property (nonatomic, assign) double lastPositionSeconds; /* Audiobook playback position in seconds */
 @property (nonatomic, assign) double lastOpened;
 @property (nonatomic, assign) double addedAt;
+@property (nonatomic, assign, readonly) BOOL isAudiobook;
 @end
 
 @interface K93Bookmark : NSObject <NSCopying>

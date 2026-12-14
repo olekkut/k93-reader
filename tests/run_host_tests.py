@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
 """
-Host x86_64 Unit Test Suite for K93Reader v0.3.0 (Gate 2 Verification).
+Host x86_64 Unit Test Suite for K93Reader v0.4.0 (Gate 2 Verification).
 
 Compiles and runs all portable C modules under `-std=c99 -Wall -Wextra -Werror`
 (serialized with `flock /tmp/k93-reader-build.lock`), tests synthetic fixtures for
 every format (FB2, FB2.ZIP, MOBI PalmDOC + HuffCDIC + DRM, RTF Win1251 + 2.5MB \\pict,
-HTML, DOCX, TextEncoding, EPUB, CBZ, partialMD5, multipart, SQLite3 v1->v2), and
-automatically exercises any real test books present in
+HTML, DOCX, TextEncoding, EPUB, CBZ, partialMD5, multipart, SQLite3 v0/v1/v2->v3,
+Mozilla Root CA bundle integrity), enforces the Anti-Slop Unicode Gate across
+src/{ui,net,app,core}, and automatically exercises any real test books present in
 an optional `K93_REAL_BOOKS_DIR` (read-only, never copied).
 """
 
+import base64
 import hashlib
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -25,6 +28,20 @@ SAMPLES = Path(os.environ.get("K93_SAMPLES_DIR", str(REPO / "build" / "sample-bo
 REAL_BOOKS = Path(os.environ.get("K93_REAL_BOOKS_DIR", "/nonexistent-optional-real-books"))
 DJVU_HOST = Path(os.environ.get("K93_DJVU_HOST_DIR", str(HOME / "ios-toolchain" / "libs" / "djvulibre-host")))
 BUILD_LOCK = "/tmp/k93-reader-build.lock"
+
+ANTI_SLOP_DIRS = ("src/ui", "src/net", "src/app", "src/core")
+ANTI_SLOP_EXTS = {".h", ".m", ".c", ".mm"}
+ANTI_SLOP_FORBIDDEN = {
+    "\u2014": "U+2014 (EM DASH)",
+    "\u2013": "U+2013 (EN DASH)",
+    "\u2022": "U+2022 (BULLET)",
+    "\u25cf": "U+25CF (BLACK CIRCLE)",
+    "\u00b7": "U+00B7 (MIDDLE DOT)",
+}
+ANTI_SLOP_ESCAPE_RE = re.compile(
+    r"\\u(?:2014|2013|2022|25cf|00b7)|&(?:mdash|ndash|bull|middot|#8212|#8211|#8226|#9679|#183);",
+    re.IGNORECASE,
+)
 
 sys.path.insert(0, str(REPO / "tests"))
 import synth_fixtures  # noqa: E402
@@ -125,7 +142,7 @@ def verify_sqlite_schema_py(db_path: Path, label: str = "fresh"):
     conn = sqlite3.connect(str(db_path))
     cur = conn.cursor()
     user_ver = cur.execute("PRAGMA user_version").fetchone()[0]
-    assert user_ver == 2, f"Expected PRAGMA user_version == 2, got {user_ver}"
+    assert user_ver == 3, f"Expected PRAGMA user_version == 3, got {user_ver}"
 
     tables = {
         row[0]
@@ -134,13 +151,121 @@ def verify_sqlite_schema_py(db_path: Path, label: str = "fresh"):
         ).fetchall()
     }
     print(f"SQLite schema v{user_ver} ({label}) tables: {sorted(tables)}")
-    expected_tables = {"book_settings", "bookmarks", "books", "chapter_cache", "highlights", "schema_meta"}
+    expected_tables = {
+        "book_settings",
+        "bookmarks",
+        "books",
+        "chapter_cache",
+        "dictionary_cache",
+        "highlights",
+        "schema_meta",
+    }
     assert expected_tables.issubset(tables), f"Missing tables: {expected_tables - tables}"
+
+    book_cols = {row[1] for row in cur.execute("PRAGMA table_info(books)").fetchall()}
+    for required_col in ("duration_sec", "last_position_sec"):
+        assert required_col in book_cols, f"Missing column books.{required_col} in {label}"
+
+    dict_cols = {row[1] for row in cur.execute("PRAGMA table_info(dictionary_cache)").fetchall()}
+    expected_dict_cols = {"word", "lang", "phonetic", "definitions_json", "source", "updated_at"}
+    assert expected_dict_cols.issubset(dict_cols), (
+        f"Missing dictionary_cache columns in {label}: {expected_dict_cols - dict_cols}"
+    )
 
     integ = cur.execute("PRAGMA integrity_check").fetchone()[0]
     assert integ == "ok", f"SQLite integrity_check failed: {integ}"
     conn.close()
-    print(f"PASS: sqlite3 schema inspection ({label}: v{user_ver}, {len(tables)} tables, integrity=ok)")
+    print(
+        f"PASS: sqlite3 schema inspection ({label}: v{user_ver}, {len(tables)} tables, "
+        f"audiobook cols + dictionary_cache present, integrity=ok)"
+    )
+
+
+def verify_ca_bundle_py(ca_bundle_c: Path) -> int:
+    if not ca_bundle_c.is_file():
+        print(f"FAIL: Missing Mozilla CA bundle source {ca_bundle_c}", file=sys.stderr)
+        sys.exit(1)
+
+    src = ca_bundle_c.read_text(encoding="utf-8")
+    # Reconstruct C string literals into a flat text stream to extract PEM blocks.
+    c_strings = re.findall(r'"((?:[^"\\]|\\.)*)"', src)
+    joined = "".join(s.replace("\\n", "\n").replace("\\r", "\r") for s in c_strings)
+    pem_blocks = re.findall(
+        r"-----BEGIN CERTIFICATE-----(.*?)-----END CERTIFICATE-----",
+        joined,
+        flags=re.DOTALL,
+    )
+    if len(pem_blocks) < 100:
+        print(
+            f"FAIL: Mozilla CA bundle has only {len(pem_blocks)} PEM certs (< 100 required)",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    valid_count = 0
+    seen_der = set()
+    for idx, b64_body in enumerate(pem_blocks, 1):
+        compact = "".join(b64_body.split())
+        try:
+            der = base64.b64decode(compact, validate=True)
+        except Exception as exc:
+            print(f"FAIL: Invalid base64 in CA cert #{idx}: {exc}", file=sys.stderr)
+            sys.exit(1)
+        if len(der) < 256 or der[0] != 0x30:
+            print(
+                f"FAIL: CA cert #{idx} is not a valid DER X.509 SEQUENCE (len={len(der)})",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        if der in seen_der:
+            print(f"FAIL: Duplicate CA cert detected at #{idx}", file=sys.stderr)
+            sys.exit(1)
+        seen_der.add(der)
+        valid_count += 1
+
+    print(f"PASS: Mozilla CA bundle Python verification ({valid_count} valid unique PEM X.509 root CAs)")
+    return valid_count
+
+
+def verify_anti_slop_gate(repo_root: Path = REPO) -> int:
+    violations = []
+    files_scanned = 0
+    for rel_dir in ANTI_SLOP_DIRS:
+        base = repo_root / rel_dir
+        if not base.is_dir():
+            continue
+        for path in sorted(base.rglob("*")):
+            if not path.is_file() or path.suffix.lower() not in ANTI_SLOP_EXTS:
+                continue
+            files_scanned += 1
+            text = path.read_text(encoding="utf-8")
+            rel_path = path.relative_to(repo_root)
+            for lineno, line in enumerate(text.splitlines(), 1):
+                for col, ch in enumerate(line, 1):
+                    if ch in ANTI_SLOP_FORBIDDEN:
+                        violations.append(
+                            f"{rel_path}:{lineno}:{col}: {ANTI_SLOP_FORBIDDEN[ch]} in {line.strip()[:120]}"
+                        )
+                for match in ANTI_SLOP_ESCAPE_RE.finditer(line):
+                    violations.append(
+                        f"{rel_path}:{lineno}:{match.start() + 1}: escaped slop token {match.group(0)!r} in {line.strip()[:120]}"
+                    )
+
+    if violations:
+        print(
+            f"FAIL: Anti-Slop Unicode Gate found {len(violations)} forbidden character(s) "
+            f"across {files_scanned} files:",
+            file=sys.stderr,
+        )
+        for v in violations:
+            print(f"  {v}", file=sys.stderr)
+        sys.exit(1)
+
+    print(
+        f"PASS: Anti-Slop Unicode Gate (0 forbidden chars across {files_scanned} files in "
+        f"{', '.join(ANTI_SLOP_DIRS)})"
+    )
+    return files_scanned
 
 
 def discover_real_books() -> dict[str, list[Path]]:
@@ -166,6 +291,10 @@ def discover_real_books() -> dict[str, list[Path]]:
 
 
 def main():
+    if "--anti-slop-only" in sys.argv[1:]:
+        verify_anti_slop_gate(REPO)
+        return
+
     tmp_dir = Path(tempfile.mkdtemp(prefix="k93-host-tests-"))
     suites_passed = 0
     try:
@@ -241,7 +370,7 @@ def main():
         print(run_cmd([str(epub_bin), str(SAMPLES / "sample-guide.epub")]).stdout.strip())
         suites_passed += 1
 
-        # 5. SQLite3 schema & migrations
+        # 5. SQLite3 schema & migrations (v0->v3, v1->v3, v2->v3 + dictionary_cache + audiobook cols)
         sqlite_lib = "/usr/lib/x86_64-linux-gnu/libsqlite3.so.0"
         if not os.path.exists(sqlite_lib):
             raise FileNotFoundError(f"Missing {sqlite_lib}")
@@ -250,13 +379,15 @@ def main():
             sql_bin,
             [REPO / "tests/test_sqlite_schema.c", REPO / "src/engines/K93SQLiteSchema.c"],
             [REPO / "src/engines", REPO / "tests/include"],
-            extra_libs=[sqlite_lib],
+            extra_libs=[sqlite_lib, "-lm"],
         )
         test_db_fresh = tmp_dir / "test_library_fresh.sqlite"
-        test_db_upgrade = tmp_dir / "test_library_upgrade.sqlite"
-        print(run_cmd([str(sql_bin), str(test_db_fresh), str(test_db_upgrade)]).stdout.strip())
-        verify_sqlite_schema_py(test_db_fresh, "v0->v2")
-        verify_sqlite_schema_py(test_db_upgrade, "v1->v2")
+        test_db_v1 = tmp_dir / "test_library_v1_upgrade.sqlite"
+        test_db_v2 = tmp_dir / "test_library_v2_upgrade.sqlite"
+        print(run_cmd([str(sql_bin), str(test_db_fresh), str(test_db_v1), str(test_db_v2)]).stdout.strip())
+        verify_sqlite_schema_py(test_db_fresh, "v0->v3")
+        verify_sqlite_schema_py(test_db_v1, "v1->v3")
+        verify_sqlite_schema_py(test_db_v2, "v2->v3")
         suites_passed += 1
 
         # 6. K93TextEncodingCore (UTF-8/16, Win1251, KOI8-R, Win1250, XML/HTML meta + real HTML/FB2)
@@ -358,6 +489,22 @@ def main():
             djvu_args = [str(djvu_bin)] + [str(p) for p in real["djvu"]]
             print(run_cmd(djvu_args).stdout.strip())
             suites_passed += 1
+
+        # 11. Mozilla Root CA Bundle integrity (C99 + Python X.509 DER cross-check)
+        ca_src = REPO / "src/net/K93CABundle.c"
+        verify_ca_bundle_py(ca_src)
+        ca_bin = tmp_dir / "test_ca_bundle"
+        compile_c(
+            ca_bin,
+            [REPO / "tests/test_ca_bundle.c", ca_src],
+            [REPO / "src/net"],
+        )
+        print(run_cmd([str(ca_bin)]).stdout.strip())
+        suites_passed += 1
+
+        # 12. Anti-Slop Unicode Gate (0 em-dash/en-dash/bullet/black-circle/middot in src/{ui,net,app,core})
+        verify_anti_slop_gate(REPO)
+        suites_passed += 1
 
         print(f"\n=== ALL HOST UNIT TESTS PASSED ({suites_passed}/{suites_passed} suites, 0 warnings) ===")
     finally:

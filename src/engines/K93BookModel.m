@@ -1,4 +1,5 @@
 #import "K93BookModel.h"
+#import <math.h>
 
 K93BookFormat K93BookFormatFromPath(NSString *path) {
     if (path.length == 0) {
@@ -31,8 +32,16 @@ K93BookFormat K93BookFormatFromPath(NSString *path) {
         return K93BookFormatHTML;
     } else if ([ext isEqualToString:@"docx"]) {
         return K93BookFormatDOCX;
+    } else if ([ext isEqualToString:@"m4b"]) {
+        return K93BookFormatM4B;
+    } else if ([ext isEqualToString:@"mp3"]) {
+        return K93BookFormatMP3;
     }
     return K93BookFormatUnknown;
+}
+
+BOOL K93BookFormatIsAudiobook(K93BookFormat format) {
+    return (format == K93BookFormatM4B || format == K93BookFormatMP3);
 }
 
 NSString *K93BookFormatBadgeTitle(K93BookFormat format) {
@@ -48,8 +57,17 @@ NSString *K93BookFormatBadgeTitle(K93BookFormat format) {
         case K93BookFormatRTF:  return @"RTF";
         case K93BookFormatHTML: return @"HTML";
         case K93BookFormatDOCX: return @"DOCX";
+        case K93BookFormatM4B:  return @"M4B";
+        case K93BookFormatMP3:  return @"MP3";
         default:                return @"DOC";
     }
+}
+
+NSString *K93BookFormatCategoryBadgeTitle(K93BookFormat format) {
+    if (K93BookFormatIsAudiobook(format)) {
+        return @"AUDIO";
+    }
+    return K93BookFormatBadgeTitle(format);
 }
 
 NSString *K93BookFormatString(K93BookFormat format) {
@@ -69,7 +87,23 @@ K93BookFormat K93BookFormatFromString(NSString *str) {
     if ([lower isEqualToString:@"rtf"])  return K93BookFormatRTF;
     if ([lower isEqualToString:@"html"] || [lower isEqualToString:@"htm"]) return K93BookFormatHTML;
     if ([lower isEqualToString:@"docx"]) return K93BookFormatDOCX;
+    if ([lower isEqualToString:@"m4b"] || [lower isEqualToString:@"audio"] || [lower isEqualToString:@"audiobook"]) return K93BookFormatM4B;
+    if ([lower isEqualToString:@"mp3"]) return K93BookFormatMP3;
     return K93BookFormatUnknown;
+}
+
+NSString *K93FormatDurationSeconds(double seconds) {
+    if (seconds < 0 || isnan(seconds) || isinf(seconds)) {
+        seconds = 0;
+    }
+    NSInteger total = (NSInteger)llround(seconds);
+    NSInteger hrs = total / 3600;
+    NSInteger mins = (total % 3600) / 60;
+    NSInteger secs = total % 60;
+    if (hrs > 0) {
+        return [NSString stringWithFormat:@"%ld:%02ld:%02ld", (long)hrs, (long)mins, (long)secs];
+    }
+    return [NSString stringWithFormat:@"%ld:%02ld", (long)mins, (long)secs];
 }
 
 @implementation K93Book
@@ -92,9 +126,15 @@ K93BookFormat K93BookFormatFromString(NSString *str) {
     c.currentChapter = self.currentChapter;
     c.charOffset = self.charOffset;
     c.progress = self.progress;
+    c.durationSeconds = self.durationSeconds;
+    c.lastPositionSeconds = self.lastPositionSeconds;
     c.lastOpened = self.lastOpened;
     c.addedAt = self.addedAt;
     return c;
+}
+
+- (BOOL)isAudiobook {
+    return K93BookFormatIsAudiobook(self.format);
 }
 
 @end

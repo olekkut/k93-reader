@@ -24,6 +24,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)readerChrome:(K93ReaderChrome *)chrome didSelectThemeMode:(K93ThemeMode)themeMode;
 - (void)readerChromeDidRequestGoToPage:(K93ReaderChrome *)chrome;
 - (nullable NSString *)readerChrome:(K93ReaderChrome *)chrome previewSubtitleForPageIndex:(NSInteger)pageIndex;
+
+/* v0.4.0 optional callbacks */
+- (void)readerChromeDidTapDictionary:(K93ReaderChrome *)chrome;
 @end
 
 @interface K93ReaderChrome : NSObject <UIGestureRecognizerDelegate>
@@ -35,6 +38,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) BOOL rightToLeft;
 @property (nonatomic, assign) BOOL showHighlightButton;
 @property (nonatomic, assign) BOOL showSearchButton;
+@property (nonatomic, assign) BOOL showDictionaryButton;
+@property (nonatomic, assign) BOOL showSyncButton;
 @property (nonatomic, assign) BOOL currentPageBookmarked;
 @property (nonatomic, assign) BOOL totalPagesApproximate;
 
@@ -43,6 +48,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, strong, readonly) UIView *footerBar;
 @property (nonatomic, strong, readonly, nullable) UIButton *settingsButton;
 @property (nonatomic, strong, readonly, nullable) UIButton *syncButton;
+@property (nonatomic, strong, readonly, nullable) UIButton *dictionaryButton;
 
 /* Attach chrome subviews and tap/swipe/left-edge-brightness gesture recognizers to hostView. */
 - (void)attachToView:(UIView *)hostView;

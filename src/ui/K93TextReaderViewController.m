@@ -7,6 +7,9 @@
 #import "K93SettingsPanel.h"
 #import "K93TOCBookmarksViewController.h"
 #import "K93KoSyncClient.h"
+#import "K93ModuleRegistry.h"
+#import "K93DictionaryViewController.h"
+#import <CoreText/CoreText.h>
 
 static NSString * const kK93TextShowProgressBarKey = @"K93PrefShowProgressBar";
 
@@ -213,6 +216,7 @@ static NSString * const kK93TextShowProgressBarKey = @"K93PrefShowProgressBar";
 @property (nonatomic, strong) K93TextPageView *pageView;
 @property (nonatomic, strong) K93BookLoadingCardView *loadingCard;
 @property (nonatomic, strong) K93ReaderChrome *chrome;
+@property (nonatomic, strong) UILongPressGestureRecognizer *wordLookupRecognizer;
 @property (nonatomic, strong) NSArray<K93Highlight *> *bookHighlights;
 @property (nonatomic, assign) NSInteger currentPageIndex;
 @property (nonatomic, assign) NSInteger currentChapterIndex;
@@ -274,8 +278,21 @@ static NSString * const kK93TextShowProgressBarKey = @"K93PrefShowProgressBar";
     self.chrome.showProgressBar = pbPref ? [pbPref boolValue] : YES;
     self.chrome.showHighlightButton = YES;
     self.chrome.showSearchButton = YES;
+    K93ModuleRegistry *reg = [K93ModuleRegistry sharedRegistry];
+    self.chrome.showDictionaryButton = [reg isModuleEnabled:K93ModuleIdDictionary];
+    self.chrome.showSyncButton = [reg isModuleEnabled:K93ModuleIdKoSync];
     [self.chrome attachToView:self.view];
     [self.chrome setBookTitle:(self.book.title.length > 0 ? self.book.title : self.book.fileName)];
+
+    self.wordLookupRecognizer = [[UILongPressGestureRecognizer alloc] initWithTarget:self
+                                                                              action:@selector(handleLongPressWordLookup:)];
+    self.wordLookupRecognizer.minimumPressDuration = 0.45;
+    [self.pageView addGestureRecognizer:self.wordLookupRecognizer];
+
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(handleModuleRegistryChanged:)
+                                                 name:K93ModuleRegistryDidChangeNotification
+                                               object:nil];
 
     [self applyThemeColors];
 }
@@ -301,11 +318,21 @@ static NSString * const kK93TextShowProgressBarKey = @"K93PrefShowProgressBar";
 }
 
 - (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
     self.openGeneration++;
     self.reflowGeneration++;
     [self.paginator cancelBackgroundPagination];
     [self.chrome detach];
     [self.paginator clearCaches];
+}
+
+- (void)handleModuleRegistryChanged:(NSNotification *)note {
+    (void)note;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        K93ModuleRegistry *reg = [K93ModuleRegistry sharedRegistry];
+        self.chrome.showDictionaryButton = [reg isModuleEnabled:K93ModuleIdDictionary];
+        self.chrome.showSyncButton = [reg isModuleEnabled:K93ModuleIdKoSync];
+    });
 }
 
 - (BOOL)prefersStatusBarHidden {
@@ -778,6 +805,140 @@ static NSString * const kK93TextShowProgressBarKey = @"K93PrefShowProgressBar";
 - (void)readerChromeDidTapSearch:(K93ReaderChrome *)chrome {
     (void)chrome;
     [self presentNavigationDrawerAtSegment:3];
+}
+
+- (nullable NSString *)wordAtPageViewPoint:(CGPoint)point {
+    if (!self.paginator || self.paginator.totalPageCount <= 0) return nil;
+    K93TextLayoutConfig *cfg = self.paginator.layoutConfig;
+    K93PageSlice *slice = [self.paginator pageSliceAtIndex:self.currentPageIndex];
+    if (!cfg || !slice) return nil;
+
+    NSAttributedString *chapterAttr = [self.paginator attributedStringForChapter:slice.chapterIndex];
+    if (!chapterAttr || slice.attributedRange.location >= chapterAttr.length) return nil;
+
+    NSUInteger clampedLen = MIN(slice.attributedRange.length, chapterAttr.length - slice.attributedRange.location);
+    if (clampedLen == 0) return nil;
+    NSAttributedString *pageAttr = [chapterAttr attributedSubstringFromRange:NSMakeRange(slice.attributedRange.location, clampedLen)];
+
+    CGRect bounds = self.pageView.bounds;
+    CGFloat cw = fmax(120.0, bounds.size.width - cfg.marginHorizontal * 2.0);
+    CGFloat ch = fmax(120.0, bounds.size.height - cfg.marginVertical * 2.0);
+    CGFloat cx = (bounds.size.width - cw) * 0.5;
+    CGFloat cy = (bounds.size.height - ch) * 0.5;
+    CGRect contentRect = CGRectMake(cx, cy, cw, ch);
+
+    CGRect ctRect = CGRectMake(contentRect.origin.x,
+                               bounds.size.height - CGRectGetMaxY(contentRect),
+                               contentRect.size.width,
+                               contentRect.size.height);
+
+    CGPathRef path = CGPathCreateWithRect(ctRect, NULL);
+    CTFramesetterRef framesetter = CTFramesetterCreateWithAttributedString((__bridge CFAttributedStringRef)pageAttr);
+    CTFrameRef frame = CTFramesetterCreateFrame(framesetter, CFRangeMake(0, 0), path, NULL);
+
+    CFArrayRef lines = CTFrameGetLines(frame);
+    CFIndex lineCount = CFArrayGetCount(lines);
+    CGPoint *origins = (lineCount > 0) ? (CGPoint *)malloc((size_t)lineCount * sizeof(CGPoint)) : NULL;
+    NSString *matchedWord = nil;
+
+    if (origins != NULL) {
+        CTFrameGetLineOrigins(frame, CFRangeMake(0, 0), origins);
+        CGFloat ctTapY = bounds.size.height - point.y;
+        CGFloat relX = point.x - ctRect.origin.x;
+        CGFloat relY = ctTapY - ctRect.origin.y;
+
+        CFIndex bestLine = -1;
+        CGFloat bestDist = 28.0;
+        for (CFIndex i = 0; i < lineCount; i++) {
+            CTLineRef line = (CTLineRef)CFArrayGetValueAtIndex(lines, i);
+            CGFloat ascent = 0.0, descent = 0.0, leading = 0.0;
+            CTLineGetTypographicBounds(line, &ascent, &descent, &leading);
+            CGFloat lineY = origins[i].y;
+            if (relY >= lineY - descent - 6.0 && relY <= lineY + ascent + 6.0) {
+                bestLine = i;
+                break;
+            }
+            CGFloat mid = lineY + (ascent - descent) * 0.5;
+            CGFloat dist = fabs(relY - mid);
+            if (dist < bestDist) {
+                bestDist = dist;
+                bestLine = i;
+            }
+        }
+
+        if (bestLine >= 0) {
+            CTLineRef line = (CTLineRef)CFArrayGetValueAtIndex(lines, bestLine);
+            CGPoint localPt = CGPointMake(relX - origins[bestLine].x, 0.0);
+            CFIndex charIdx = CTLineGetStringIndexForPosition(line, localPt);
+            NSString *raw = pageAttr.string;
+            if (charIdx != kCFNotFound && raw.length > 0) {
+                NSUInteger idx = (NSUInteger)MAX(0, MIN((NSInteger)raw.length - 1, (NSInteger)charIdx));
+                NSCharacterSet *letters = [NSCharacterSet letterCharacterSet];
+                if (![letters characterIsMember:[raw characterAtIndex:idx]] && idx > 0) {
+                    if ([letters characterIsMember:[raw characterAtIndex:idx - 1]]) {
+                        idx--;
+                    }
+                }
+                if ([letters characterIsMember:[raw characterAtIndex:idx]]) {
+                    NSUInteger start = idx;
+                    while (start > 0) {
+                        unichar c = [raw characterAtIndex:start - 1];
+                        if ([letters characterIsMember:c] || c == '\'' || c == '-') {
+                            start--;
+                        } else {
+                            break;
+                        }
+                    }
+                    NSUInteger end = idx + 1;
+                    while (end < raw.length) {
+                        unichar c = [raw characterAtIndex:end];
+                        if ([letters characterIsMember:c] || c == '\'' || c == '-') {
+                            end++;
+                        } else {
+                            break;
+                        }
+                    }
+                    NSString *candidate = [raw substringWithRange:NSMakeRange(start, end - start)];
+                    NSCharacterSet *trim = [NSCharacterSet characterSetWithCharactersInString:@"'-"];
+                    candidate = [candidate stringByTrimmingCharactersInSet:trim];
+                    if (candidate.length >= 2) {
+                        matchedWord = candidate;
+                    }
+                }
+            }
+        }
+        free(origins);
+    }
+
+    CFRelease(frame);
+    CFRelease(framesetter);
+    CGPathRelease(path);
+    return matchedWord;
+}
+
+- (void)presentDictionaryLookupForWord:(nullable NSString *)word {
+    if (![[K93ModuleRegistry sharedRegistry] isModuleEnabled:K93ModuleIdDictionary]) {
+        [self.chrome showToastMessage:@"Dictionary module is disabled"];
+        return;
+    }
+    [K93DictionaryViewController presentFromViewController:self
+                                               initialWord:word
+                                                 themeMode:self.settings.themeMode];
+}
+
+- (void)handleLongPressWordLookup:(UILongPressGestureRecognizer *)gr {
+    if (gr.state != UIGestureRecognizerStateBegan) return;
+    if (![[K93ModuleRegistry sharedRegistry] isModuleEnabled:K93ModuleIdDictionary]) return;
+    if (self.chrome.isHUDVisible) return;
+
+    CGPoint pt = [gr locationInView:self.pageView];
+    NSString *word = [self wordAtPageViewPoint:pt];
+    [self presentDictionaryLookupForWord:word];
+}
+
+- (void)readerChromeDidTapDictionary:(K93ReaderChrome *)chrome {
+    (void)chrome;
+    [self presentDictionaryLookupForWord:nil];
 }
 
 - (void)readerChromeDidTapSettings:(K93ReaderChrome *)chrome {

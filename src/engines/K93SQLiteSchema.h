@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define K93_DB_SCHEMA_VERSION 2
+#define K93_DB_SCHEMA_VERSION 3
 
 /*
  * Returns current PRAGMA user_version (0 on a brand-new database), or -1 on error.

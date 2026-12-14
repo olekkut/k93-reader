@@ -1,4 +1,5 @@
 #import "K93DiagnosticsViewController.h"
+#import "K93ModulesViewController.h"
 #import "K93LibraryManager.h"
 #import "K93Database.h"
 #import "K93HTTPClient.h"
@@ -93,7 +94,7 @@ static void k93_diagQueryRSS(uint64_t *outCurrent, uint64_t *outPeak) {
 - (void)buildHeaderView {
     NSString *version = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
     if (![version isKindOfClass:[NSString class]] || version.length == 0) {
-        version = @"0.3.0";
+        version = @"0.4.0";
     }
 
     UIView *header = [[UIView alloc] initWithFrame:CGRectMake(0.0, 0.0, 500.0, 96.0)];
@@ -131,7 +132,7 @@ static void k93_diagQueryRSS(uint64_t *outCurrent, uint64_t *outPeak) {
     subLbl.autoresizingMask = UIViewAutoresizingFlexibleWidth;
     subLbl.font = [UIFont systemFontOfSize:13.0];
     subLbl.textColor = self.theme.secondaryTextColor;
-    subLbl.text = [NSString stringWithFormat:@"Native UIKit/CoreText · %@ %@ · Theme: %@",
+    subLbl.text = [NSString stringWithFormat:@"Native UIKit/CoreText - %@ %@ - Theme: %@",
                    dev.model ?: @"iPad", dev.systemVersion ?: @"8.4.1", self.theme.displayName ?: @"Day"];
     [header addSubview:subLbl];
 
@@ -182,25 +183,63 @@ static void k93_diagQueryRSS(uint64_t *outCurrent, uint64_t *outPeak) {
     }
 }
 
+#pragma mark - Author URL Actions
+
+- (void)presentURLOptionsForTitle:(NSString *)title
+                        urlString:(NSString *)urlString
+                       sourceRect:(CGRect)sourceRect
+                       sourceView:(UIView *)sourceView {
+    UIAlertController *sheet =
+        [UIAlertController alertControllerWithTitle:title
+                                            message:urlString
+                                     preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak typeof(self) weakSelf = self;
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Open in Safari"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *a) {
+        (void)a;
+        NSURL *url = [NSURL URLWithString:urlString];
+        if (url) {
+            [[UIApplication sharedApplication] openURL:url];
+        }
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Copy URL"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *a) {
+        (void)a;
+        [UIPasteboard generalPasteboard].string = urlString;
+        weakSelf.statusBannerText = [NSString stringWithFormat:@"Copied %@", urlString];
+        [weakSelf.tableView reloadData];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel"
+                                              style:UIAlertActionStyleCancel
+                                            handler:nil]];
+    sheet.popoverPresentationController.sourceView = sourceView ?: self.tableView;
+    sheet.popoverPresentationController.sourceRect = sourceRect;
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
 #pragma mark - UITableViewDataSource
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
     (void)tableView;
-    return 3;
+    return 4;
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     (void)tableView;
     if (section == 0) return 4;
     if (section == 1) return 4;
-    return 2;
+    if (section == 2) return 3;
+    return 3;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     (void)tableView;
     if (section == 0) return @"Library & Caches";
     if (section == 1) return @"Memory & Native Engines";
-    return @"Maintenance";
+    if (section == 2) return @"Maintenance";
+    return @"Author";
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
@@ -209,7 +248,10 @@ static void k93_diagQueryRSS(uint64_t *outCurrent, uint64_t *outPeak) {
         return self.statusBannerText;
     }
     if (section == 1) {
-        return @"RSS measured live via mach_task_basic_info & getrusage. Target ceiling: < 25 MB on 512 MB iPad 2.";
+        return @"RSS measured live via mach_task_basic_info & getrusage. Target ceiling: < 28 MB on 512 MB iPad 2.";
+    }
+    if (section == 3) {
+        return @"Tap a link above to open in Safari or copy the URL.";
     }
     return nil;
 }
@@ -277,13 +319,45 @@ static void k93_diagQueryRSS(uint64_t *outCurrent, uint64_t *outPeak) {
                     break;
                 case 2:
                     cell.textLabel.text = @"TLS / HTTPS Backend";
-                    cell.detailTextLabel.text = self.tlsStatus ?: @"—";
+                    cell.detailTextLabel.text = self.tlsStatus ?: @"-";
                     break;
                 default:
                     cell.textLabel.text = @"DjVu Rendering Engine";
-                    cell.detailTextLabel.text = self.djvuStatus ?: @"—";
+                    cell.detailTextLabel.text = self.djvuStatus ?: @"-";
                     break;
             }
+        }
+        return cell;
+    }
+
+    if (indexPath.section == 3) {
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"DiagAuthorCell"];
+        if (!cell) {
+            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"DiagAuthorCell"];
+        }
+        cell.backgroundColor = self.theme.libraryCardColor;
+        cell.textLabel.font = [UIFont systemFontOfSize:14.5];
+        cell.textLabel.textColor = self.theme.textColor;
+        cell.detailTextLabel.font = [UIFont systemFontOfSize:13.5];
+
+        if (indexPath.row == 0) {
+            cell.textLabel.text = @"Author";
+            cell.detailTextLabel.text = @"olekkut";
+            cell.detailTextLabel.textColor = self.theme.secondaryTextColor;
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            cell.accessoryType = UITableViewCellAccessoryNone;
+        } else if (indexPath.row == 1) {
+            cell.textLabel.text = @"GitHub Profile";
+            cell.detailTextLabel.text = @"https://github.com/olekkut";
+            cell.detailTextLabel.textColor = self.theme.accentColor;
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        } else {
+            cell.textLabel.text = @"Repository";
+            cell.detailTextLabel.text = @"https://github.com/olekkut/k93-reader";
+            cell.detailTextLabel.textColor = self.theme.accentColor;
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         }
         return cell;
     }
@@ -295,11 +369,17 @@ static void k93_diagQueryRSS(uint64_t *outCurrent, uint64_t *outPeak) {
     cell.backgroundColor = self.theme.libraryCardColor;
     cell.textLabel.font = [UIFont systemFontOfSize:15.5];
     if (indexPath.row == 0) {
+        cell.textLabel.text = @"Modules & Extensions";
+        cell.textLabel.textColor = self.theme.textColor;
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    } else if (indexPath.row == 1) {
         cell.textLabel.text = @"Clear Thumbnail & Pagination Cache";
         cell.textLabel.textColor = [UIColor colorWithRed:0.84 green:0.22 blue:0.20 alpha:1.0];
+        cell.accessoryType = UITableViewCellAccessoryNone;
     } else {
         cell.textLabel.text = @"Refresh Live Diagnostics";
         cell.textLabel.textColor = self.theme.accentColor;
+        cell.accessoryType = UITableViewCellAccessoryNone;
     }
     return cell;
 }
@@ -308,10 +388,37 @@ static void k93_diagQueryRSS(uint64_t *outCurrent, uint64_t *outPeak) {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     if (indexPath.section == 2) {
         if (indexPath.row == 0) {
+            if (self.onOpenModules) {
+                self.onOpenModules();
+            } else {
+                K93ModulesViewController *modVC = [[K93ModulesViewController alloc] initWithTheme:self.theme];
+                if (self.navigationController) {
+                    [self.navigationController pushViewController:modVC animated:YES];
+                } else {
+                    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:modVC];
+                    nav.modalPresentationStyle = UIModalPresentationFormSheet;
+                    [self presentViewController:nav animated:YES completion:nil];
+                }
+            }
+        } else if (indexPath.row == 1) {
             [self clearCachesAction];
         } else {
             self.statusBannerText = @"Metrics refreshed.";
             [self refreshMetrics];
+        }
+    } else if (indexPath.section == 3) {
+        UITableViewCell *cell = [tableView cellForRowAtIndexPath:indexPath];
+        CGRect rect = cell ? cell.bounds : CGRectMake(tableView.bounds.size.width * 0.5, 22.0, 1.0, 1.0);
+        if (indexPath.row == 1) {
+            [self presentURLOptionsForTitle:@"GitHub Profile (olekkut)"
+                                  urlString:@"https://github.com/olekkut"
+                                 sourceRect:rect
+                                 sourceView:(cell ?: tableView)];
+        } else if (indexPath.row == 2) {
+            [self presentURLOptionsForTitle:@"K93Reader Repository"
+                                  urlString:@"https://github.com/olekkut/k93-reader"
+                                 sourceRect:rect
+                                 sourceView:(cell ?: tableView)];
         }
     }
 }

@@ -1,0 +1,488 @@
+#import "K93DictionaryViewController.h"
+#import "../net/K93DictionaryService.h"
+#import "K93Theme.h"
+
+@interface K93DictionaryViewController () <UISearchBarDelegate, UITableViewDataSource, UITableViewDelegate>
+@property (nonatomic, copy, nullable) NSString *initialWord;
+@property (nonatomic, copy, nullable) NSString *selectedLanguage;
+@property (nonatomic, strong) UISearchBar *searchBar;
+@property (nonatomic, strong) UISegmentedControl *langSegment;
+@property (nonatomic, strong) UIView *controlsBar;
+@property (nonatomic, strong) UITableView *tableView;
+
+@property (nonatomic, strong) UIView *headerCard;
+@property (nonatomic, strong) UILabel *wordLabel;
+@property (nonatomic, strong) UILabel *phoneticLabel;
+@property (nonatomic, strong) UILabel *statusBadgeLabel;
+@property (nonatomic, strong) UILabel *metaLabel;
+
+@property (nonatomic, strong) UIView *stateView;
+@property (nonatomic, strong) UIActivityIndicatorView *spinner;
+@property (nonatomic, strong) UILabel *stateTitleLabel;
+@property (nonatomic, strong) UILabel *stateDetailLabel;
+@property (nonatomic, strong) UIButton *retryButton;
+
+@property (nonatomic, strong, nullable) K93DictionaryEntry *currentEntry;
+@property (nonatomic, copy, nullable) NSString *errorMessage;
+@property (nonatomic, assign) BOOL isLoading;
+@end
+
+@implementation K93DictionaryViewController
+
++ (void)presentFromViewController:(UIViewController *)presenter
+                      initialWord:(nullable NSString *)word
+                        themeMode:(K93ThemeMode)themeMode {
+    if (!presenter) return;
+    K93DictionaryViewController *vc = [[K93DictionaryViewController alloc] initWithInitialWord:word
+                                                                                      language:@"auto"
+                                                                                     themeMode:themeMode];
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+    nav.modalPresentationStyle = UIModalPresentationFormSheet;
+    [presenter presentViewController:nav animated:YES completion:nil];
+}
+
+- (instancetype)initWithInitialWord:(nullable NSString *)word {
+    return [self initWithInitialWord:word language:@"auto" themeMode:[K93Theme savedGlobalThemeMode]];
+}
+
+- (instancetype)initWithInitialWord:(nullable NSString *)word
+                           language:(nullable NSString *)language
+                          themeMode:(K93ThemeMode)themeMode {
+    self = [super initWithNibName:nil bundle:nil];
+    if (self) {
+        _initialWord = [word copy];
+        _selectedLanguage = language.length > 0 ? [language.lowercaseString copy] : @"auto";
+        _themeMode = themeMode;
+        self.title = @"Dictionary";
+        self.preferredContentSize = CGSizeMake(540.0, 620.0);
+    }
+    return self;
+}
+
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.edgesForExtendedLayout = UIRectEdgeNone;
+
+    self.navigationItem.leftBarButtonItem =
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
+                                                      target:self
+                                                      action:@selector(dismissSelf)];
+    self.navigationItem.rightBarButtonItem =
+        [[UIBarButtonItem alloc] initWithTitle:@"Clear Cache"
+                                         style:UIBarButtonItemStylePlain
+                                        target:self
+                                        action:@selector(promptClearCache)];
+
+    [self buildControlsBar];
+    [self buildTableView];
+    [self buildHeaderCard];
+    [self buildStateView];
+
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(handleThemeNotification:)
+                                                 name:K93ThemeDidChangeNotification
+                                               object:nil];
+    [self applyTheme];
+
+    if (self.initialWord.length > 0) {
+        self.searchBar.text = self.initialWord;
+        [self performLookupForWord:self.initialWord];
+    } else {
+        [self updateUIState];
+    }
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self applyTheme];
+}
+
+- (void)buildControlsBar {
+    self.controlsBar = [[UIView alloc] initWithFrame:CGRectZero];
+
+    self.searchBar = [[UISearchBar alloc] initWithFrame:CGRectZero];
+    self.searchBar.placeholder = @"Look up word (EN / PL / RU)...";
+    self.searchBar.searchBarStyle = UISearchBarStyleMinimal;
+    self.searchBar.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    self.searchBar.autocorrectionType = UITextAutocorrectionTypeNo;
+    self.searchBar.delegate = self;
+    [self.controlsBar addSubview:self.searchBar];
+
+    self.langSegment = [[UISegmentedControl alloc] initWithItems:@[@"Auto", @"EN", @"PL", @"RU"]];
+    self.langSegment.selectedSegmentIndex = [self segmentIndexForLanguage:self.selectedLanguage];
+    [self.langSegment addTarget:self action:@selector(languageSegmentChanged:) forControlEvents:UIControlEventValueChanged];
+    [self.controlsBar addSubview:self.langSegment];
+
+    [self.view addSubview:self.controlsBar];
+}
+
+- (void)buildTableView {
+    self.tableView = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStyleGrouped];
+    self.tableView.dataSource = self;
+    self.tableView.delegate = self;
+    self.tableView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
+    self.tableView.tableFooterView = [[UIView alloc] initWithFrame:CGRectZero];
+    [self.view addSubview:self.tableView];
+}
+
+- (void)buildHeaderCard {
+    self.headerCard = [[UIView alloc] initWithFrame:CGRectMake(0.0, 0.0, 320.0, 92.0)];
+
+    self.wordLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.wordLabel.font = [UIFont boldSystemFontOfSize:24.0];
+    self.wordLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    [self.headerCard addSubview:self.wordLabel];
+
+    self.phoneticLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.phoneticLabel.font = [UIFont systemFontOfSize:15.0];
+    self.phoneticLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    [self.headerCard addSubview:self.phoneticLabel];
+
+    self.statusBadgeLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.statusBadgeLabel.font = [UIFont boldSystemFontOfSize:10.5];
+    self.statusBadgeLabel.textColor = [UIColor whiteColor];
+    self.statusBadgeLabel.textAlignment = NSTextAlignmentCenter;
+    self.statusBadgeLabel.layer.cornerRadius = 5.0;
+    self.statusBadgeLabel.clipsToBounds = YES;
+    [self.headerCard addSubview:self.statusBadgeLabel];
+
+    self.metaLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.metaLabel.font = [UIFont systemFontOfSize:12.0];
+    self.metaLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    [self.headerCard addSubview:self.metaLabel];
+}
+
+- (void)buildStateView {
+    self.stateView = [[UIView alloc] initWithFrame:CGRectZero];
+
+    self.spinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleGray];
+    self.spinner.hidesWhenStopped = YES;
+    [self.stateView addSubview:self.spinner];
+
+    self.stateTitleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.stateTitleLabel.font = [UIFont boldSystemFontOfSize:17.0];
+    self.stateTitleLabel.textAlignment = NSTextAlignmentCenter;
+    self.stateTitleLabel.numberOfLines = 2;
+    [self.stateView addSubview:self.stateTitleLabel];
+
+    self.stateDetailLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.stateDetailLabel.font = [UIFont systemFontOfSize:13.5];
+    self.stateDetailLabel.textAlignment = NSTextAlignmentCenter;
+    self.stateDetailLabel.numberOfLines = 4;
+    [self.stateView addSubview:self.stateDetailLabel];
+
+    self.retryButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.retryButton.titleLabel.font = [UIFont boldSystemFontOfSize:14.5];
+    self.retryButton.layer.cornerRadius = 8.0;
+    [self.retryButton setTitle:@"Retry" forState:UIControlStateNormal];
+    [self.retryButton addTarget:self action:@selector(retryTapped) forControlEvents:UIControlEventTouchUpInside];
+    [self.stateView addSubview:self.retryButton];
+
+    self.tableView.backgroundView = self.stateView;
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    CGRect b = self.view.bounds;
+    CGFloat w = CGRectGetWidth(b);
+    CGFloat h = CGRectGetHeight(b);
+
+    CGFloat barH = 92.0;
+    self.controlsBar.frame = CGRectMake(0.0, 0.0, w, barH);
+    self.searchBar.frame = CGRectMake(8.0, 4.0, w - 16.0, 44.0);
+    self.langSegment.frame = CGRectMake(16.0, 52.0, w - 32.0, 30.0);
+
+    self.tableView.frame = CGRectMake(0.0, barH, w, MAX(0.0, h - barH));
+    [self layoutHeaderCard];
+    [self layoutStateView];
+}
+
+- (void)layoutHeaderCard {
+    if (!self.tableView.tableHeaderView) return;
+    CGFloat w = CGRectGetWidth(self.tableView.bounds);
+    CGFloat pad = 16.0;
+    CGFloat badgeW = 104.0;
+    self.headerCard.frame = CGRectMake(0.0, 0.0, w, 92.0);
+    self.wordLabel.frame = CGRectMake(pad, 14.0, MAX(100.0, w - pad * 2.0 - badgeW - 8.0), 30.0);
+    self.statusBadgeLabel.frame = CGRectMake(w - pad - badgeW, 18.0, badgeW, 22.0);
+    self.phoneticLabel.frame = CGRectMake(pad, 46.0, w - pad * 2.0, 20.0);
+    self.metaLabel.frame = CGRectMake(pad, 68.0, w - pad * 2.0, 16.0);
+}
+
+- (void)layoutStateView {
+    CGRect b = self.tableView.bounds;
+    self.stateView.frame = b;
+    CGFloat w = CGRectGetWidth(b);
+    CGFloat h = CGRectGetHeight(b);
+    CGFloat maxW = MIN(360.0, MAX(200.0, w - 48.0));
+    CGFloat x = floor((w - maxW) * 0.5);
+    CGFloat topY = floor(h * 0.30);
+
+    self.spinner.center = CGPointMake(floor(w * 0.5), topY - 14.0);
+    self.stateTitleLabel.frame = CGRectMake(x, topY + 8.0, maxW, 26.0);
+    self.stateDetailLabel.frame = CGRectMake(x, topY + 40.0, maxW, 60.0);
+    self.retryButton.frame = CGRectMake(floor((w - 140.0) * 0.5), topY + 110.0, 140.0, 36.0);
+}
+
+- (NSInteger)segmentIndexForLanguage:(NSString *)lang {
+    NSString *l = lang.lowercaseString ?: @"auto";
+    if ([l isEqualToString:@"en"]) return 1;
+    if ([l isEqualToString:@"pl"]) return 2;
+    if ([l isEqualToString:@"ru"]) return 3;
+    return 0;
+}
+
+- (NSString *)languageForSegmentIndex:(NSInteger)idx {
+    switch (idx) {
+        case 1: return @"en";
+        case 2: return @"pl";
+        case 3: return @"ru";
+        default: return @"auto";
+    }
+}
+
+- (void)setThemeMode:(K93ThemeMode)themeMode {
+    _themeMode = themeMode;
+    if (self.isViewLoaded) {
+        [self applyTheme];
+    }
+}
+
+- (void)handleThemeNotification:(NSNotification *)note {
+    (void)note;
+    self.themeMode = [K93Theme savedGlobalThemeMode];
+}
+
+- (void)applyTheme {
+    K93Theme *theme = [K93Theme themeForMode:self.themeMode];
+    self.view.backgroundColor = theme.libraryBackgroundColor;
+    self.controlsBar.backgroundColor = theme.libraryCardColor;
+    self.langSegment.tintColor = theme.accentColor;
+    self.searchBar.tintColor = theme.accentColor;
+    self.searchBar.barStyle = theme.isDark ? UIBarStyleBlack : UIBarStyleDefault;
+
+    self.tableView.backgroundColor = theme.libraryBackgroundColor;
+    self.tableView.separatorColor = theme.borderColor;
+
+    if (self.navigationController) {
+        UINavigationBar *bar = self.navigationController.navigationBar;
+        bar.barStyle = theme.isDark ? UIBarStyleBlack : UIBarStyleDefault;
+        bar.barTintColor = theme.libraryCardColor;
+        bar.tintColor = theme.accentColor;
+        bar.titleTextAttributes = @{NSForegroundColorAttributeName: theme.textColor};
+    }
+
+    self.headerCard.backgroundColor = theme.libraryCardColor;
+    self.wordLabel.textColor = theme.textColor;
+    self.phoneticLabel.textColor = theme.accentColor;
+    self.metaLabel.textColor = theme.secondaryTextColor;
+
+    self.spinner.activityIndicatorViewStyle = theme.isDark ? UIActivityIndicatorViewStyleWhite : UIActivityIndicatorViewStyleGray;
+    self.stateTitleLabel.textColor = theme.textColor;
+    self.stateDetailLabel.textColor = theme.secondaryTextColor;
+    self.retryButton.backgroundColor = theme.accentColor;
+    [self.retryButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+
+    [self.tableView reloadData];
+}
+
+#pragma mark - Actions
+
+- (void)dismissSelf {
+    [self.view endEditing:YES];
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (void)languageSegmentChanged:(UISegmentedControl *)sender {
+    self.selectedLanguage = [self languageForSegmentIndex:sender.selectedSegmentIndex];
+    NSString *word = [self.searchBar.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (word.length > 0) {
+        [self performLookupForWord:word];
+    }
+}
+
+- (void)retryTapped {
+    NSString *word = [self.searchBar.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (word.length > 0) {
+        [self performLookupForWord:word];
+    }
+}
+
+- (void)promptClearCache {
+    NSInteger count = [[K93DictionaryService sharedService] cachedEntryCount];
+    NSString *msg = [NSString stringWithFormat:@"Remove %ld cached offline dictionary entries?", (long)count];
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Clear Dictionary Cache"
+                                                                   message:msg
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"Clear" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+        (void)action;
+        [[K93DictionaryService sharedService] clearCache];
+        [weakSelf updateUIState];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)performLookupForWord:(NSString *)word {
+    [self.searchBar resignFirstResponder];
+    self.isLoading = YES;
+    self.errorMessage = nil;
+    self.currentEntry = nil;
+    [self updateUIState];
+
+    __weak typeof(self) weakSelf = self;
+    [[K93DictionaryService sharedService] lookupWord:word
+                                            language:self.selectedLanguage
+                                          completion:^(K93DictionaryEntry * _Nullable entry, NSError * _Nullable error) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf.isLoading = NO;
+        if (error || !entry) {
+            strongSelf.currentEntry = nil;
+            strongSelf.errorMessage = error.localizedDescription ?: @"Word lookup failed.";
+        } else {
+            strongSelf.currentEntry = entry;
+            strongSelf.errorMessage = nil;
+        }
+        [strongSelf updateUIState];
+    }];
+}
+
+- (void)updateUIState {
+    if (self.isLoading) {
+        self.tableView.tableHeaderView = nil;
+        self.stateView.hidden = NO;
+        [self.spinner startAnimating];
+        self.stateTitleLabel.text = @"Looking Up Word...";
+        self.stateDetailLabel.text = self.searchBar.text ?: @"";
+        self.retryButton.hidden = YES;
+        [self.tableView reloadData];
+        return;
+    }
+
+    [self.spinner stopAnimating];
+
+    if (self.currentEntry) {
+        self.stateView.hidden = YES;
+        self.wordLabel.text = self.currentEntry.word;
+        self.phoneticLabel.text = self.currentEntry.phonetic.length > 0 ? self.currentEntry.phonetic : @" ";
+        if (self.currentEntry.fromCache) {
+            self.statusBadgeLabel.text = @"OFFLINE CACHE";
+            self.statusBadgeLabel.backgroundColor = [UIColor colorWithRed:0.13 green:0.56 blue:0.40 alpha:1.0];
+        } else {
+            self.statusBadgeLabel.text = @"ONLINE";
+            self.statusBadgeLabel.backgroundColor = [UIColor colorWithRed:0.18 green:0.46 blue:0.78 alpha:1.0];
+        }
+        self.metaLabel.text = [NSString stringWithFormat:@"Language: %@ / Source: %@",
+                               (self.currentEntry.language.uppercaseString ?: @"EN"),
+                               (self.currentEntry.source.length > 0 ? self.currentEntry.source : @"dictionary")];
+        self.tableView.tableHeaderView = self.headerCard;
+        [self layoutHeaderCard];
+        [self.tableView reloadData];
+        return;
+    }
+
+    self.tableView.tableHeaderView = nil;
+    self.stateView.hidden = NO;
+
+    if (self.errorMessage.length > 0) {
+        self.stateTitleLabel.text = @"Lookup Unavailable";
+        self.stateDetailLabel.text = self.errorMessage;
+        self.retryButton.hidden = NO;
+    } else {
+        NSInteger cachedCount = [[K93DictionaryService sharedService] cachedEntryCount];
+        self.stateTitleLabel.text = @"Dictionary Lookup";
+        self.stateDetailLabel.text = [NSString stringWithFormat:
+            @"Search English, Polish, or Russian words. Cached offline words: %ld.",
+            (long)cachedCount];
+        self.retryButton.hidden = YES;
+    }
+    [self.tableView reloadData];
+}
+
+#pragma mark - UISearchBarDelegate
+
+- (void)searchBarSearchButtonClicked:(UISearchBar *)searchBar {
+    NSString *word = [searchBar.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (word.length > 0) {
+        [self performLookupForWord:word];
+    }
+}
+
+#pragma mark - UITableViewDataSource & Delegate
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    (void)tableView;
+    return (NSInteger)self.currentEntry.meanings.count;
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    (void)tableView;
+    if ((NSUInteger)section >= self.currentEntry.meanings.count) return 0;
+    K93DictionaryMeaning *m = self.currentEntry.meanings[(NSUInteger)section];
+    return (NSInteger)(m.definitions.count + m.examples.count);
+}
+
+- (nullable NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
+    (void)tableView;
+    if ((NSUInteger)section >= self.currentEntry.meanings.count) return nil;
+    K93DictionaryMeaning *m = self.currentEntry.meanings[(NSUInteger)section];
+    return m.partOfSpeech.length > 0 ? m.partOfSpeech.uppercaseString : @"DEFINITION";
+}
+
+- (NSString *)displayTextForIndexPath:(NSIndexPath *)indexPath isExample:(BOOL *)outIsExample {
+    K93DictionaryMeaning *m = self.currentEntry.meanings[(NSUInteger)indexPath.section];
+    NSUInteger row = (NSUInteger)indexPath.row;
+    if (row < m.definitions.count) {
+        if (outIsExample) *outIsExample = NO;
+        return [NSString stringWithFormat:@"%lu. %@", (unsigned long)(row + 1), m.definitions[row]];
+    }
+    NSUInteger exIdx = row - m.definitions.count;
+    if (outIsExample) *outIsExample = YES;
+    if (exIdx < m.examples.count) {
+        return [NSString stringWithFormat:@"Example: \"%@\"", m.examples[exIdx]];
+    }
+    return @"";
+}
+
+- (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath {
+    BOOL isEx = NO;
+    NSString *text = [self displayTextForIndexPath:indexPath isExample:&isEx];
+    UIFont *font = isEx ? [UIFont italicSystemFontOfSize:13.5] : [UIFont systemFontOfSize:15.0];
+    CGFloat maxW = MAX(180.0, CGRectGetWidth(tableView.bounds) - 32.0);
+    CGRect rect = [text boundingRectWithSize:CGSizeMake(maxW, CGFLOAT_MAX)
+                                     options:(NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading)
+                                  attributes:@{NSFontAttributeName: font}
+                                     context:nil];
+    return MAX(44.0, ceil(rect.size.height) + 22.0);
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"K93DictCell"];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"K93DictCell"];
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        cell.textLabel.numberOfLines = 0;
+    }
+    K93Theme *theme = [K93Theme themeForMode:self.themeMode];
+    cell.backgroundColor = theme.libraryCardColor;
+    cell.contentView.backgroundColor = theme.libraryCardColor;
+
+    BOOL isEx = NO;
+    cell.textLabel.text = [self displayTextForIndexPath:indexPath isExample:&isEx];
+    if (isEx) {
+        cell.textLabel.font = [UIFont italicSystemFontOfSize:13.5];
+        cell.textLabel.textColor = theme.secondaryTextColor;
+    } else {
+        cell.textLabel.font = [UIFont systemFontOfSize:15.0];
+        cell.textLabel.textColor = theme.textColor;
+    }
+    return cell;
+}
+
+@end

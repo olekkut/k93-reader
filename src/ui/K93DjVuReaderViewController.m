@@ -7,6 +7,8 @@
 #import "K93SettingsPanel.h"
 #import "K93TOCBookmarksViewController.h"
 #import "K93KoSyncClient.h"
+#import "K93ModuleRegistry.h"
+#import "K93DictionaryViewController.h"
 
 @interface K93DjVuReaderViewController () <UIScrollViewDelegate, UIGestureRecognizerDelegate, K93ReaderChromeDelegate>
 @property (nonatomic, strong) K93Book *book;
@@ -95,6 +97,9 @@
     self.chrome.showProgressBar = YES;
     self.chrome.showHighlightButton = NO;
     self.chrome.showSearchButton = NO;
+    K93ModuleRegistry *reg = [K93ModuleRegistry sharedRegistry];
+    self.chrome.showDictionaryButton = [reg isModuleEnabled:K93ModuleIdDictionary];
+    self.chrome.showSyncButton = [reg isModuleEnabled:K93ModuleIdKoSync];
     [self.chrome attachToView:self.view];
     [self.chrome setBookTitle:(self.book.title.length > 0 ? self.book.title : self.book.fileName)];
 
@@ -317,7 +322,7 @@
     if (twoColumn) {
         NSString *colTag = (self.columnIndex == 0) ? @"Col 1/2" : @"Col 2/2";
         chapterTitle = (chapterTitle.length > 0)
-            ? [NSString stringWithFormat:@"%@ · %@", chapterTitle, colTag]
+            ? [NSString stringWithFormat:@"%@ - %@", chapterTitle, colTag]
             : colTag;
     }
     [self.chrome updatePageIndex:self.currentPage
@@ -715,6 +720,14 @@
         sheet.popoverPresentationController.sourceRect = CGRectMake(CGRectGetWidth(self.view.bounds) - 60.0, 44.0, 44.0, 20.0);
     }
     [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)readerChromeDidTapDictionary:(K93ReaderChrome *)chrome {
+    (void)chrome;
+    if (![[K93ModuleRegistry sharedRegistry] isModuleEnabled:K93ModuleIdDictionary]) return;
+    [K93DictionaryViewController presentFromViewController:self
+                                               initialWord:nil
+                                                 themeMode:self.settings.themeMode];
 }
 
 @end

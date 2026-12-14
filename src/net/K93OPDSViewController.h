@@ -16,6 +16,11 @@ NS_ASSUME_NONNULL_BEGIN
 - (instancetype)initWithFeedURL:(NSString *)urlString
                           title:(NSString *)title
                       themeMode:(K93ThemeMode)themeMode;
+- (instancetype)initWithFeedURL:(NSString *)urlString
+                          title:(NSString *)title
+                       username:(nullable NSString *)username
+                       password:(nullable NSString *)password
+                      themeMode:(K93ThemeMode)themeMode;
 
 @end
 

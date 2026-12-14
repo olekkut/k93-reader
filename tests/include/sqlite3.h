@@ -30,6 +30,7 @@ int sqlite3_prepare_v2(sqlite3 *db, const char *zSql, int nByte,
                        sqlite3_stmt **ppStmt, const char **pzTail);
 int sqlite3_step(sqlite3_stmt *pStmt);
 int sqlite3_column_int(sqlite3_stmt *pStmt, int iCol);
+double sqlite3_column_double(sqlite3_stmt *pStmt, int iCol);
 const unsigned char *sqlite3_column_text(sqlite3_stmt *pStmt, int iCol);
 int sqlite3_finalize(sqlite3_stmt *pStmt);
 int sqlite3_busy_timeout(sqlite3 *db, int ms);

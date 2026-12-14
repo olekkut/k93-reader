@@ -122,6 +122,47 @@ static UIImage *k93_iconHighlight(void) {
     return [img imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
 }
 
+static UIImage *k93_iconDictionary(void) {
+    CGSize sz = CGSizeMake(22.0, 22.0);
+    UIGraphicsBeginImageContextWithOptions(sz, NO, 0.0);
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    CGContextSetStrokeColorWithColor(ctx, [UIColor blackColor].CGColor);
+    CGContextSetLineWidth(ctx, 1.6);
+    CGContextSetLineCap(ctx, kCGLineCapRound);
+    CGContextSetLineJoin(ctx, kCGLineJoinRound);
+
+    /* Open book left and right pages */
+    CGContextMoveToPoint(ctx, 11.0, 6.0);
+    CGContextAddLineToPoint(ctx, 3.0, 4.5);
+    CGContextAddLineToPoint(ctx, 3.0, 16.5);
+    CGContextAddLineToPoint(ctx, 11.0, 18.0);
+    CGContextAddLineToPoint(ctx, 19.0, 16.5);
+    CGContextAddLineToPoint(ctx, 19.0, 4.5);
+    CGContextAddLineToPoint(ctx, 11.0, 6.0);
+    CGContextStrokePath(ctx);
+
+    /* Center spine */
+    CGContextMoveToPoint(ctx, 11.0, 6.0);
+    CGContextAddLineToPoint(ctx, 11.0, 18.0);
+    CGContextStrokePath(ctx);
+
+    /* Subtle text lines on pages */
+    CGContextSetLineWidth(ctx, 1.2);
+    CGContextMoveToPoint(ctx, 5.2, 8.8);
+    CGContextAddLineToPoint(ctx, 8.8, 9.4);
+    CGContextMoveToPoint(ctx, 5.2, 12.2);
+    CGContextAddLineToPoint(ctx, 8.8, 12.8);
+    CGContextMoveToPoint(ctx, 13.2, 9.4);
+    CGContextAddLineToPoint(ctx, 16.8, 8.8);
+    CGContextMoveToPoint(ctx, 13.2, 12.8);
+    CGContextAddLineToPoint(ctx, 16.8, 12.2);
+    CGContextStrokePath(ctx);
+
+    UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return [img imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+}
+
 static UIImage *k93_iconSync(void) {
     CGSize sz = CGSizeMake(22.0, 22.0);
     UIGraphicsBeginImageContextWithOptions(sz, NO, 0.0);
@@ -268,6 +309,7 @@ static UIImage *k93_iconSun(CGFloat size) {
 @property (nonatomic, strong) UILabel *subtitleLabel;
 @property (nonatomic, strong) UIButton *highlightButton;
 @property (nonatomic, strong) UIButton *searchButton;
+@property (nonatomic, strong, readwrite, nullable) UIButton *dictionaryButton;
 @property (nonatomic, strong) UIButton *bookmarkButton;
 @property (nonatomic, strong) UIButton *tocButton;
 @property (nonatomic, strong, readwrite, nullable) UIButton *syncButton;
@@ -319,6 +361,7 @@ static UIImage *k93_iconSun(CGFloat size) {
     if (self) {
         _footerVisible = YES;
         _showProgressBar = YES;
+        _showSyncButton = YES;
         _hudVisible = NO;
         _theme = [K93Theme themeForMode:K93ThemeModeDay];
         _activeBlurStyle = _theme.blurEffectStyle;
@@ -440,6 +483,7 @@ static UIImage *k93_iconSun(CGFloat size) {
 
     self.highlightButton = [self makeIconButtonWithImage:k93_iconHighlight() action:@selector(handleHighlight) accessibilityLabel:@"Highlight"];
     self.searchButton = [self makeIconButtonWithImage:k93_iconSearch() action:@selector(handleSearch) accessibilityLabel:@"Search"];
+    self.dictionaryButton = [self makeIconButtonWithImage:k93_iconDictionary() action:@selector(handleDictionary) accessibilityLabel:@"Dictionary Lookup"];
     self.tocButton = [self makeIconButtonWithImage:k93_iconTOC() action:@selector(handleTOC) accessibilityLabel:@"Contents"];
     self.bookmarkButton = [self makeIconButtonWithImage:k93_iconBookmark(NO) action:@selector(handleBookmark) accessibilityLabel:@"Bookmark"];
     self.syncButton = [self makeIconButtonWithImage:k93_iconSync() action:@selector(handleSync) accessibilityLabel:@"Sync"];
@@ -456,6 +500,7 @@ static UIImage *k93_iconSun(CGFloat size) {
     [self.topBar addSubview:self.titleLabel];
     [self.topBar addSubview:self.subtitleLabel];
     [self.topBar addSubview:self.highlightButton];
+    [self.topBar addSubview:self.dictionaryButton];
     [self.topBar addSubview:self.searchButton];
     [self.topBar addSubview:self.tocButton];
     [self.topBar addSubview:self.bookmarkButton];
@@ -671,6 +716,22 @@ static UIImage *k93_iconSun(CGFloat size) {
     }
 }
 
+- (void)setShowDictionaryButton:(BOOL)showDictionaryButton {
+    _showDictionaryButton = showDictionaryButton;
+    self.dictionaryButton.hidden = !showDictionaryButton;
+    if (self.hostView) {
+        [self layoutInBounds:self.hostView.bounds];
+    }
+}
+
+- (void)setShowSyncButton:(BOOL)showSyncButton {
+    _showSyncButton = showSyncButton;
+    self.syncButton.hidden = !showSyncButton;
+    if (self.hostView) {
+        [self layoutInBounds:self.hostView.bounds];
+    }
+}
+
 - (void)setCurrentPageBookmarked:(BOOL)currentPageBookmarked {
     _currentPageBookmarked = currentPageBookmarked;
     [self.bookmarkButton setImage:k93_iconBookmark(currentPageBookmarked) forState:UIControlStateNormal];
@@ -701,13 +762,16 @@ static UIImage *k93_iconSun(CGFloat size) {
     CGFloat iconW = 40.0;
     CGFloat gap = 4.0;
 
-    /* Right-to-left: [Aa] [Sync] [Bookmark] [TOC] [Search?] [Highlight?] */
+    /* Right-to-left: [Aa] [Sync?] [Bookmark] [TOC] [Search?] [Dictionary?] [Highlight?] */
     CGFloat aaW = 44.0;
     rightX -= aaW;
     self.settingsButton.frame = CGRectMake(rightX, btnY, aaW, btnH);
 
-    rightX -= (iconW + gap);
-    self.syncButton.frame = CGRectMake(rightX, btnY, iconW, btnH);
+    self.syncButton.hidden = !self.showSyncButton;
+    if (self.showSyncButton) {
+        rightX -= (iconW + gap);
+        self.syncButton.frame = CGRectMake(rightX, btnY, iconW, btnH);
+    }
 
     rightX -= (iconW + gap);
     self.bookmarkButton.frame = CGRectMake(rightX, btnY, iconW, btnH);
@@ -720,6 +784,12 @@ static UIImage *k93_iconSun(CGFloat size) {
     if (showSearch) {
         rightX -= (iconW + gap);
         self.searchButton.frame = CGRectMake(rightX, btnY, iconW, btnH);
+    }
+
+    self.dictionaryButton.hidden = !self.showDictionaryButton;
+    if (self.showDictionaryButton) {
+        rightX -= (iconW + gap);
+        self.dictionaryButton.frame = CGRectMake(rightX, btnY, iconW, btnH);
     }
 
     self.highlightButton.hidden = !self.showHighlightButton;
@@ -866,7 +936,7 @@ static UIImage *k93_iconSun(CGFloat size) {
     [self.settingsButton setTitleColor:theme.textColor forState:UIControlStateNormal];
 
     NSArray<UIButton *> *iconButtons = @[
-        self.highlightButton, self.searchButton, self.tocButton, self.syncButton
+        self.highlightButton, self.dictionaryButton, self.searchButton, self.tocButton, self.syncButton
     ];
     for (UIButton *b in iconButtons) {
         b.tintColor = theme.textColor;
@@ -953,7 +1023,7 @@ static UIImage *k93_iconSun(CGFloat size) {
     NSString *batStr = (bat >= 0.0f) ? [NSString stringWithFormat:@"%d%%", (int)roundf(bat * 100.0f)] : @"--";
 
     NSString *totalPrefix = self.totalPagesApproximate ? @"~" : @"";
-    self.footerStatusLabel.text = [NSString stringWithFormat:@"Page %ld / %@%ld (%.0f%%) · %@ · Bat %@",
+    self.footerStatusLabel.text = [NSString stringWithFormat:@"Page %ld / %@%ld (%.0f%%)  %@  Bat %@",
                                    (long)dispPage, totalPrefix, (long)self.totalPageCount, pct, clock, batStr];
 }
 
@@ -1195,6 +1265,12 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     }
 }
 
+- (void)handleDictionary {
+    if ([self.delegate respondsToSelector:@selector(readerChromeDidTapDictionary:)]) {
+        [self.delegate readerChromeDidTapDictionary:self];
+    }
+}
+
 - (void)handleBookmark {
     [self.delegate readerChromeDidTapBookmark:self];
 }
@@ -1228,7 +1304,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     NSInteger clamped = MAX(0, MIN(idx, MAX(0, self.totalPageCount - 1)));
     double pct = (self.totalPageCount > 0) ? ((double)(clamped + 1) * 100.0 / (double)self.totalPageCount) : 0.0;
     NSString *approx = self.totalPagesApproximate ? @"~" : @"";
-    self.scrubPreviewPageLabel.text = [NSString stringWithFormat:@"Page %ld of %@%ld · %.0f%%",
+    self.scrubPreviewPageLabel.text = [NSString stringWithFormat:@"Page %ld of %@%ld (%.0f%%)",
                                        (long)(clamped + 1), approx, (long)self.totalPageCount, pct];
 
     NSString *sub = nil;

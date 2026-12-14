@@ -1,6 +1,8 @@
 #import "K93AppDelegate.h"
 #import "K93LibraryViewController.h"
 #import "K93LibraryManager.h"
+#import "K93ModuleRegistry.h"
+#import "K93AudioPlayerViewController.h"
 #import "K93Theme.h"
 
 @interface K93AppDelegate ()
@@ -11,10 +13,17 @@
 @implementation K93AppDelegate
 
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
-    (void)application;
     (void)launchOptions;
 
+    /* Initialize module registry and library directories */
+    [K93ModuleRegistry sharedRegistry];
     [[K93LibraryManager sharedManager] ensureDirectoriesExist];
+
+    /* Prepare playback audio session category if audiobook module is enabled */
+    if ([[K93ModuleRegistry sharedRegistry] isModuleEnabled:K93ModuleIdAudiobook]) {
+        [K93AudioPlayerViewController configurePlaybackAudioSession];
+        [application beginReceivingRemoteControlEvents];
+    }
 
     K93Theme *theme = [K93Theme currentGlobalTheme];
     self.window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
@@ -45,6 +54,9 @@
     if (fmt == K93BookFormatUnknown) {
         return NO;
     }
+    if (![[K93ModuleRegistry sharedRegistry] isBookFormatEnabled:fmt]) {
+        return NO;
+    }
 
     BOOL isInbox = ([srcPath rangeOfString:@"/Inbox/"].location != NSNotFound);
     NSError *err = nil;
@@ -57,6 +69,26 @@
         return YES;
     }
     return NO;
+}
+
+- (BOOL)canBecomeFirstResponder {
+    return YES;
+}
+
+- (void)remoteControlReceivedWithEvent:(UIEvent *)event {
+    if (event.type == UIEventTypeRemoteControl) {
+        [[K93AudioPlayerViewController activePlayer] handleRemoteControlEvent:event];
+    }
+}
+
+- (void)applicationDidEnterBackground:(UIApplication *)application {
+    (void)application;
+    [[K93AudioPlayerViewController activePlayer] persistCurrentProgress];
+}
+
+- (void)applicationWillTerminate:(UIApplication *)application {
+    (void)application;
+    [[K93AudioPlayerViewController activePlayer] persistCurrentProgress];
 }
 
 - (void)applicationDidReceiveMemoryWarning:(UIApplication *)application {

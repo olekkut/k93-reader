@@ -15,6 +15,7 @@ static UIColor *k93_opds_badgeColorForExt(NSString *ext) {
     if ([u isEqualToString:@"DOCX"]) return [UIColor colorWithRed:0.14 green:0.34 blue:0.64 alpha:1.0];
     if ([u isEqualToString:@"HTML"] || [u isEqualToString:@"HTM"]) return [UIColor colorWithRed:0.84 green:0.32 blue:0.26 alpha:1.0];
     if ([u isEqualToString:@"MD"])   return [UIColor colorWithRed:0.18 green:0.56 blue:0.40 alpha:1.0];
+    if ([u isEqualToString:@"M4B"] || [u isEqualToString:@"MP3"]) return [UIColor colorWithRed:0.16 green:0.50 blue:0.44 alpha:1.0];
     return [UIColor colorWithRed:0.45 green:0.47 blue:0.50 alpha:1.0];
 }
 
@@ -83,10 +84,13 @@ static NSString *k93_opds_formatBytes(int64_t bytes) {
 @interface K93OPDSViewController ()
 @property (nonatomic, assign) BOOL isRootCatalogList;
 @property (nonatomic, copy, nullable) NSString *feedURLString;
+@property (nonatomic, copy, nullable) NSString *authUsername;
+@property (nonatomic, copy, nullable) NSString *authPassword;
 @property (nonatomic, strong) NSArray<K93OPDSCatalog *> *catalogs;
 @property (nonatomic, strong, nullable) K93OPDSFeed *feed;
 @property (nonatomic, strong) UIActivityIndicatorView *spinner;
 @property (nonatomic, copy, nullable) NSString *errorMessage;
+@property (nonatomic, assign) BOOL lastErrorWasAuthRequired;
 @property (nonatomic, assign) BOOL isLoading;
 
 @property (nonatomic, strong) UIView *stateContainer;
@@ -119,16 +123,26 @@ static NSString *k93_opds_formatBytes(int64_t bytes) {
 }
 
 - (instancetype)initWithFeedURL:(NSString *)urlString title:(NSString *)title {
-    return [self initWithFeedURL:urlString title:title themeMode:[K93Theme savedGlobalThemeMode]];
+    return [self initWithFeedURL:urlString title:title username:nil password:nil themeMode:[K93Theme savedGlobalThemeMode]];
 }
 
 - (instancetype)initWithFeedURL:(NSString *)urlString
                           title:(NSString *)title
                       themeMode:(K93ThemeMode)themeMode {
+    return [self initWithFeedURL:urlString title:title username:nil password:nil themeMode:themeMode];
+}
+
+- (instancetype)initWithFeedURL:(NSString *)urlString
+                          title:(NSString *)title
+                       username:(nullable NSString *)username
+                       password:(nullable NSString *)password
+                      themeMode:(K93ThemeMode)themeMode {
     self = [super initWithStyle:UITableViewStylePlain];
     if (self) {
         _isRootCatalogList = NO;
         _feedURLString = [urlString copy];
+        _authUsername = [username copy];
+        _authPassword = [password copy];
         _themeMode = themeMode;
         self.title = title.length > 0 ? title : @"OPDS Feed";
         self.preferredContentSize = CGSizeMake(560.0, 620.0);
@@ -160,10 +174,16 @@ static NSString *k93_opds_formatBytes(int64_t bytes) {
         self.navigationItem.rightBarButtonItem =
             [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAdd
                                                           target:self
-                                                          action:@selector(promptAddCatalog)];
+                                                          action:@selector(promptAddCatalogMenu)];
         [self reloadCatalogs];
     } else {
-        self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithCustomView:self.spinner];
+        UIBarButtonItem *authBtn = [[UIBarButtonItem alloc] initWithTitle:@"Login"
+                                                                    style:UIBarButtonItemStylePlain
+                                                                   target:self
+                                                                   action:@selector(promptFeedLogin)];
+        UIBarButtonItem *spinBtn = [[UIBarButtonItem alloc] initWithCustomView:self.spinner];
+        self.navigationItem.rightBarButtonItems = @[authBtn, spinBtn];
+
         UIRefreshControl *rc = [[UIRefreshControl alloc] init];
         [rc addTarget:self action:@selector(handlePullToRefresh) forControlEvents:UIControlEventValueChanged];
         self.refreshControl = rc;
@@ -179,6 +199,9 @@ static NSString *k93_opds_formatBytes(int64_t bytes) {
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    if (self.isRootCatalogList) {
+        [self reloadCatalogs];
+    }
     [self applyTheme];
 }
 
@@ -242,7 +265,7 @@ static NSString *k93_opds_formatBytes(int64_t bytes) {
 
     self.stateTitleLabel.frame = CGRectMake(x, midY, maxW, 26.0);
     self.stateDetailLabel.frame = CGRectMake(x, midY + 32.0, maxW, 56.0);
-    self.stateActionButton.frame = CGRectMake(floor((w - 150.0) * 0.5), midY + 98.0, 150.0, 36.0);
+    self.stateActionButton.frame = CGRectMake(floor((w - 160.0) * 0.5), midY + 98.0, 160.0, 36.0);
 }
 
 - (void)layoutDownloadBanner {
@@ -250,7 +273,7 @@ static NSString *k93_opds_formatBytes(int64_t bytes) {
     CGFloat w = CGRectGetWidth(self.tableView.bounds);
     self.downloadBanner.frame = CGRectMake(0.0, 0.0, w, 68.0);
     CGFloat pad = 16.0;
-    CGFloat detailW = 130.0;
+    CGFloat detailW = 140.0;
     self.downloadTitleLabel.frame = CGRectMake(pad, 12.0, MAX(80.0, w - pad * 2.0 - detailW - 8.0), 18.0);
     self.downloadDetailLabel.frame = CGRectMake(w - pad - detailW, 12.0, detailW, 18.0);
     self.downloadProgressView.frame = CGRectMake(pad, 42.0, MAX(80.0, w - pad * 2.0), 4.0);
@@ -314,7 +337,7 @@ static NSString *k93_opds_formatBytes(int64_t bytes) {
 
     if (self.isLoading && !self.feed) {
         self.stateContainer.hidden = NO;
-        self.stateTitleLabel.text = @"Loading Catalog…";
+        self.stateTitleLabel.text = @"Loading Catalog...";
         self.stateDetailLabel.text = self.feedURLString ?: @"";
         self.stateActionButton.hidden = YES;
         return;
@@ -322,9 +345,10 @@ static NSString *k93_opds_formatBytes(int64_t bytes) {
 
     if (self.errorMessage.length > 0 && !self.feed) {
         self.stateContainer.hidden = NO;
-        self.stateTitleLabel.text = @"Couldn't Load Feed";
+        self.stateTitleLabel.text = self.lastErrorWasAuthRequired ? @"Sign In Required" : @"Could Not Load Feed";
         self.stateDetailLabel.text = self.errorMessage;
-        [self.stateActionButton setTitle:@"Retry" forState:UIControlStateNormal];
+        [self.stateActionButton setTitle:(self.lastErrorWasAuthRequired ? @"Sign In" : @"Retry")
+                                forState:UIControlStateNormal];
         self.stateActionButton.hidden = NO;
         return;
     }
@@ -343,7 +367,9 @@ static NSString *k93_opds_formatBytes(int64_t bytes) {
 
 - (void)stateActionTapped {
     if (self.isRootCatalogList) {
-        [self promptAddCatalog];
+        [self promptAddCatalogMenu];
+    } else if (self.lastErrorWasAuthRequired) {
+        [self promptFeedLogin];
     } else {
         [self loadFeed:self.feedURLString];
     }
@@ -367,13 +393,28 @@ static NSString *k93_opds_formatBytes(int64_t bytes) {
     if (urlString.length == 0) return;
     self.isLoading = YES;
     self.errorMessage = nil;
+    self.lastErrorWasAuthRequired = NO;
     if (!self.refreshControl.isRefreshing) {
         [self.spinner startAnimating];
     }
     [self updateEmptyOrErrorState];
 
+    NSString *user = self.authUsername;
+    NSString *pass = self.authPassword;
+    if (user.length == 0 && pass.length == 0) {
+        K93OPDSCatalog *matched = [[K93OPDSClient sharedClient] catalogMatchingURL:urlString];
+        user = matched.username;
+        pass = matched.password;
+        if (user.length > 0 || pass.length > 0) {
+            self.authUsername = user;
+            self.authPassword = pass;
+        }
+    }
+
     __weak typeof(self) weakSelf = self;
     [[K93OPDSClient sharedClient] fetchFeedAtURL:urlString
+                                        username:user
+                                        password:pass
                                       completion:^(K93OPDSFeed * _Nullable feed, NSError * _Nullable error) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) return;
@@ -382,42 +423,170 @@ static NSString *k93_opds_formatBytes(int64_t bytes) {
         [strongSelf.refreshControl endRefreshing];
         if (error || !feed) {
             strongSelf.errorMessage = error.localizedDescription ?: @"Unable to connect to OPDS catalog.";
+            strongSelf.lastErrorWasAuthRequired = (error.code == 401);
             strongSelf.feed = nil;
-        } else {
-            strongSelf.errorMessage = nil;
-            strongSelf.feed = feed;
-            if (feed.title.length > 0) {
-                strongSelf.title = feed.title;
+            [strongSelf updateEmptyOrErrorState];
+            [strongSelf.tableView reloadData];
+            if (error.code == 401) {
+                [strongSelf promptFeedLogin];
             }
+            return;
+        }
+        strongSelf.errorMessage = nil;
+        strongSelf.lastErrorWasAuthRequired = NO;
+        strongSelf.feed = feed;
+        if (feed.title.length > 0) {
+            strongSelf.title = feed.title;
         }
         [strongSelf updateEmptyOrErrorState];
         [strongSelf.tableView reloadData];
     }];
 }
 
-- (void)promptAddCatalog {
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Add OPDS Catalog"
-                                                                   message:@"Enter a name and OPDS 1.2 Atom feed URL (HTTP or HTTPS)."
+#pragma mark - Add / Edit Catalog & Basic Auth Prompts
+
+- (void)promptAddCatalogMenu {
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"Add OPDS Catalog"
+                                                                   message:@"Choose a preset or enter a custom OPDS 1.2 feed URL."
+                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak typeof(self) weakSelf = self;
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Custom OPDS Catalog..."
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+        (void)action;
+        [weakSelf promptEditCatalogAtIndex:NSNotFound presetName:nil presetURL:nil requiresAuth:NO];
+    }]];
+
+    for (K93OPDSCatalog *preset in [K93OPDSClient optionalPresetCatalogs]) {
+        [sheet addAction:[UIAlertAction actionWithTitle:preset.name
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *action) {
+            (void)action;
+            [weakSelf promptEditCatalogAtIndex:NSNotFound
+                                    presetName:preset.name
+                                     presetURL:preset.urlString
+                                  requiresAuth:preset.requiresAuth];
+        }]];
+    }
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Restore Verified Free Defaults"
+                                              style:UIAlertActionStyleDestructive
+                                            handler:^(UIAlertAction *action) {
+        (void)action;
+        [[K93OPDSClient sharedClient] resetDefaultCatalogs];
+        [weakSelf reloadCatalogs];
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel"
+                                              style:UIAlertActionStyleCancel
+                                            handler:nil]];
+
+    UIPopoverPresentationController *pop = sheet.popoverPresentationController;
+    if (pop) {
+        pop.barButtonItem = self.navigationItem.rightBarButtonItem;
+    }
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)promptEditCatalogAtIndex:(NSUInteger)index
+                      presetName:(nullable NSString *)presetName
+                       presetURL:(nullable NSString *)presetURL
+                    requiresAuth:(BOOL)requiresAuth {
+    BOOL isEdit = (index != NSNotFound && index < self.catalogs.count);
+    K93OPDSCatalog *existing = isEdit ? self.catalogs[index] : nil;
+
+    NSString *title = isEdit ? @"Edit OPDS Catalog" : (presetName.length > 0 ? presetName : @"Add OPDS Catalog");
+    NSString *msg = requiresAuth
+        ? @"This catalog requires HTTP Basic Auth credentials (for example, your Patrons email and password)."
+        : @"Enter catalog name, OPDS 1.2 URL, and optional HTTP Basic Auth credentials.";
+
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
+                                                                   message:msg
                                                             preferredStyle:UIAlertControllerStyleAlert];
     [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
         tf.placeholder = @"Catalog Name (e.g. Calibre-Web)";
+        tf.text = isEdit ? existing.name : (presetName ?: @"");
     }];
     [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-        tf.placeholder = @"http://192.168.1.10:8083/opds";
+        tf.placeholder = @"https://example.org/opds";
+        tf.text = isEdit ? existing.urlString : (presetURL ?: @"");
         tf.keyboardType = UIKeyboardTypeURL;
+        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        tf.autocorrectionType = UITextAutocorrectionTypeNo;
+    }];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = requiresAuth ? @"Username or Email (required)" : @"Username (optional)";
+        tf.text = isEdit ? (existing.username ?: @"") : @"";
+        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        tf.autocorrectionType = UITextAutocorrectionTypeNo;
+    }];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = requiresAuth ? @"Password (optional if email-only)" : @"Password (optional)";
+        tf.text = isEdit ? (existing.password ?: @"") : @"";
+        tf.secureTextEntry = YES;
         tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
         tf.autocorrectionType = UITextAutocorrectionTypeNo;
     }];
 
     [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
     __weak typeof(self) weakSelf = self;
-    [alert addAction:[UIAlertAction actionWithTitle:@"Add" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+    [alert addAction:[UIAlertAction actionWithTitle:(isEdit ? @"Save" : @"Add")
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
         (void)action;
         NSString *name = [alert.textFields[0].text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
         NSString *url = [alert.textFields[1].text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        if (url.length > 0) {
-            [[K93OPDSClient sharedClient] addCatalogWithName:name urlString:url];
-            [weakSelf reloadCatalogs];
+        NSString *user = [alert.textFields[2].text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        NSString *pass = alert.textFields[3].text ?: @"";
+        if (url.length == 0) return;
+        if (isEdit) {
+            [[K93OPDSClient sharedClient] updateCatalogAtIndex:index
+                                                          name:name
+                                                     urlString:url
+                                                      username:user
+                                                      password:pass];
+        } else {
+            [[K93OPDSClient sharedClient] addCatalogWithName:name
+                                                   urlString:url
+                                                    username:user
+                                                    password:pass];
+        }
+        [weakSelf reloadCatalogs];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)promptFeedLogin {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"OPDS Login"
+                                                                   message:[NSString stringWithFormat:@"Enter HTTP Basic Auth credentials for %@.", self.title ?: @"this catalog"]
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"Username or Email";
+        tf.text = self.authUsername ?: @"";
+        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        tf.autocorrectionType = UITextAutocorrectionTypeNo;
+    }];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"Password";
+        tf.text = self.authPassword ?: @"";
+        tf.secureTextEntry = YES;
+        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        tf.autocorrectionType = UITextAutocorrectionTypeNo;
+    }];
+
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"Sign In" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        (void)action;
+        NSString *user = [alert.textFields[0].text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        NSString *pass = alert.textFields[1].text ?: @"";
+        weakSelf.authUsername = user.length > 0 ? user : nil;
+        weakSelf.authPassword = pass.length > 0 ? pass : nil;
+        if (weakSelf.feedURLString.length > 0) {
+            [[K93OPDSClient sharedClient] updateCredentialsForURL:weakSelf.feedURLString
+                                                         username:weakSelf.authUsername
+                                                         password:weakSelf.authPassword];
+            [weakSelf loadFeed:weakSelf.feedURLString];
         }
     }]];
     [self presentViewController:alert animated:YES completion:nil];
@@ -451,13 +620,20 @@ static NSString *k93_opds_formatBytes(int64_t bytes) {
     if (self.isRootCatalogList) {
         K93OPDSCatalog *cat = self.catalogs[(NSUInteger)indexPath.row];
         cell.titleLabel.text = cat.name;
-        cell.subtitleLabel.text = cat.urlString;
-        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        if (cat.hasCredentials) {
+            cell.subtitleLabel.text = [NSString stringWithFormat:@"%@ (Auth: %@)",
+                                       cat.urlString, cat.username.length > 0 ? cat.username : @"set"];
+        } else if (cat.requiresAuth) {
+            cell.subtitleLabel.text = [NSString stringWithFormat:@"%@ (Login required)", cat.urlString];
+        } else {
+            cell.subtitleLabel.text = cat.urlString;
+        }
+        cell.accessoryType = UITableViewCellAccessoryDetailDisclosureButton;
         return cell;
     }
 
     if ((NSUInteger)indexPath.row >= self.feed.entries.count) {
-        cell.titleLabel.text = @"Next Page →";
+        cell.titleLabel.text = @"Next Page >";
         cell.titleLabel.textColor = theme.accentColor;
         cell.subtitleLabel.text = self.feed.nextPageURL;
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
@@ -499,6 +675,17 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
 
 #pragma mark - UITableViewDelegate
 
+- (void)tableView:(UITableView *)tableView accessoryButtonTappedForRowWithIndexPath:(NSIndexPath *)indexPath {
+    (void)tableView;
+    if (self.isRootCatalogList && (NSUInteger)indexPath.row < self.catalogs.count) {
+        K93OPDSCatalog *cat = self.catalogs[(NSUInteger)indexPath.row];
+        [self promptEditCatalogAtIndex:(NSUInteger)indexPath.row
+                            presetName:cat.name
+                             presetURL:cat.urlString
+                          requiresAuth:cat.requiresAuth];
+    }
+}
+
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
 
@@ -506,6 +693,8 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
         K93OPDSCatalog *cat = self.catalogs[(NSUInteger)indexPath.row];
         K93OPDSViewController *vc = [[K93OPDSViewController alloc] initWithFeedURL:cat.urlString
                                                                              title:cat.name
+                                                                          username:cat.username
+                                                                          password:cat.password
                                                                          themeMode:self.themeMode];
         [self.navigationController pushViewController:vc animated:YES];
         return;
@@ -517,6 +706,8 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
         if (self.feed.nextPageURL.length > 0) {
             K93OPDSViewController *vc = [[K93OPDSViewController alloc] initWithFeedURL:self.feed.nextPageURL
                                                                                  title:self.title
+                                                                              username:self.authUsername
+                                                                              password:self.authPassword
                                                                              themeMode:self.themeMode];
             [self.navigationController pushViewController:vc animated:YES];
         }
@@ -533,6 +724,8 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
     if (nav) {
         K93OPDSViewController *vc = [[K93OPDSViewController alloc] initWithFeedURL:nav.href
                                                                              title:entry.title
+                                                                          username:self.authUsername
+                                                                          password:self.authPassword
                                                                          themeMode:self.themeMode];
         [self.navigationController pushViewController:vc animated:YES];
     }
@@ -540,7 +733,7 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
 
 - (void)showDownloadBannerForTitle:(NSString *)title {
     self.downloadTitleLabel.text = [NSString stringWithFormat:@"Downloading %@", title ?: @"Book"];
-    self.downloadDetailLabel.text = @"Starting…";
+    self.downloadDetailLabel.text = @"Starting...";
     self.downloadProgressView.progress = 0.0f;
     self.tableView.tableHeaderView = self.downloadBanner;
     [self layoutDownloadBanner];
@@ -566,6 +759,8 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
     __weak typeof(self) weakSelf = self;
     [[K93OPDSClient sharedClient] downloadEntry:entry
                                            link:link
+                                       username:self.authUsername
+                                       password:self.authPassword
                                   intoDirectory:destDir
                                        progress:^(int64_t bytesReceived, int64_t expectedBytes) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
@@ -573,7 +768,7 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
         if (expectedBytes > 0) {
             float frac = (float)((double)bytesReceived / (double)expectedBytes);
             strongSelf.downloadProgressView.progress = MIN(1.0f, MAX(0.0f, frac));
-            strongSelf.downloadDetailLabel.text = [NSString stringWithFormat:@"%d%% · %@",
+            strongSelf.downloadDetailLabel.text = [NSString stringWithFormat:@"%d%% - %@",
                                                    (int)(frac * 100.0f), k93_opds_formatBytes(bytesReceived)];
         } else {
             strongSelf.downloadProgressView.progress = 0.35f;

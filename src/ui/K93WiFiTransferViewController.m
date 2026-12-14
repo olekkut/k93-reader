@@ -1,6 +1,7 @@
 #import "K93WiFiTransferViewController.h"
 #import "K93Theme.h"
 #import "K93LibraryManager.h"
+#import "K93ModuleRegistry.h"
 
 static NSString *k93_wifi_formatBytes(uint64_t bytes) {
     if (bytes < 1024ULL) {
@@ -25,8 +26,27 @@ static UIColor *k93_wifi_badgeColorForFormat(K93BookFormat format) {
         case K93BookFormatCBZ:  return [UIColor colorWithRed:0.56 green:0.28 blue:0.72 alpha:1.0];
         case K93BookFormatMD:   return [UIColor colorWithRed:0.18 green:0.56 blue:0.40 alpha:1.0];
         case K93BookFormatTXT:  return [UIColor colorWithRed:0.45 green:0.47 blue:0.50 alpha:1.0];
+        case K93BookFormatM4B:
+        case K93BookFormatMP3:  return [UIColor colorWithRed:0.13 green:0.29 blue:0.39 alpha:1.0];
         default:                return [UIColor grayColor];
     }
+}
+
+static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
+    switch (mode) {
+        case K93ServerModeOff:
+            return @"Server is stopped. Zero open sockets and zero background network overhead.";
+        case K93ServerModeReadOnly:
+            return @"Read-Only: allows Overview, library downloads, bookmark exports, and backup downloads. Rejects all uploads, edits, deletes, and settings changes (HTTP 403).";
+        case K93ServerModeSimpleUpload:
+            return @"Simple Upload: exposes only drag-and-drop book upload and file list. Blocks Overview, Delete, Edit, Backups, OPDS, Modules, and Settings (HTTP 403).";
+        case K93ServerModeFullControl:
+            if (pinEnabled) {
+                return @"Full Control with 4-digit PIN: full browser management over local LAN. Requires PIN cookie or X-K93-Pin header (HTTP 401 if missing) with zero TLS CPU overhead.";
+            }
+            return @"Full Control: full browser management over your local Wi-Fi network (Library, Bookmarks, OPDS, Sync, Modules, Settings, Backups). Enable 4-digit PIN below on shared networks.";
+    }
+    return @"";
 }
 
 @interface K93WiFiUploadRowCell : UITableViewCell
@@ -52,7 +72,7 @@ static UIColor *k93_wifi_badgeColorForFormat(K93BookFormat format) {
         [self.contentView addSubview:_formatPill];
 
         _nameLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-        _nameLabel.font = [UIFont systemFontOfSize:14.0];
+        _nameLabel.font = [UIFont systemFontOfSize:13.5];
         _nameLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
         [self.contentView addSubview:_nameLabel];
     }
@@ -63,23 +83,35 @@ static UIColor *k93_wifi_badgeColorForFormat(K93BookFormat format) {
     [super layoutSubviews];
     CGFloat w = CGRectGetWidth(self.contentView.bounds);
     CGFloat h = CGRectGetHeight(self.contentView.bounds);
-    self.formatPill.frame = CGRectMake(12.0, floor((h - 20.0) * 0.5), 46.0, 20.0);
-    self.nameLabel.frame = CGRectMake(68.0, 0.0, MAX(40.0, w - 80.0), h);
+    self.formatPill.frame = CGRectMake(12.0, floor((h - 20.0) * 0.5), 48.0, 20.0);
+    self.nameLabel.frame = CGRectMake(70.0, 0.0, MAX(40.0, w - 82.0), h);
 }
 
 @end
 
-@interface K93WiFiTransferViewController () <UITableViewDataSource, UITableViewDelegate>
+@interface K93WiFiTransferViewController () <UITableViewDataSource, UITableViewDelegate, UITextFieldDelegate>
 
 @property (nonatomic, strong, readwrite, nullable) K93WiFiServer *wifiServer;
 @property (nonatomic, copy) NSString *rootDirectory;
-@property (nonatomic, assign) BOOL ownsServerCallback;
 @property (nonatomic, strong) NSArray<NSString *> *recentFilenames;
 @property (nonatomic, assign) BOOL copiedFeedbackActive;
 
-@property (nonatomic, strong) UIView *statusPill;
-@property (nonatomic, strong) UIView *statusDot;
+@property (nonatomic, strong) UIScrollView *scrollView;
+@property (nonatomic, strong) UIView *statusBadge;
 @property (nonatomic, strong) UILabel *statusLabel;
+
+@property (nonatomic, strong) UIView *modeCard;
+@property (nonatomic, strong) UILabel *modeHeaderLabel;
+@property (nonatomic, strong) UISegmentedControl *modeSegment;
+@property (nonatomic, strong) UILabel *modeSecurityLabel;
+
+@property (nonatomic, strong) UIView *pinCard;
+@property (nonatomic, strong) UILabel *pinTitleLabel;
+@property (nonatomic, strong) UISwitch *pinSwitch;
+@property (nonatomic, strong) UILabel *pinFieldCaption;
+@property (nonatomic, strong) UITextField *pinTextField;
+@property (nonatomic, strong) UIButton *pinRandomButton;
+@property (nonatomic, strong) UILabel *pinHintLabel;
 
 @property (nonatomic, strong) UIView *urlCard;
 @property (nonatomic, strong) UILabel *urlCaptionLabel;
@@ -100,9 +132,6 @@ static UIColor *k93_wifi_badgeColorForFormat(K93BookFormat format) {
 @property (nonatomic, strong) UITableView *uploadsTableView;
 @property (nonatomic, strong) UILabel *uploadsEmptyLabel;
 
-@property (nonatomic, strong) UIButton *toggleServerButton;
-@property (nonatomic, strong) UIButton *closeButton;
-
 @end
 
 @implementation K93WiFiTransferViewController
@@ -115,7 +144,7 @@ static UIColor *k93_wifi_badgeColorForFormat(K93BookFormat format) {
     vc.delegate = delegate;
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
     nav.modalPresentationStyle = UIModalPresentationFormSheet;
-    nav.preferredContentSize = CGSizeMake(520.0, 560.0);
+    nav.preferredContentSize = CGSizeMake(540.0, 620.0);
     return nav;
 }
 
@@ -128,8 +157,8 @@ static UIColor *k93_wifi_badgeColorForFormat(K93BookFormat format) {
         _preferredPort = (server && server.boundPort > 0) ? server.boundPort : 8080;
         _themeMode = themeMode;
         _recentFilenames = server ? [server recentUploadedFilenames] : @[];
-        self.title = @"Wi-Fi Transfer";
-        self.preferredContentSize = CGSizeMake(520.0, 560.0);
+        self.title = @"Control Center";
+        self.preferredContentSize = CGSizeMake(540.0, 620.0);
     }
     return self;
 }
@@ -142,8 +171,8 @@ static UIColor *k93_wifi_badgeColorForFormat(K93BookFormat format) {
         _preferredPort = 8080;
         _themeMode = themeMode;
         _recentFilenames = @[];
-        self.title = @"Wi-Fi Transfer";
-        self.preferredContentSize = CGSizeMake(520.0, 560.0);
+        self.title = @"Control Center";
+        self.preferredContentSize = CGSizeMake(540.0, 620.0);
     }
     return self;
 }
@@ -163,12 +192,7 @@ static UIColor *k93_wifi_badgeColorForFormat(K93BookFormat format) {
     [self buildSubviews];
     [self registerNotifications];
     [self applyTheme];
-
-    if (!self.wifiServer || !self.wifiServer.isRunning) {
-        [self startServerIfNeeded];
-    } else {
-        [self refreshUIState];
-    }
+    [self syncInitialServerState];
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -177,31 +201,93 @@ static UIColor *k93_wifi_badgeColorForFormat(K93BookFormat format) {
     [self refreshUIState];
 }
 
-- (void)viewWillDisappear:(BOOL)animated {
-    [super viewWillDisappear:animated];
-    [self.statusDot.layer removeAllAnimations];
-}
-
 - (void)buildSubviews {
-    /* Status pill */
-    self.statusPill = [[UIView alloc] initWithFrame:CGRectZero];
-    self.statusPill.layer.cornerRadius = 15.0;
-    self.statusPill.layer.borderWidth = 0.75;
-    [self.view addSubview:self.statusPill];
+    self.scrollView = [[UIScrollView alloc] initWithFrame:CGRectZero];
+    self.scrollView.alwaysBounceVertical = YES;
+    self.scrollView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
+    [self.view addSubview:self.scrollView];
 
-    self.statusDot = [[UIView alloc] initWithFrame:CGRectZero];
-    self.statusDot.layer.cornerRadius = 5.0;
-    [self.statusPill addSubview:self.statusDot];
+    /* Status badge (crisp bordered label, zero status dots) */
+    self.statusBadge = [[UIView alloc] initWithFrame:CGRectZero];
+    self.statusBadge.layer.cornerRadius = 8.0;
+    self.statusBadge.layer.borderWidth = 1.0;
+    [self.scrollView addSubview:self.statusBadge];
 
     self.statusLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-    self.statusLabel.font = [UIFont boldSystemFontOfSize:13.0];
-    [self.statusPill addSubview:self.statusLabel];
+    self.statusLabel.font = [UIFont boldSystemFontOfSize:12.5];
+    self.statusLabel.textAlignment = NSTextAlignmentCenter;
+    [self.statusBadge addSubview:self.statusLabel];
+
+    /* Server Mode Card */
+    self.modeCard = [[UIView alloc] initWithFrame:CGRectZero];
+    self.modeCard.layer.cornerRadius = 10.0;
+    self.modeCard.layer.borderWidth = 0.75;
+    [self.scrollView addSubview:self.modeCard];
+
+    self.modeHeaderLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.modeHeaderLabel.text = @"SERVER ACCESS MODE";
+    self.modeHeaderLabel.font = [UIFont boldSystemFontOfSize:10.5];
+    [self.modeCard addSubview:self.modeHeaderLabel];
+
+    self.modeSegment = [[UISegmentedControl alloc] initWithItems:@[@"Off", @"Read-Only", @"Simple", @"Full"]];
+    [self.modeSegment addTarget:self action:@selector(modeSegmentChanged:) forControlEvents:UIControlEventValueChanged];
+    [self.modeCard addSubview:self.modeSegment];
+
+    self.modeSecurityLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.modeSecurityLabel.font = [UIFont systemFontOfSize:12.0];
+    self.modeSecurityLabel.numberOfLines = 0;
+    [self.modeCard addSubview:self.modeSecurityLabel];
+
+    /* 4-Digit PIN Card */
+    self.pinCard = [[UIView alloc] initWithFrame:CGRectZero];
+    self.pinCard.layer.cornerRadius = 10.0;
+    self.pinCard.layer.borderWidth = 0.75;
+    [self.scrollView addSubview:self.pinCard];
+
+    self.pinTitleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.pinTitleLabel.text = @"Require 4-Digit PIN (Full Control)";
+    self.pinTitleLabel.font = [UIFont boldSystemFontOfSize:13.5];
+    [self.pinCard addSubview:self.pinTitleLabel];
+
+    self.pinSwitch = [[UISwitch alloc] initWithFrame:CGRectZero];
+    [self.pinSwitch addTarget:self action:@selector(pinSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+    [self.pinCard addSubview:self.pinSwitch];
+
+    self.pinFieldCaption = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.pinFieldCaption.text = @"PIN CODE";
+    self.pinFieldCaption.font = [UIFont boldSystemFontOfSize:10.5];
+    [self.pinCard addSubview:self.pinFieldCaption];
+
+    self.pinTextField = [[UITextField alloc] initWithFrame:CGRectZero];
+    self.pinTextField.font = [UIFont fontWithName:@"Menlo-Bold" size:18.0] ?: [UIFont boldSystemFontOfSize:18.0];
+    self.pinTextField.textAlignment = NSTextAlignmentCenter;
+    self.pinTextField.keyboardType = UIKeyboardTypeNumberPad;
+    self.pinTextField.placeholder = @"4 digits";
+    self.pinTextField.layer.cornerRadius = 7.0;
+    self.pinTextField.layer.borderWidth = 0.75;
+    self.pinTextField.delegate = self;
+    [self.pinTextField addTarget:self action:@selector(pinTextChanged:) forControlEvents:UIControlEventEditingChanged];
+    [self.pinCard addSubview:self.pinTextField];
+
+    self.pinRandomButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.pinRandomButton setTitle:@"New PIN" forState:UIControlStateNormal];
+    self.pinRandomButton.titleLabel.font = [UIFont boldSystemFontOfSize:13.0];
+    self.pinRandomButton.layer.cornerRadius = 7.0;
+    self.pinRandomButton.layer.borderWidth = 0.75;
+    [self.pinRandomButton addTarget:self action:@selector(generatePinTapped) forControlEvents:UIControlEventTouchUpInside];
+    [self.pinCard addSubview:self.pinRandomButton];
+
+    self.pinHintLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.pinHintLabel.text = @"Lightweight cookie and X-K93-Pin check. Zero TLS CPU overhead on iPad 2.";
+    self.pinHintLabel.font = [UIFont systemFontOfSize:11.5];
+    self.pinHintLabel.numberOfLines = 2;
+    [self.pinCard addSubview:self.pinHintLabel];
 
     /* URL Card */
     self.urlCard = [[UIView alloc] initWithFrame:CGRectZero];
-    self.urlCard.layer.cornerRadius = 12.0;
+    self.urlCard.layer.cornerRadius = 10.0;
     self.urlCard.layer.borderWidth = 0.75;
-    [self.view addSubview:self.urlCard];
+    [self.scrollView addSubview:self.urlCard];
 
     self.urlCaptionLabel = [[UILabel alloc] initWithFrame:CGRectZero];
     self.urlCaptionLabel.text = @"OPEN IN ANY BROWSER ON YOUR WI-FI NETWORK";
@@ -210,7 +296,7 @@ static UIColor *k93_wifi_badgeColorForFormat(K93BookFormat format) {
     [self.urlCard addSubview:self.urlCaptionLabel];
 
     self.urlValueLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-    self.urlValueLabel.font = [UIFont fontWithName:@"Menlo-Bold" size:21.0] ?: [UIFont boldSystemFontOfSize:21.0];
+    self.urlValueLabel.font = [UIFont fontWithName:@"Menlo-Bold" size:20.0] ?: [UIFont boldSystemFontOfSize:20.0];
     self.urlValueLabel.textAlignment = NSTextAlignmentCenter;
     self.urlValueLabel.adjustsFontSizeToFitWidth = YES;
     self.urlValueLabel.minimumScaleFactor = 0.65;
@@ -224,7 +310,7 @@ static UIColor *k93_wifi_badgeColorForFormat(K93BookFormat format) {
 
     self.urlCopyButton = [UIButton buttonWithType:UIButtonTypeSystem];
     [self.urlCopyButton setTitle:@"Copy URL" forState:UIControlStateNormal];
-    self.urlCopyButton.titleLabel.font = [UIFont boldSystemFontOfSize:14.0];
+    self.urlCopyButton.titleLabel.font = [UIFont boldSystemFontOfSize:13.5];
     self.urlCopyButton.layer.cornerRadius = 8.0;
     [self.urlCopyButton addTarget:self action:@selector(copyURLTapped) forControlEvents:UIControlEventTouchUpInside];
     [self.urlCard addSubview:self.urlCopyButton];
@@ -233,15 +319,15 @@ static UIColor *k93_wifi_badgeColorForFormat(K93BookFormat format) {
     self.countStatCard = [[UIView alloc] initWithFrame:CGRectZero];
     self.countStatCard.layer.cornerRadius = 10.0;
     self.countStatCard.layer.borderWidth = 0.75;
-    [self.view addSubview:self.countStatCard];
+    [self.scrollView addSubview:self.countStatCard];
 
     self.countStatValue = [[UILabel alloc] initWithFrame:CGRectZero];
-    self.countStatValue.font = [UIFont boldSystemFontOfSize:22.0];
+    self.countStatValue.font = [UIFont boldSystemFontOfSize:20.0];
     self.countStatValue.textAlignment = NSTextAlignmentCenter;
     [self.countStatCard addSubview:self.countStatValue];
 
     self.countStatTitle = [[UILabel alloc] initWithFrame:CGRectZero];
-    self.countStatTitle.text = @"Uploaded Books";
+    self.countStatTitle.text = @"Session Uploads";
     self.countStatTitle.font = [UIFont systemFontOfSize:11.5];
     self.countStatTitle.textAlignment = NSTextAlignmentCenter;
     [self.countStatCard addSubview:self.countStatTitle];
@@ -249,10 +335,10 @@ static UIColor *k93_wifi_badgeColorForFormat(K93BookFormat format) {
     self.bytesStatCard = [[UIView alloc] initWithFrame:CGRectZero];
     self.bytesStatCard.layer.cornerRadius = 10.0;
     self.bytesStatCard.layer.borderWidth = 0.75;
-    [self.view addSubview:self.bytesStatCard];
+    [self.scrollView addSubview:self.bytesStatCard];
 
     self.bytesStatValue = [[UILabel alloc] initWithFrame:CGRectZero];
-    self.bytesStatValue.font = [UIFont boldSystemFontOfSize:22.0];
+    self.bytesStatValue.font = [UIFont boldSystemFontOfSize:20.0];
     self.bytesStatValue.textAlignment = NSTextAlignmentCenter;
     self.bytesStatValue.adjustsFontSizeToFitWidth = YES;
     self.bytesStatValue.minimumScaleFactor = 0.7;
@@ -266,10 +352,10 @@ static UIColor *k93_wifi_badgeColorForFormat(K93BookFormat format) {
 
     /* Recent uploads card */
     self.uploadsCard = [[UIView alloc] initWithFrame:CGRectZero];
-    self.uploadsCard.layer.cornerRadius = 12.0;
+    self.uploadsCard.layer.cornerRadius = 10.0;
     self.uploadsCard.layer.borderWidth = 0.75;
     self.uploadsCard.clipsToBounds = YES;
-    [self.view addSubview:self.uploadsCard];
+    [self.scrollView addSubview:self.uploadsCard];
 
     self.uploadsHeaderLabel = [[UILabel alloc] initWithFrame:CGRectZero];
     self.uploadsHeaderLabel.text = @"RECENT UPLOADS";
@@ -280,33 +366,17 @@ static UIColor *k93_wifi_badgeColorForFormat(K93BookFormat format) {
     self.uploadsTableView.backgroundColor = [UIColor clearColor];
     self.uploadsTableView.dataSource = self;
     self.uploadsTableView.delegate = self;
-    self.uploadsTableView.rowHeight = 40.0;
+    self.uploadsTableView.rowHeight = 38.0;
     self.uploadsTableView.tableFooterView = [[UIView alloc] initWithFrame:CGRectZero];
     [self.uploadsTableView registerClass:[K93WiFiUploadRowCell class] forCellReuseIdentifier:@"UploadRow"];
     [self.uploadsCard addSubview:self.uploadsTableView];
 
     self.uploadsEmptyLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-    self.uploadsEmptyLabel.text = @"Waiting for incoming books…\nDrop files in your browser to see them appear live here.";
-    self.uploadsEmptyLabel.font = [UIFont systemFontOfSize:13.0];
+    self.uploadsEmptyLabel.text = @"No files uploaded in this session yet.";
+    self.uploadsEmptyLabel.font = [UIFont systemFontOfSize:12.5];
     self.uploadsEmptyLabel.textAlignment = NSTextAlignmentCenter;
     self.uploadsEmptyLabel.numberOfLines = 0;
     [self.uploadsCard addSubview:self.uploadsEmptyLabel];
-
-    /* Bottom controls */
-    self.toggleServerButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    self.toggleServerButton.titleLabel.font = [UIFont boldSystemFontOfSize:15.0];
-    self.toggleServerButton.layer.cornerRadius = 10.0;
-    self.toggleServerButton.layer.borderWidth = 1.0;
-    [self.toggleServerButton addTarget:self action:@selector(toggleServerTapped) forControlEvents:UIControlEventTouchUpInside];
-    [self.view addSubview:self.toggleServerButton];
-
-    self.closeButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    [self.closeButton setTitle:@"Close" forState:UIControlStateNormal];
-    self.closeButton.titleLabel.font = [UIFont boldSystemFontOfSize:15.0];
-    self.closeButton.layer.cornerRadius = 10.0;
-    self.closeButton.layer.borderWidth = 0.75;
-    [self.closeButton addTarget:self action:@selector(closeTapped) forControlEvents:UIControlEventTouchUpInside];
-    [self.view addSubview:self.closeButton];
 }
 
 - (void)viewDidLayoutSubviews {
@@ -314,59 +384,73 @@ static UIColor *k93_wifi_badgeColorForFormat(K93BookFormat format) {
 
     CGFloat w = CGRectGetWidth(self.view.bounds);
     CGFloat h = CGRectGetHeight(self.view.bounds);
-    CGFloat topY = self.topLayoutGuide.length + 14.0;
-    CGFloat pad = 18.0;
+    self.scrollView.frame = CGRectMake(0.0, 0.0, w, h);
+
+    CGFloat pad = 16.0;
     CGFloat contentW = MAX(240.0, w - pad * 2.0);
+    CGFloat y = 14.0;
 
-    /* Status pill */
-    CGSize pillTextSz = [self.statusLabel sizeThatFits:CGSizeMake(contentW - 40.0, 30.0)];
-    CGFloat pillW = MIN(contentW, pillTextSz.width + 42.0);
-    self.statusPill.frame = CGRectMake(floor((w - pillW) * 0.5), topY, pillW, 30.0);
-    self.statusDot.frame = CGRectMake(12.0, 10.0, 10.0, 10.0);
-    self.statusLabel.frame = CGRectMake(28.0, 0.0, pillW - 40.0, 30.0);
+    /* Status badge */
+    CGSize badgeSz = [self.statusLabel sizeThatFits:CGSizeMake(contentW - 24.0, 28.0)];
+    CGFloat badgeW = MIN(contentW, MAX(180.0, badgeSz.width + 28.0));
+    self.statusBadge.frame = CGRectMake(floor((w - badgeW) * 0.5), y, badgeW, 30.0);
+    self.statusLabel.frame = CGRectInset(self.statusBadge.bounds, 10.0, 0.0);
+    y = CGRectGetMaxY(self.statusBadge.frame) + 12.0;
 
-    CGFloat y = CGRectGetMaxY(self.statusPill.frame) + 14.0;
+    /* Mode card */
+    CGSize noteSz = [self.modeSecurityLabel sizeThatFits:CGSizeMake(contentW - 28.0, 120.0)];
+    CGFloat modeCardH = 74.0 + noteSz.height + 12.0;
+    self.modeCard.frame = CGRectMake(pad, y, contentW, modeCardH);
+    self.modeHeaderLabel.frame = CGRectMake(14.0, 10.0, contentW - 28.0, 15.0);
+    self.modeSegment.frame = CGRectMake(14.0, 31.0, contentW - 28.0, 32.0);
+    self.modeSecurityLabel.frame = CGRectMake(14.0, 71.0, contentW - 28.0, noteSz.height + 2.0);
+    y = CGRectGetMaxY(self.modeCard.frame) + 12.0;
 
-    /* URL Card */
-    CGFloat urlCardH = 148.0;
+    /* PIN card */
+    CGFloat pinCardH = 122.0;
+    self.pinCard.frame = CGRectMake(pad, y, contentW, pinCardH);
+    CGSize swSz = self.pinSwitch.bounds.size;
+    self.pinSwitch.frame = CGRectMake(contentW - 14.0 - swSz.width, 10.0, swSz.width, swSz.height);
+    self.pinTitleLabel.frame = CGRectMake(14.0, 14.0, contentW - 36.0 - swSz.width, 22.0);
+    self.pinFieldCaption.frame = CGRectMake(14.0, 50.0, 76.0, 34.0);
+    self.pinTextField.frame = CGRectMake(94.0, 50.0, 126.0, 34.0);
+    self.pinRandomButton.frame = CGRectMake(230.0, 50.0, 94.0, 34.0);
+    self.pinHintLabel.frame = CGRectMake(14.0, 90.0, contentW - 28.0, 26.0);
+    y = CGRectGetMaxY(self.pinCard.frame) + 12.0;
+
+    /* URL card */
+    CGFloat urlCardH = 136.0;
     self.urlCard.frame = CGRectMake(pad, y, contentW, urlCardH);
-    self.urlCaptionLabel.frame = CGRectMake(14.0, 12.0, contentW - 28.0, 16.0);
-    self.urlValueLabel.frame = CGRectMake(14.0, 32.0, contentW - 28.0, 32.0);
-    self.urlHintLabel.frame = CGRectMake(16.0, 66.0, contentW - 32.0, 32.0);
-    CGFloat copyW = MIN(170.0, contentW - 40.0);
-    self.urlCopyButton.frame = CGRectMake(floor((contentW - copyW) * 0.5), 104.0, copyW, 32.0);
-
+    self.urlCaptionLabel.frame = CGRectMake(14.0, 10.0, contentW - 28.0, 15.0);
+    self.urlValueLabel.frame = CGRectMake(14.0, 29.0, contentW - 28.0, 28.0);
+    self.urlHintLabel.frame = CGRectMake(14.0, 60.0, contentW - 28.0, 30.0);
+    CGFloat copyW = MIN(164.0, contentW - 40.0);
+    self.urlCopyButton.frame = CGRectMake(floor((contentW - copyW) * 0.5), 96.0, copyW, 30.0);
     y = CGRectGetMaxY(self.urlCard.frame) + 12.0;
 
-    /* Stats Row */
+    /* Stats row */
     CGFloat gap = 12.0;
     CGFloat statW = floor((contentW - gap) * 0.5);
-    CGFloat statH = 62.0;
+    CGFloat statH = 58.0;
     self.countStatCard.frame = CGRectMake(pad, y, statW, statH);
-    self.countStatValue.frame = CGRectMake(8.0, 8.0, statW - 16.0, 28.0);
-    self.countStatTitle.frame = CGRectMake(8.0, 37.0, statW - 16.0, 16.0);
+    self.countStatValue.frame = CGRectMake(8.0, 7.0, statW - 16.0, 26.0);
+    self.countStatTitle.frame = CGRectMake(8.0, 34.0, statW - 16.0, 16.0);
 
     self.bytesStatCard.frame = CGRectMake(pad + statW + gap, y, contentW - statW - gap, statH);
     CGFloat bw = CGRectGetWidth(self.bytesStatCard.bounds);
-    self.bytesStatValue.frame = CGRectMake(8.0, 8.0, bw - 16.0, 28.0);
-    self.bytesStatTitle.frame = CGRectMake(8.0, 37.0, bw - 16.0, 16.0);
-
+    self.bytesStatValue.frame = CGRectMake(8.0, 7.0, bw - 16.0, 26.0);
+    self.bytesStatTitle.frame = CGRectMake(8.0, 34.0, bw - 16.0, 16.0);
     y = CGRectGetMaxY(self.countStatCard.frame) + 12.0;
 
-    /* Footer buttons */
-    CGFloat btnH = 44.0;
-    CGFloat footerY = h - btnH - 16.0;
-    CGFloat btnW = floor((contentW - gap) * 0.5);
-    self.toggleServerButton.frame = CGRectMake(pad, footerY, btnW, btnH);
-    self.closeButton.frame = CGRectMake(pad + btnW + gap, footerY, contentW - btnW - gap, btnH);
-
     /* Recent uploads card */
-    CGFloat uploadsH = MAX(92.0, footerY - y - 14.0);
+    CGFloat uploadsH = 148.0;
     self.uploadsCard.frame = CGRectMake(pad, y, contentW, uploadsH);
-    self.uploadsHeaderLabel.frame = CGRectMake(14.0, 10.0, contentW - 28.0, 16.0);
-    CGRect tableFrame = CGRectMake(0.0, 30.0, contentW, MAX(40.0, uploadsH - 30.0));
-    self.uploadsTableView.frame = tableFrame;
-    self.uploadsEmptyLabel.frame = CGRectInset(tableFrame, 20.0, 8.0);
+    self.uploadsHeaderLabel.frame = CGRectMake(14.0, 10.0, contentW - 28.0, 15.0);
+    CGRect tblFrame = CGRectMake(0.0, 28.0, contentW, uploadsH - 28.0);
+    self.uploadsTableView.frame = tblFrame;
+    self.uploadsEmptyLabel.frame = CGRectInset(tblFrame, 18.0, 8.0);
+
+    self.scrollView.contentSize = CGSizeMake(w, CGRectGetMaxY(self.uploadsCard.frame) + 20.0);
 }
 
 #pragma mark - Theme
@@ -381,6 +465,7 @@ static UIColor *k93_wifi_badgeColorForFormat(K93BookFormat format) {
 - (void)applyTheme {
     K93Theme *theme = [K93Theme themeForMode:self.themeMode];
     self.view.backgroundColor = theme.libraryBackgroundColor;
+    self.scrollView.backgroundColor = theme.libraryBackgroundColor;
 
     if (self.navigationController) {
         UINavigationBar *bar = self.navigationController.navigationBar;
@@ -390,13 +475,28 @@ static UIColor *k93_wifi_badgeColorForFormat(K93BookFormat format) {
         bar.titleTextAttributes = @{NSForegroundColorAttributeName: theme.textColor};
     }
 
-    NSArray<UIView *> *cards = @[self.statusPill, self.urlCard, self.countStatCard, self.bytesStatCard, self.uploadsCard];
+    NSArray<UIView *> *cards = @[self.statusBadge, self.modeCard, self.pinCard, self.urlCard,
+                                 self.countStatCard, self.bytesStatCard, self.uploadsCard];
     for (UIView *c in cards) {
         c.backgroundColor = theme.libraryCardColor;
         c.layer.borderColor = theme.borderColor.CGColor;
     }
 
-    self.statusLabel.textColor = theme.textColor;
+    self.modeHeaderLabel.textColor = theme.secondaryTextColor;
+    self.modeSegment.tintColor = theme.accentColor;
+    self.modeSecurityLabel.textColor = theme.secondaryTextColor;
+
+    self.pinTitleLabel.textColor = theme.textColor;
+    self.pinSwitch.onTintColor = theme.accentColor;
+    self.pinFieldCaption.textColor = theme.secondaryTextColor;
+    self.pinTextField.backgroundColor = theme.libraryBackgroundColor;
+    self.pinTextField.textColor = theme.textColor;
+    self.pinTextField.layer.borderColor = theme.borderColor.CGColor;
+    self.pinRandomButton.backgroundColor = theme.libraryBackgroundColor;
+    self.pinRandomButton.layer.borderColor = theme.borderColor.CGColor;
+    [self.pinRandomButton setTitleColor:theme.accentColor forState:UIControlStateNormal];
+    self.pinHintLabel.textColor = theme.secondaryTextColor;
+
     self.urlCaptionLabel.textColor = theme.secondaryTextColor;
     self.urlValueLabel.textColor = theme.accentColor;
     self.urlHintLabel.textColor = theme.secondaryTextColor;
@@ -415,29 +515,7 @@ static UIColor *k93_wifi_badgeColorForFormat(K93BookFormat format) {
     self.uploadsEmptyLabel.textColor = theme.secondaryTextColor;
     self.uploadsTableView.separatorColor = theme.borderColor;
 
-    self.closeButton.backgroundColor = theme.libraryCardColor;
-    self.closeButton.layer.borderColor = theme.borderColor.CGColor;
-    [self.closeButton setTitleColor:theme.textColor forState:UIControlStateNormal];
-
-    [self updateToggleButtonStyling];
     [self.uploadsTableView reloadData];
-}
-
-- (void)updateToggleButtonStyling {
-    K93Theme *theme = [K93Theme themeForMode:self.themeMode];
-    BOOL running = self.wifiServer.isRunning;
-    if (running) {
-        UIColor *danger = [UIColor colorWithRed:0.82 green:0.24 blue:0.21 alpha:1.0];
-        [self.toggleServerButton setTitle:@"Stop Server" forState:UIControlStateNormal];
-        [self.toggleServerButton setTitleColor:danger forState:UIControlStateNormal];
-        self.toggleServerButton.backgroundColor = [danger colorWithAlphaComponent:theme.isDark ? 0.16 : 0.08];
-        self.toggleServerButton.layer.borderColor = danger.CGColor;
-    } else {
-        [self.toggleServerButton setTitle:@"Start Server" forState:UIControlStateNormal];
-        [self.toggleServerButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-        self.toggleServerButton.backgroundColor = theme.accentColor;
-        self.toggleServerButton.layer.borderColor = theme.accentColor.CGColor;
-    }
 }
 
 #pragma mark - Server Lifecycle & Notifications
@@ -459,6 +537,10 @@ static UIColor *k93_wifi_badgeColorForFormat(K93BookFormat format) {
     [nc addObserver:self
            selector:@selector(handleThemeNotification:)
                name:K93ThemeDidChangeNotification
+             object:nil];
+    [nc addObserver:self
+           selector:@selector(handleModuleNotification:)
+               name:K93ModuleRegistryDidChangeNotification
              object:nil];
 }
 
@@ -492,70 +574,144 @@ static UIColor *k93_wifi_badgeColorForFormat(K93BookFormat format) {
     self.themeMode = [K93Theme savedGlobalThemeMode];
 }
 
-- (void)startServerIfNeeded {
-    if (!self.wifiServer) {
-        NSString *dir = self.rootDirectory.length > 0 ? self.rootDirectory : [K93LibraryManager sharedManager].rootDirectory;
-        self.wifiServer = [[K93WiFiServer alloc] initWithRootDirectory:dir];
-        self.ownsServerCallback = YES;
-        self.wifiServer.onBooksChanged = ^(NSString * _Nullable affectedPath) {
-            if (affectedPath.length > 0) {
-                [[K93LibraryManager sharedManager] refreshBookAtPath:affectedPath];
-            } else {
-                [[K93LibraryManager sharedManager] scanLibraryAsyncWithCompletion:nil];
-            }
-        };
+- (void)handleModuleNotification:(NSNotification *)note {
+    (void)note;
+    [self refreshUIState];
+}
+
+- (void)ensureServerInstance {
+    if (self.wifiServer) return;
+    NSString *dir = self.rootDirectory.length > 0 ? self.rootDirectory : [K93LibraryManager sharedManager].rootDirectory;
+    self.wifiServer = [[K93WiFiServer alloc] initWithRootDirectory:dir];
+    self.wifiServer.onBooksChanged = ^(NSString * _Nullable affectedPath) {
+        if (affectedPath.length > 0) {
+            [[K93LibraryManager sharedManager] refreshBookAtPath:affectedPath];
+        } else {
+            [[K93LibraryManager sharedManager] scanLibraryAsyncWithCompletion:nil];
+        }
+    };
+}
+
+- (void)syncInitialServerState {
+    BOOL moduleEnabled = [[K93ModuleRegistry sharedRegistry] isModuleEnabled:K93ModuleIdControlCenter];
+    BOOL pinOn = [K93WiFiServer savedPinEnabled];
+    NSString *pinCode = [K93WiFiServer savedPinCode];
+
+    if (self.wifiServer && self.wifiServer.isRunning) {
+        pinOn = self.wifiServer.pinEnabled;
+        pinCode = self.wifiServer.pinCode;
+    } else if (moduleEnabled) {
+        K93ServerMode savedMode = [K93WiFiServer savedServerMode];
+        if (savedMode != K93ServerModeOff) {
+            [self applyServerMode:savedMode persist:NO];
+        }
     }
 
-    if (!self.wifiServer.isRunning) {
-        NSError *err = nil;
-        uint16_t port = (self.preferredPort > 0) ? self.preferredPort : 8080;
-        if (![self.wifiServer startOnPort:port error:&err]) {
-            /* Fallback to ephemeral port if 8080 is busy */
-            NSError *ephemErr = nil;
-            if (![self.wifiServer startOnPort:0 error:&ephemErr]) {
-                UIAlertController *fail =
-                    [UIAlertController alertControllerWithTitle:@"Wi-Fi Server Error"
-                                                        message:err.localizedDescription ?: @"Unable to start local HTTP server."
-                                                 preferredStyle:UIAlertControllerStyleAlert];
-                [fail addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
-                [self presentViewController:fail animated:YES completion:nil];
-            }
+    self.pinSwitch.on = pinOn;
+    self.pinTextField.text = pinCode;
+    [self refreshUIState];
+}
+
+- (void)applyServerMode:(K93ServerMode)mode persist:(BOOL)persist {
+    if (mode != K93ServerModeOff &&
+        ![[K93ModuleRegistry sharedRegistry] isModuleEnabled:K93ModuleIdControlCenter]) {
+        UIAlertController *alert =
+            [UIAlertController alertControllerWithTitle:@"Control Center Disabled"
+                                                message:@"Enable the Control Center module in Modules & Extensions to start the server."
+                                         preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:alert animated:YES completion:nil];
+        [self refreshUIState];
+        return;
+    }
+
+    [self ensureServerInstance];
+
+    BOOL pinOn = self.pinSwitch.isOn;
+    NSString *pin = self.pinTextField.text ?: @"";
+    if (pinOn && pin.length == 0) {
+        pin = [K93WiFiServer generateRandomPin];
+        self.pinTextField.text = pin;
+    }
+    self.wifiServer.pinEnabled = pinOn;
+    self.wifiServer.pinCode = pin;
+
+    if (persist) {
+        [K93WiFiServer setSavedServerMode:mode];
+        [K93WiFiServer setSavedPinEnabled:pinOn];
+        [K93WiFiServer setSavedPinCode:pin];
+    }
+
+    NSError *err = nil;
+    uint16_t port = (self.preferredPort > 0) ? self.preferredPort : 8080;
+    if (![self.wifiServer startWithMode:mode port:port loopbackOnly:NO error:&err]) {
+        NSError *ephemErr = nil;
+        if (mode == K93ServerModeOff || ![self.wifiServer startWithMode:mode port:0 loopbackOnly:NO error:&ephemErr]) {
+            UIAlertController *fail =
+                [UIAlertController alertControllerWithTitle:@"Control Center Error"
+                                                    message:err.localizedDescription ?: @"Unable to start local HTTP server."
+                                             preferredStyle:UIAlertControllerStyleAlert];
+            [fail addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+            [self presentViewController:fail animated:YES completion:nil];
         }
     }
 
     [self refreshUIState];
+    if ([self.delegate respondsToSelector:@selector(wifiTransferViewController:serverDidChangeState:)]) {
+        [self.delegate wifiTransferViewController:self serverDidChangeState:self.wifiServer];
+    }
 }
 
 - (void)refreshUIState {
-    BOOL running = self.wifiServer.isRunning;
-    [self.statusDot.layer removeAllAnimations];
+    BOOL moduleEnabled = [[K93ModuleRegistry sharedRegistry] isModuleEnabled:K93ModuleIdControlCenter];
+    BOOL running = (moduleEnabled && self.wifiServer && self.wifiServer.isRunning);
+    K93ServerMode activeMode = running ? self.wifiServer.serverMode : K93ServerModeOff;
+
+    self.modeSegment.enabled = moduleEnabled;
+    self.modeSegment.selectedSegmentIndex = (NSInteger)activeMode;
+
+    BOOL pinOn = self.pinSwitch.isOn;
+    self.pinSwitch.enabled = moduleEnabled;
+    self.pinTextField.enabled = moduleEnabled && pinOn;
+    self.pinTextField.alpha = (moduleEnabled && pinOn) ? 1.0 : 0.45;
+    self.pinRandomButton.enabled = moduleEnabled && pinOn;
+    self.pinRandomButton.alpha = (moduleEnabled && pinOn) ? 1.0 : 0.45;
+
+    K93Theme *theme = [K93Theme themeForMode:self.themeMode];
+    if (!moduleEnabled) {
+        self.statusLabel.text = @"MODULE DISABLED";
+        self.statusLabel.textColor = [UIColor colorWithRed:0.70 green:0.20 blue:0.16 alpha:1.0];
+        self.statusBadge.layer.borderColor = self.statusLabel.textColor.CGColor;
+        self.modeSecurityLabel.text = @"Control Center module is turned OFF in Modules & Extensions.";
+    } else if (running) {
+        UIColor *activeColor = (activeMode == K93ServerModeReadOnly)
+            ? [UIColor colorWithRed:0.60 green:0.40 blue:0.08 alpha:1.0]
+            : [UIColor colorWithRed:0.12 green:0.46 blue:0.30 alpha:1.0];
+        self.statusLabel.text = [NSString stringWithFormat:@"ACTIVE: %@ / PORT %u",
+                                 [K93WiFiServer displayNameForMode:activeMode].uppercaseString,
+                                 (unsigned)self.wifiServer.boundPort];
+        self.statusLabel.textColor = activeColor;
+        self.statusBadge.layer.borderColor = activeColor.CGColor;
+        self.modeSecurityLabel.text = k93_securityNoteForMode(activeMode, pinOn);
+    } else {
+        self.statusLabel.text = @"SERVER OFF (0 OPEN PORTS)";
+        self.statusLabel.textColor = theme.secondaryTextColor;
+        self.statusBadge.layer.borderColor = theme.borderColor.CGColor;
+        self.modeSecurityLabel.text = k93_securityNoteForMode(K93ServerModeOff, pinOn);
+    }
 
     if (running) {
-        UIColor *green = [UIColor colorWithRed:0.13 green:0.63 blue:0.42 alpha:1.0];
-        self.statusDot.backgroundColor = green;
-        self.statusLabel.text = [NSString stringWithFormat:@"Server Active · Port %u", (unsigned)self.wifiServer.boundPort];
-
-        CABasicAnimation *pulse = [CABasicAnimation animationWithKeyPath:@"opacity"];
-        pulse.fromValue = @(1.0);
-        pulse.toValue = @(0.32);
-        pulse.duration = 0.95;
-        pulse.autoreverses = YES;
-        pulse.repeatCount = HUGE_VALF;
-        [self.statusDot.layer addAnimation:pulse forKey:@"k93Pulse"];
-
         NSString *urlStr = [self.wifiServer serverURLString];
         self.urlValueLabel.text = urlStr;
         BOOL hasWiFi = ([K93WiFiServer deviceWiFiIPAddress] != nil);
         self.urlHintLabel.text = hasWiFi
-            ? @"Keep this screen or K93Reader open while transferring books."
-            : @"No active Wi-Fi IP detected. Connect your iPad to Wi-Fi and reopen.";
+            ? @"Open this address in a browser on the same Wi-Fi network."
+            : @"No Wi-Fi IP detected. Connect your iPad to Wi-Fi and reopen.";
         self.urlCopyButton.enabled = YES;
         self.urlCopyButton.alpha = 1.0;
     } else {
-        self.statusDot.backgroundColor = [UIColor colorWithWhite:0.55 alpha:1.0];
-        self.statusLabel.text = @"Server Stopped";
-        self.urlValueLabel.text = @"http://—";
-        self.urlHintLabel.text = @"Tap Start Server below to resume local Wi-Fi book transfers.";
+        self.urlValueLabel.text = @"Not Running";
+        self.urlHintLabel.text = @"Select Read-Only, Simple, or Full mode above to start on port 8080.";
         self.urlCopyButton.enabled = NO;
         self.urlCopyButton.alpha = 0.45;
     }
@@ -568,12 +724,62 @@ static UIColor *k93_wifi_badgeColorForFormat(K93BookFormat format) {
     self.recentFilenames = self.wifiServer ? [self.wifiServer recentUploadedFilenames] : @[];
     self.uploadsEmptyLabel.hidden = (self.recentFilenames.count > 0);
     [self.uploadsTableView reloadData];
-
-    [self updateToggleButtonStyling];
     [self.view setNeedsLayout];
 }
 
 #pragma mark - Actions
+
+- (void)modeSegmentChanged:(UISegmentedControl *)sender {
+    NSInteger idx = sender.selectedSegmentIndex;
+    if (idx < K93ServerModeOff || idx > K93ServerModeFullControl) return;
+    [self applyServerMode:(K93ServerMode)idx persist:YES];
+}
+
+- (void)pinSwitchChanged:(UISwitch *)sender {
+    BOOL en = sender.isOn;
+    if (en && self.pinTextField.text.length == 0) {
+        self.pinTextField.text = [K93WiFiServer generateRandomPin];
+    }
+    [self persistAndSyncPin];
+    [self refreshUIState];
+}
+
+- (void)pinTextChanged:(UITextField *)sender {
+    NSMutableString *digits = [NSMutableString string];
+    NSString *raw = sender.text ?: @"";
+    for (NSUInteger i = 0; i < raw.length && digits.length < 4; i++) {
+        unichar c = [raw characterAtIndex:i];
+        if (c >= '0' && c <= '9') {
+            [digits appendFormat:@"%C", c];
+        }
+    }
+    if (![digits isEqualToString:raw]) {
+        sender.text = digits;
+    }
+    [self persistAndSyncPin];
+}
+
+- (void)generatePinTapped {
+    self.pinTextField.text = [K93WiFiServer generateRandomPin];
+    [self persistAndSyncPin];
+    [self refreshUIState];
+}
+
+- (void)persistAndSyncPin {
+    BOOL en = self.pinSwitch.isOn;
+    NSString *code = self.pinTextField.text ?: @"";
+    [K93WiFiServer setSavedPinEnabled:en];
+    [K93WiFiServer setSavedPinCode:code];
+    if (self.wifiServer) {
+        self.wifiServer.pinEnabled = en;
+        self.wifiServer.pinCode = code;
+    }
+}
+
+- (BOOL)textFieldShouldReturn:(UITextField *)textField {
+    [textField resignFirstResponder];
+    return YES;
+}
 
 - (void)copyURLTapped {
     if (!self.wifiServer || !self.wifiServer.isRunning) return;
@@ -583,7 +789,7 @@ static UIColor *k93_wifi_badgeColorForFormat(K93BookFormat format) {
     [UIPasteboard generalPasteboard].string = urlStr;
     self.copiedFeedbackActive = YES;
     [self.urlCopyButton setTitle:@"Copied to Clipboard" forState:UIControlStateNormal];
-    self.urlCopyButton.backgroundColor = [UIColor colorWithRed:0.13 green:0.60 blue:0.40 alpha:1.0];
+    self.urlCopyButton.backgroundColor = [UIColor colorWithRed:0.13 green:0.55 blue:0.36 alpha:1.0];
 
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -595,17 +801,9 @@ static UIColor *k93_wifi_badgeColorForFormat(K93BookFormat format) {
     });
 }
 
-- (void)toggleServerTapped {
-    if (self.wifiServer.isRunning) {
-        [self.wifiServer stop];
-        [self refreshUIState];
-    } else {
-        [self startServerIfNeeded];
-    }
-}
-
 - (void)closeTapped {
-    BOOL stillRunning = self.wifiServer.isRunning;
+    [self.view endEditing:YES];
+    BOOL stillRunning = (self.wifiServer != nil && self.wifiServer.isRunning);
     id<K93WiFiTransferViewControllerDelegate> del = self.delegate;
     __weak typeof(self) weakSelf = self;
     [self dismissViewControllerAnimated:YES completion:^{

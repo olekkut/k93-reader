@@ -5,6 +5,8 @@
 #import "K93BookCoverGenerator.h"
 #import "K93BookDetailsViewController.h"
 #import "K93DiagnosticsViewController.h"
+#import "K93ModulesViewController.h"
+#import "K93ModuleRegistry.h"
 #import "K93WiFiTransferViewController.h"
 #import "K93PDFReaderViewController.h"
 #if defined(HAVE_DJVULIBRE) && HAVE_DJVULIBRE
@@ -12,6 +14,7 @@
 #endif
 #import "K93TextReaderViewController.h"
 #import "K93CBZReaderViewController.h"
+#import "K93AudioPlayerViewController.h"
 #import "K93WiFiServer.h"
 #import "K93OPDSViewController.h"
 #import "K93KoSyncClient.h"
@@ -28,11 +31,65 @@ typedef NS_ENUM(NSInteger, K93LibraryFilter) {
     K93LibraryFilterMOBI   = 5,
     K93LibraryFilterRTF    = 6,
     K93LibraryFilterCBZ    = 7,
-    K93LibraryFilterWebDoc = 8
+    K93LibraryFilterWebDoc = 8,
+    K93LibraryFilterAudio  = 9
 };
 
-static NSArray<NSString *> *k93_filterChipTitles(void) {
-    return @[@"All", @"PDF", @"DjVu", @"EPUB", @"FB2", @"MOBI", @"RTF", @"CBZ", @"Web/Doc"];
+static NSString *k93_titleForFilter(K93LibraryFilter filter) {
+    switch (filter) {
+        case K93LibraryFilterAll:    return @"All";
+        case K93LibraryFilterPDF:    return @"PDF";
+        case K93LibraryFilterDjVu:   return @"DjVu";
+        case K93LibraryFilterEPUB:   return @"EPUB";
+        case K93LibraryFilterFB2:    return @"FB2";
+        case K93LibraryFilterMOBI:   return @"MOBI";
+        case K93LibraryFilterRTF:    return @"RTF";
+        case K93LibraryFilterCBZ:    return @"CBZ";
+        case K93LibraryFilterWebDoc: return @"Web/Doc";
+        case K93LibraryFilterAudio:  return @"AUDIO";
+    }
+    return @"All";
+}
+
+static BOOL k93_isFilterEnabledInRegistry(K93LibraryFilter filter, K93ModuleRegistry *reg) {
+    switch (filter) {
+        case K93LibraryFilterAll:    return YES;
+        case K93LibraryFilterPDF:    return [reg isModuleEnabled:K93ModuleIdPDF];
+        case K93LibraryFilterDjVu:   return [reg isModuleEnabled:K93ModuleIdDjVu];
+        case K93LibraryFilterEPUB:   return [reg isModuleEnabled:K93ModuleIdEPUB];
+        case K93LibraryFilterFB2:    return [reg isModuleEnabled:K93ModuleIdFB2];
+        case K93LibraryFilterMOBI:   return [reg isModuleEnabled:K93ModuleIdMOBI];
+        case K93LibraryFilterRTF:    return [reg isModuleEnabled:K93ModuleIdRTF];
+        case K93LibraryFilterCBZ:    return [reg isModuleEnabled:K93ModuleIdCBZ];
+        case K93LibraryFilterWebDoc:
+            return ([reg isModuleEnabled:K93ModuleIdHTML] ||
+                    [reg isModuleEnabled:K93ModuleIdDOCX] ||
+                    [reg isModuleEnabled:K93ModuleIdMarkdownTxt]);
+        case K93LibraryFilterAudio:  return [reg isModuleEnabled:K93ModuleIdAudiobook];
+    }
+    return YES;
+}
+
+static NSArray<NSNumber *> *k93_enabledLibraryFilters(K93ModuleRegistry *reg) {
+    NSArray<NSNumber *> *all = @[
+        @(K93LibraryFilterAll),
+        @(K93LibraryFilterAudio),
+        @(K93LibraryFilterPDF),
+        @(K93LibraryFilterDjVu),
+        @(K93LibraryFilterEPUB),
+        @(K93LibraryFilterFB2),
+        @(K93LibraryFilterMOBI),
+        @(K93LibraryFilterRTF),
+        @(K93LibraryFilterCBZ),
+        @(K93LibraryFilterWebDoc)
+    ];
+    NSMutableArray<NSNumber *> *enabled = [NSMutableArray arrayWithCapacity:all.count];
+    for (NSNumber *n in all) {
+        if (k93_isFilterEnabledInRegistry((K93LibraryFilter)n.integerValue, reg)) {
+            [enabled addObject:n];
+        }
+    }
+    return enabled;
 }
 
 static BOOL k93_bookMatchesFilter(K93Book *book, K93LibraryFilter filter) {
@@ -51,6 +108,8 @@ static BOOL k93_bookMatchesFilter(K93Book *book, K93LibraryFilter filter) {
                     book.format == K93BookFormatMD ||
                     book.format == K93BookFormatHTML ||
                     book.format == K93BookFormatDOCX);
+        case K93LibraryFilterAudio:
+            return K93BookFormatIsAudiobook(book.format);
     }
     return YES;
 }
@@ -74,26 +133,45 @@ static NSString *k93_formatFileSize(int64_t bytes) {
 static NSString *k93_progressSummaryForBook(K93Book *book) {
     if (!book) return @"";
     NSInteger pct = (NSInteger)llround(MAX(0.0, MIN(1.0, book.progress)) * 100.0);
+    if (K93BookFormatIsAudiobook(book.format)) {
+        if (book.durationSeconds > 1.0 && (book.lastPositionSeconds > 0.5 || book.progress > 0.0 || book.lastOpened > 0.0)) {
+            return [NSString stringWithFormat:@"%ld%% - %@ / %@",
+                    (long)pct,
+                    K93FormatDurationSeconds(book.lastPositionSeconds),
+                    K93FormatDurationSeconds(book.durationSeconds)];
+        }
+        if (book.durationSeconds > 1.0) {
+            return [NSString stringWithFormat:@"New - %@", K93FormatDurationSeconds(book.durationSeconds)];
+        }
+        if (book.progress > 0.0) {
+            return [NSString stringWithFormat:@"%ld%% listened", (long)pct];
+        }
+        if (book.lastOpened > 0.0) {
+            return @"Opened - 0:00";
+        }
+        return [NSString stringWithFormat:@"New - %@", k93_formatFileSize(book.fileSize)];
+    }
+
     if (book.totalPages > 0 && (book.lastOpened > 0.0 || book.progress > 0.0 || book.currentPage > 0)) {
         NSInteger dispPage = MIN(book.totalPages, MAX(1, book.currentPage + 1));
         if (book.currentChapter > 0 && book.format != K93BookFormatPDF && book.format != K93BookFormatDjVu && book.format != K93BookFormatCBZ) {
-            return [NSString stringWithFormat:@"%ld%% · Ch. %ld · Page %ld / %ld",
+            return [NSString stringWithFormat:@"%ld%% - Ch. %ld - Page %ld / %ld",
                     (long)pct, (long)(book.currentChapter + 1), (long)dispPage, (long)book.totalPages];
         }
-        return [NSString stringWithFormat:@"%ld%% · Page %ld of %ld",
+        return [NSString stringWithFormat:@"%ld%% - Page %ld of %ld",
                 (long)pct, (long)dispPage, (long)book.totalPages];
     }
     if (book.progress > 0.0) {
         if (book.currentChapter > 0) {
-            return [NSString stringWithFormat:@"%ld%% · Chapter %ld",
+            return [NSString stringWithFormat:@"%ld%% - Chapter %ld",
                     (long)pct, (long)(book.currentChapter + 1)];
         }
         return [NSString stringWithFormat:@"%ld%% read", (long)pct];
     }
     if (book.lastOpened > 0.0) {
-        return @"Opened · Page 1";
+        return @"Opened - Page 1";
     }
-    return [NSString stringWithFormat:@"New · %@", k93_formatFileSize(book.fileSize)];
+    return [NSString stringWithFormat:@"New - %@", k93_formatFileSize(book.fileSize)];
 }
 
 #pragma mark - Lightweight CoreGraphics Template Nav Icons
@@ -289,11 +367,16 @@ static UIImage *k93_themeModeIcon(BOOL isDark) {
     self.coverImageView.layer.borderColor = theme.borderColor.CGColor;
     self.coverImageView.backgroundColor = theme.libraryChipBackgroundColor;
 
-    BOOL hasStarted = (book.lastOpened > 0.0 || book.progress > 0.0);
-    self.eyebrowLabel.text = hasStarted ? @"CONTINUE READING" : @"READY TO READ";
+    BOOL isAudio = K93BookFormatIsAudiobook(book.format);
+    BOOL hasStarted = (book.lastOpened > 0.0 || book.progress > 0.0 || book.lastPositionSeconds > 0.5);
+    if (isAudio) {
+        self.eyebrowLabel.text = hasStarted ? @"CONTINUE LISTENING" : @"READY TO LISTEN";
+    } else {
+        self.eyebrowLabel.text = hasStarted ? @"CONTINUE READING" : @"READY TO READ";
+    }
     self.eyebrowLabel.textColor = theme.accentColor;
 
-    self.formatPill.text = K93BookFormatBadgeTitle(book.format);
+    self.formatPill.text = K93BookFormatCategoryBadgeTitle(book.format);
     self.formatPill.backgroundColor = [K93BookCoverGenerator badgeColorForFormat:book.format];
 
     self.titleLabel.text = book.title.length > 0 ? book.title : book.fileName;
@@ -308,7 +391,11 @@ static UIImage *k93_themeModeIcon(BOOL isDark) {
     self.progressInfoLabel.textColor = theme.secondaryTextColor;
 
     self.resumeButton.backgroundColor = theme.accentColor;
-    [self.resumeButton setTitle:(hasStarted ? @"Resume" : @"Read") forState:UIControlStateNormal];
+    if (isAudio) {
+        [self.resumeButton setTitle:(hasStarted ? @"Listen" : @"Play") forState:UIControlStateNormal];
+    } else {
+        [self.resumeButton setTitle:(hasStarted ? @"Resume" : @"Read") forState:UIControlStateNormal];
+    }
 
     [self setNeedsLayout];
 }
@@ -346,8 +433,8 @@ static UIImage *k93_themeModeIcon(BOOL isDark) {
     CGFloat contentW = MAX(100.0, CGRectGetMinX(self.resumeButton.frame) - textX - 16.0);
     CGFloat topY = 14.0;
 
-    self.eyebrowLabel.frame = CGRectMake(textX, topY, 134.0, 15.0);
-    self.formatPill.frame = CGRectMake(textX + 136.0, topY - 1.0, 44.0, 17.0);
+    self.eyebrowLabel.frame = CGRectMake(textX, topY, 146.0, 15.0);
+    self.formatPill.frame = CGRectMake(textX + 148.0, topY - 1.0, 50.0, 17.0);
 
     self.titleLabel.frame = CGRectMake(textX, topY + 20.0, contentW, 44.0);
     self.authorLabel.frame = CGRectMake(textX, topY + 65.0, contentW, 18.0);
@@ -667,8 +754,13 @@ static UIImage *k93_themeModeIcon(BOOL isDark) {
 @property (nonatomic, strong) UILabel *emptyLabel;
 
 @property (nonatomic, strong) UIBarButtonItem *layoutToggleItem;
+@property (nonatomic, strong) UIBarButtonItem *rescanItem;
+@property (nonatomic, strong) UIBarButtonItem *diagItem;
+@property (nonatomic, strong) UIBarButtonItem *modulesItem;
 @property (nonatomic, strong) UIBarButtonItem *themeToggleItem;
 @property (nonatomic, strong) UIBarButtonItem *wifiItem;
+@property (nonatomic, strong) UIBarButtonItem *opdsItem;
+@property (nonatomic, strong) UIBarButtonItem *syncItem;
 @property (nonatomic, strong, nullable) K93WiFiServer *wifiServer;
 @property (nonatomic, strong) dispatch_queue_t coverGenQueue;
 @property (nonatomic, weak, nullable) K93BookDetailsViewController *presentedDetailsVC;
@@ -705,45 +797,51 @@ static UIImage *k93_themeModeIcon(BOOL isDark) {
     [super viewDidLoad];
     self.automaticallyAdjustsScrollViewInsets = NO;
 
-    /* Navigation bar controls: Grid/List, Refresh, Diagnostics | Wi-Fi, OPDS, Sync, Theme */
+    /* Navigation bar controls: Grid/List, Refresh, Diagnostics, Modules | Theme, Center, OPDS, Sync */
     self.layoutToggleItem = [[UIBarButtonItem alloc] initWithImage:k93_gridOrListIcon(NO)
                                                              style:UIBarButtonItemStylePlain
                                                             target:self
                                                             action:@selector(toggleLayoutMode)];
     self.layoutToggleItem.accessibilityLabel = @"Switch to List View";
 
-    UIBarButtonItem *rescanItem =
+    self.rescanItem =
         [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh
                                                       target:self
                                                       action:@selector(reloadLibraryFromDisk)];
 
-    UIBarButtonItem *diagItem = [[UIBarButtonItem alloc] initWithImage:k93_infoCircleIcon()
-                                                                 style:UIBarButtonItemStylePlain
-                                                                target:self
-                                                                action:@selector(openDiagnosticsSheet)];
-    diagItem.accessibilityLabel = @"About and Diagnostics";
+    self.diagItem = [[UIBarButtonItem alloc] initWithImage:k93_infoCircleIcon()
+                                                     style:UIBarButtonItemStylePlain
+                                                    target:self
+                                                    action:@selector(openDiagnosticsSheet)];
+    self.diagItem.accessibilityLabel = @"About and Diagnostics";
 
-    self.navigationItem.leftBarButtonItems = @[self.layoutToggleItem, rescanItem, diagItem];
+    self.modulesItem = [[UIBarButtonItem alloc] initWithTitle:@"Modules"
+                                                        style:UIBarButtonItemStylePlain
+                                                       target:self
+                                                       action:@selector(openModulesSheet)];
+    self.modulesItem.accessibilityLabel = @"Modules and Extensions";
 
-    self.wifiItem = [[UIBarButtonItem alloc] initWithTitle:@"Wi-Fi"
+    self.navigationItem.leftBarButtonItems = @[self.layoutToggleItem, self.rescanItem, self.diagItem, self.modulesItem];
+
+    self.wifiItem = [[UIBarButtonItem alloc] initWithTitle:@"Center"
                                                      style:UIBarButtonItemStylePlain
                                                     target:self
                                                     action:@selector(openWiFiTransferModal)];
-    UIBarButtonItem *opdsItem = [[UIBarButtonItem alloc] initWithTitle:@"OPDS"
-                                                                 style:UIBarButtonItemStylePlain
-                                                                target:self
-                                                                action:@selector(openOPDSCatalogs)];
-    UIBarButtonItem *syncItem = [[UIBarButtonItem alloc] initWithTitle:@"Sync"
-                                                                 style:UIBarButtonItemStylePlain
-                                                                target:self
-                                                                action:@selector(openKoSyncSettings)];
+    self.opdsItem = [[UIBarButtonItem alloc] initWithTitle:@"OPDS"
+                                                     style:UIBarButtonItemStylePlain
+                                                    target:self
+                                                    action:@selector(openOPDSCatalogs)];
+    self.syncItem = [[UIBarButtonItem alloc] initWithTitle:@"Sync"
+                                                     style:UIBarButtonItemStylePlain
+                                                    target:self
+                                                    action:@selector(openKoSyncSettings)];
     self.themeToggleItem = [[UIBarButtonItem alloc] initWithImage:k93_themeModeIcon(self.currentTheme.isDark)
                                                             style:UIBarButtonItemStylePlain
                                                            target:self
                                                            action:@selector(toggleLightDarkTheme)];
     self.themeToggleItem.accessibilityLabel = @"Toggle Light or Dark Theme";
 
-    self.navigationItem.rightBarButtonItems = @[self.themeToggleItem, self.wifiItem, opdsItem, syncItem];
+    [self rebuildNavigationBarButtons];
 
     /* Top Search + Sort + Horizontal Format Filter Chips bar */
     self.controlsBar = [[UIView alloc] initWithFrame:CGRectZero];
@@ -769,21 +867,7 @@ static UIImage *k93_themeModeIcon(BOOL isDark) {
     self.chipsScrollView.alwaysBounceHorizontal = YES;
     [self.controlsBar addSubview:self.chipsScrollView];
 
-    NSArray<NSString *> *chipTitles = k93_filterChipTitles();
-    NSMutableArray<UIButton *> *buttons = [NSMutableArray arrayWithCapacity:chipTitles.count];
-    for (NSUInteger i = 0; i < chipTitles.count; i++) {
-        UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
-        btn.tag = (NSInteger)i;
-        [btn setTitle:chipTitles[i] forState:UIControlStateNormal];
-        btn.titleLabel.font = [UIFont fontWithName:@"HelveticaNeue-Medium" size:12.5] ?: [UIFont boldSystemFontOfSize:12.5];
-        btn.layer.cornerRadius = 14.0;
-        btn.layer.borderWidth = 1.0 / [UIScreen mainScreen].scale;
-        btn.clipsToBounds = YES;
-        [btn addTarget:self action:@selector(filterChipTapped:) forControlEvents:UIControlEventTouchUpInside];
-        [self.chipsScrollView addSubview:btn];
-        [buttons addObject:btn];
-    }
-    self.chipButtons = buttons;
+    [self rebuildFilterChips];
 
     /* Grid View (UICollectionView with Continue Reading section header) */
     UICollectionViewFlowLayout *flow = [[UICollectionViewFlowLayout alloc] init];
@@ -843,6 +927,10 @@ static UIImage *k93_themeModeIcon(BOOL isDark) {
                                              selector:@selector(handleThemeChangedNotification:)
                                                  name:K93ThemeDidChangeNotification
                                                object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(handleModuleRegistryChangedNotification:)
+                                                 name:K93ModuleRegistryDidChangeNotification
+                                               object:nil];
 
     [self applyTheme:[K93Theme currentGlobalTheme]];
 
@@ -858,6 +946,8 @@ static UIImage *k93_themeModeIcon(BOOL isDark) {
     if (latest.mode != self.currentTheme.mode) {
         [self applyTheme:latest];
     }
+    [self rebuildNavigationBarButtons];
+    [self rebuildFilterChips];
     [self reloadBooksFromDatabase];
 }
 
@@ -894,6 +984,68 @@ static UIImage *k93_themeModeIcon(BOOL isDark) {
 
     [self updateTableHeroHeaderForWidth:w];
     [self.collectionView.collectionViewLayout invalidateLayout];
+}
+
+- (void)rebuildNavigationBarButtons {
+    K93ModuleRegistry *reg = [K93ModuleRegistry sharedRegistry];
+    NSMutableArray<UIBarButtonItem *> *rightItems = [NSMutableArray array];
+    [rightItems addObject:self.themeToggleItem];
+    if ([reg isModuleEnabled:K93ModuleIdControlCenter]) {
+        self.wifiItem.title = self.wifiServer.isRunning ? @"Center ON" : @"Center";
+        [rightItems addObject:self.wifiItem];
+    }
+    if ([reg isModuleEnabled:K93ModuleIdOPDS]) {
+        [rightItems addObject:self.opdsItem];
+    }
+    if ([reg isModuleEnabled:K93ModuleIdKoSync]) {
+        [rightItems addObject:self.syncItem];
+    }
+    self.navigationItem.rightBarButtonItems = rightItems;
+}
+
+- (void)rebuildFilterChips {
+    K93ModuleRegistry *reg = [K93ModuleRegistry sharedRegistry];
+    NSArray<NSNumber *> *enabledFilters = k93_enabledLibraryFilters(reg);
+
+    if (!k93_isFilterEnabledInRegistry(self.activeFilter, reg)) {
+        self.activeFilter = K93LibraryFilterAll;
+    }
+
+    for (UIButton *oldBtn in self.chipButtons) {
+        [oldBtn removeFromSuperview];
+    }
+
+    NSMutableArray<UIButton *> *buttons = [NSMutableArray arrayWithCapacity:enabledFilters.count];
+    for (NSNumber *filterNum in enabledFilters) {
+        K93LibraryFilter f = (K93LibraryFilter)filterNum.integerValue;
+        UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
+        btn.tag = (NSInteger)f;
+        [btn setTitle:k93_titleForFilter(f) forState:UIControlStateNormal];
+        btn.titleLabel.font = [UIFont fontWithName:@"HelveticaNeue-Medium" size:12.5] ?: [UIFont boldSystemFontOfSize:12.5];
+        btn.layer.cornerRadius = 14.0;
+        btn.layer.borderWidth = 1.0 / [UIScreen mainScreen].scale;
+        btn.clipsToBounds = YES;
+        [btn addTarget:self action:@selector(filterChipTapped:) forControlEvents:UIControlEventTouchUpInside];
+        [self.chipsScrollView addSubview:btn];
+        [buttons addObject:btn];
+    }
+    self.chipButtons = buttons;
+    [self layoutChipButtons];
+    [self updateChipAppearance];
+}
+
+- (void)handleModuleRegistryChangedNotification:(NSNotification *)note {
+    (void)note;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        K93ModuleRegistry *reg = [K93ModuleRegistry sharedRegistry];
+        if (![reg isModuleEnabled:K93ModuleIdControlCenter] && self.wifiServer.isRunning) {
+            [self.wifiServer stop];
+            self.wifiServer = nil;
+        }
+        [self rebuildNavigationBarButtons];
+        [self rebuildFilterChips];
+        [self reloadBooksFromDatabase];
+    });
 }
 
 - (void)layoutChipButtons {
@@ -1008,9 +1160,16 @@ static UIImage *k93_themeModeIcon(BOOL isDark) {
 
 - (void)reloadBooksFromDatabase {
     K93LibraryManager *mgr = [K93LibraryManager sharedManager];
+    K93ModuleRegistry *reg = [K93ModuleRegistry sharedRegistry];
 
-    /* Unfiltered recent list to power Continue Reading hero banner */
-    NSArray<K93Book *> *recentAll = [mgr booksSortedBy:K93SortOrderRecent searchQuery:@""] ?: @[];
+    /* Unfiltered recent list (filtered by enabled format modules) to power Continue Reading/Listening banner */
+    NSArray<K93Book *> *rawRecent = [mgr booksSortedBy:K93SortOrderRecent searchQuery:@""] ?: @[];
+    NSMutableArray<K93Book *> *recentAll = [NSMutableArray arrayWithCapacity:rawRecent.count];
+    for (K93Book *b in rawRecent) {
+        if ([reg isBookFormatEnabled:b.format]) {
+            [recentAll addObject:b];
+        }
+    }
     self.allBooks = recentAll;
 
     /* Pick most recently opened book (fallback to newest book so hero banner is ready immediately) */
@@ -1027,28 +1186,25 @@ static UIImage *k93_themeModeIcon(BOOL isDark) {
     }
     self.continueReadingBook = hero;
 
-    /* Sorted + search-filtered list, then format chip filter */
+    /* Sorted + search-filtered list, then enabled module & format chip filter */
     NSArray<K93Book *> *queried = [mgr booksSortedBy:self.sortOrder searchQuery:self.searchQuery] ?: @[];
-    if (self.activeFilter == K93LibraryFilterAll) {
-        self.filteredBooks = queried;
-    } else {
-        NSMutableArray<K93Book *> *matched = [NSMutableArray arrayWithCapacity:queried.count];
-        for (K93Book *b in queried) {
-            if (k93_bookMatchesFilter(b, self.activeFilter)) {
-                [matched addObject:b];
-            }
+    NSMutableArray<K93Book *> *matched = [NSMutableArray arrayWithCapacity:queried.count];
+    for (K93Book *b in queried) {
+        if (![reg isBookFormatEnabled:b.format]) continue;
+        if (self.activeFilter == K93LibraryFilterAll || k93_bookMatchesFilter(b, self.activeFilter)) {
+            [matched addObject:b];
         }
-        self.filteredBooks = matched;
     }
+    self.filteredBooks = matched;
 
     if (self.filteredBooks.count == 0) {
         if (self.allBooks.count == 0) {
-            self.emptyLabel.text = @"Your library is empty.\nTap Wi-Fi or OPDS above to add EPUB, PDF, DjVu, FB2, MOBI, RTF, CBZ, DOCX, HTML, MD, or TXT books.";
+            self.emptyLabel.text = @"Your library is empty.\nTap Center or OPDS above to add EPUB, PDF, DjVu, FB2, MOBI, RTF, CBZ, DOCX, HTML, MD, TXT, or M4B/MP3 audiobooks.";
         } else if (self.searchQuery.length > 0) {
             self.emptyLabel.text = [NSString stringWithFormat:@"No books match \"%@\".", self.searchQuery];
         } else {
-            NSString *chipName = k93_filterChipTitles()[(NSUInteger)self.activeFilter];
-            self.emptyLabel.text = [NSString stringWithFormat:@"No %@ books in your library.", chipName];
+            NSString *chipName = k93_titleForFilter(self.activeFilter);
+            self.emptyLabel.text = [NSString stringWithFormat:@"No %@ items in your library.", chipName];
         }
         self.emptyLabel.hidden = NO;
     } else {
@@ -1188,7 +1344,9 @@ static UIImage *k93_themeModeIcon(BOOL isDark) {
     [self.searchBar resignFirstResponder];
 
     UIViewController *readerVC = nil;
-    if (book.format == K93BookFormatPDF) {
+    if (K93BookFormatIsAudiobook(book.format)) {
+        readerVC = [[K93AudioPlayerViewController alloc] initWithBook:book];
+    } else if (book.format == K93BookFormatPDF) {
         readerVC = [[K93PDFReaderViewController alloc] initWithBook:book];
     } else if (book.format == K93BookFormatDjVu) {
 #if defined(HAVE_DJVULIBRE) && HAVE_DJVULIBRE
@@ -1214,8 +1372,9 @@ static UIImage *k93_themeModeIcon(BOOL isDark) {
 
 - (void)showBookActionSheetForBook:(K93Book *)book sourceRect:(CGRect)sourceRect sourceView:(UIView *)sourceView {
     if (!book) return;
+    BOOL isAudio = K93BookFormatIsAudiobook(book.format);
     NSString *fmt = K93BookFormatBadgeTitle(book.format);
-    NSString *msg = [NSString stringWithFormat:@"%@ · %@ · %@\n%@",
+    NSString *msg = [NSString stringWithFormat:@"%@ - %@ - %@\n%@",
                      (book.author.length > 0 ? book.author : @"Unknown Author"),
                      fmt,
                      k93_formatFileSize(book.fileSize),
@@ -1226,7 +1385,9 @@ static UIImage *k93_themeModeIcon(BOOL isDark) {
                                             message:msg
                                      preferredStyle:UIAlertControllerStyleActionSheet];
     __weak typeof(self) weakSelf = self;
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Open Book" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+    [sheet addAction:[UIAlertAction actionWithTitle:(isAudio ? @"Listen to Audiobook" : @"Open Book")
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *a) {
         (void)a;
         [weakSelf openBook:book];
     }]];
@@ -1238,11 +1399,15 @@ static UIImage *k93_themeModeIcon(BOOL isDark) {
         (void)a;
         [weakSelf promptRenameForBook:book fromPresenter:weakSelf];
     }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Reset Reading Progress" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+    [sheet addAction:[UIAlertAction actionWithTitle:(isAudio ? @"Reset Listening Progress" : @"Reset Reading Progress")
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *a) {
         (void)a;
         [weakSelf confirmResetProgressForBook:book fromPresenter:weakSelf];
     }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Delete Book" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+    [sheet addAction:[UIAlertAction actionWithTitle:(isAudio ? @"Delete Audiobook" : @"Delete Book")
+                                              style:UIAlertActionStyleDestructive
+                                            handler:^(UIAlertAction *a) {
         (void)a;
         [weakSelf confirmDeleteForBook:book fromPresenter:weakSelf dismissDetailsOnDelete:NO];
     }]];
@@ -1298,9 +1463,13 @@ static UIImage *k93_themeModeIcon(BOOL isDark) {
 - (void)confirmResetProgressForBook:(K93Book *)book fromPresenter:(UIViewController *)presenter {
     if (!book || !presenter) return;
     NSString *title = book.title.length > 0 ? book.title : book.fileName;
+    BOOL isAudio = K93BookFormatIsAudiobook(book.format);
+    NSString *resetMsg = isAudio
+        ? [NSString stringWithFormat:@"Reset \"%@\" back to 0:00 (0%%)?", title]
+        : [NSString stringWithFormat:@"Reset \"%@\" back to Page 1 (0%%)? Bookmarks and highlights are kept.", title];
     UIAlertController *alert =
-        [UIAlertController alertControllerWithTitle:@"Reset Reading Progress?"
-                                            message:[NSString stringWithFormat:@"Reset \"%@\" back to Page 1 (0%%)? Bookmarks and highlights are kept.", title]
+        [UIAlertController alertControllerWithTitle:(isAudio ? @"Reset Listening Progress?" : @"Reset Reading Progress?")
+                                            message:resetMsg
                                      preferredStyle:UIAlertControllerStyleAlert];
     __weak typeof(self) weakSelf = self;
     [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
@@ -1397,7 +1566,7 @@ static UIImage *k93_themeModeIcon(BOOL isDark) {
               serverDidChangeState:(K93WiFiServer *)server {
     (void)controller;
     self.wifiServer = server.isRunning ? server : nil;
-    self.wifiItem.title = server.isRunning ? @"Wi-Fi ON" : @"Wi-Fi";
+    self.wifiItem.title = server.isRunning ? @"Center ON" : @"Center";
 }
 
 - (void)wifiTransferViewController:(K93WiFiTransferViewController *)controller
@@ -1416,7 +1585,20 @@ static UIImage *k93_themeModeIcon(BOOL isDark) {
 - (void)wifiTransferViewControllerDidDismiss:(K93WiFiTransferViewController *)controller
                           serverStillRunning:(BOOL)stillRunning {
     self.wifiServer = stillRunning ? controller.wifiServer : nil;
-    self.wifiItem.title = stillRunning ? @"Wi-Fi ON" : @"Wi-Fi";
+    self.wifiItem.title = stillRunning ? @"Center ON" : @"Center";
+}
+
+- (void)openModulesSheet {
+    K93ModulesViewController *modVC = [[K93ModulesViewController alloc] initWithTheme:self.currentTheme];
+    __weak typeof(self) weakSelf = self;
+    modVC.onModulesChanged = ^{
+        [weakSelf rebuildNavigationBarButtons];
+        [weakSelf rebuildFilterChips];
+        [weakSelf reloadBooksFromDatabase];
+    };
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:modVC];
+    nav.modalPresentationStyle = UIModalPresentationFormSheet;
+    [self presentViewController:nav animated:YES completion:nil];
 }
 
 - (void)openOPDSCatalogs {
@@ -1611,9 +1793,12 @@ referenceSizeForHeaderInSection:(NSInteger)section {
     [cell applyTheme:self.currentTheme];
 
     cell.titleLabel.text = book.title.length > 0 ? book.title : book.fileName;
-    cell.subtitleLabel.text = [NSString stringWithFormat:@"%@ · %@",
+    NSString *metaDetail = (K93BookFormatIsAudiobook(book.format) && book.durationSeconds > 1.0)
+        ? K93FormatDurationSeconds(book.durationSeconds)
+        : k93_formatFileSize(book.fileSize);
+    cell.subtitleLabel.text = [NSString stringWithFormat:@"%@ - %@",
                                (book.author.length > 0 ? book.author : @"Unknown Author"),
-                               k93_formatFileSize(book.fileSize)];
+                               metaDetail];
     cell.formatPill.text = K93BookFormatBadgeTitle(book.format);
     cell.formatPill.backgroundColor = [K93BookCoverGenerator badgeColorForFormat:book.format];
     cell.progressValue = book.progress;

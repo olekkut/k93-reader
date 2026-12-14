@@ -6,6 +6,7 @@
 #import "K93SettingsPanel.h"
 #import "K93TOCBookmarksViewController.h"
 #import "K93KoSyncClient.h"
+#import "K93ModuleRegistry.h"
 
 static NSString * const kK93CBZShowProgressBarKey = @"K93PrefShowProgressBar";
 
@@ -91,6 +92,8 @@ static NSString * const kK93CBZShowProgressBarKey = @"K93PrefShowProgressBar";
     self.chrome.rightToLeft = (self.settings.readingDirection == K93ReadingDirectionRTL);
     self.chrome.showHighlightButton = NO;
     self.chrome.showSearchButton = NO;
+    self.chrome.showDictionaryButton = NO;
+    self.chrome.showSyncButton = [[K93ModuleRegistry sharedRegistry] isModuleEnabled:K93ModuleIdKoSync];
     [self.chrome attachToView:self.view];
     [self.chrome setBookTitle:(self.book.title.length > 0 ? self.book.title : self.book.fileName)];
 
@@ -237,7 +240,7 @@ static NSString * const kK93CBZShowProgressBarKey = @"K93PrefShowProgressBar";
         : @"";
     NSString *dirBadge = rtl ? @"RTL" : @"LTR";
     NSString *label = entryName.length > 0
-        ? [NSString stringWithFormat:@"%@ · %@", dirBadge, entryName]
+        ? [NSString stringWithFormat:@"%@ - %@", dirBadge, entryName]
         : dirBadge;
 
     [self.chrome updatePageIndex:self.currentPage

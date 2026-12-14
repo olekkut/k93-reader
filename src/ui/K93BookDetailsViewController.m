@@ -41,6 +41,8 @@ static NSString *k93_detectBookEncodingDescription(K93Book *book) {
         case K93BookFormatEPUB: return @"ZIP / XHTML (UTF-8)";
         case K93BookFormatDOCX: return @"OOXML / ZIP (UTF-8)";
         case K93BookFormatMOBI: return @"PalmDOC / MOBI";
+        case K93BookFormatM4B:  return @"AAC / MP4 Audio (M4B)";
+        case K93BookFormatMP3:  return @"MPEG Audio (MP3)";
         default: break;
     }
     if (book.format == K93BookFormatFB2 && [lower hasSuffix:@".fb2.zip"]) {
@@ -81,6 +83,12 @@ static NSString *k93_detailsFormatDisplayName(K93Book *book) {
         if (ext.length > 0 && ![ext isEqualToString:@"MOBI"]) {
             return [NSString stringWithFormat:@"MOBI (%@)", ext];
         }
+    }
+    if (book.format == K93BookFormatM4B) {
+        return @"Audiobook (M4B)";
+    }
+    if (book.format == K93BookFormatMP3) {
+        return @"Audiobook (MP3)";
     }
     return K93BookFormatBadgeTitle(book.format);
 }
@@ -158,9 +166,24 @@ static NSString *k93_detailsDateString(double ts) {
 
 - (void)rebuildDataAndHeader {
     K93Book *b = self.book;
+    BOOL isAudio = K93BookFormatIsAudiobook(b.format);
 
     NSString *pagesValue = nil;
-    if (b.totalPages > 0) {
+    if (isAudio) {
+        if (b.durationSeconds > 1.0 && b.lastPositionSeconds > 0.5) {
+            pagesValue = [NSString stringWithFormat:@"%@ / %@ (%.0f%%)",
+                          K93FormatDurationSeconds(b.lastPositionSeconds),
+                          K93FormatDurationSeconds(b.durationSeconds),
+                          b.progress * 100.0];
+        } else if (b.durationSeconds > 1.0) {
+            pagesValue = [NSString stringWithFormat:@"Not started (%@)",
+                          K93FormatDurationSeconds(b.durationSeconds)];
+        } else if (b.progress > 0.0) {
+            pagesValue = [NSString stringWithFormat:@"%.0f%% listened", b.progress * 100.0];
+        } else {
+            pagesValue = @"Not started";
+        }
+    } else if (b.totalPages > 0) {
         NSInteger dispPage = MIN(b.totalPages, MAX(1, b.currentPage + 1));
         pagesValue = [NSString stringWithFormat:@"Page %ld of %ld (%.0f%%)",
                       (long)dispPage, (long)b.totalPages, b.progress * 100.0];
@@ -174,12 +197,15 @@ static NSString *k93_detailsDateString(double ts) {
     NSMutableArray<NSDictionary<NSString *, NSString *> *> *rows = [NSMutableArray array];
     [rows addObject:@{ @"k": @"Format", @"v": k93_detailsFormatDisplayName(b) }];
     [rows addObject:@{ @"k": @"File Size", @"v": k93_detailsFormatBytes(b.fileSize) }];
-    [rows addObject:@{ @"k": @"Reading Progress", @"v": pagesValue }];
-    [rows addObject:@{ @"k": @"Encoding", @"v": self.detectedEncoding ?: @"UTF-8" }];
+    if (isAudio && b.durationSeconds > 1.0) {
+        [rows addObject:@{ @"k": @"Duration", @"v": K93FormatDurationSeconds(b.durationSeconds) }];
+    }
+    [rows addObject:@{ @"k": (isAudio ? @"Listening Progress" : @"Reading Progress"), @"v": pagesValue }];
+    [rows addObject:@{ @"k": (isAudio ? @"Audio Format" : @"Encoding"), @"v": self.detectedEncoding ?: @"UTF-8" }];
     if (b.language.length > 0) {
         [rows addObject:@{ @"k": @"Language", @"v": b.language }];
     }
-    [rows addObject:@{ @"k": @"Partial MD5", @"v": (b.partialMD5.length > 0 ? b.partialMD5 : @"—"), @"copy": @"1" }];
+    [rows addObject:@{ @"k": @"Partial MD5", @"v": (b.partialMD5.length > 0 ? b.partialMD5 : @"-"), @"copy": @"1" }];
     [rows addObject:@{ @"k": @"Last Opened", @"v": k93_detailsDateString(b.lastOpened) }];
     [rows addObject:@{ @"k": @"Added", @"v": k93_detailsDateString(b.addedAt) }];
     [rows addObject:@{ @"k": @"File Path", @"v": (b.filePath ?: @""), @"copy": @"1" }];
@@ -350,9 +376,10 @@ static NSString *k93_detailsDateString(double ts) {
     }
     cell.backgroundColor = self.theme.libraryCardColor;
     cell.textLabel.font = [UIFont systemFontOfSize:15.5];
+    BOOL isAudio = K93BookFormatIsAudiobook(self.book.format);
     switch (indexPath.row) {
         case 0:
-            cell.textLabel.text = @"Open Book";
+            cell.textLabel.text = isAudio ? @"Listen to Audiobook" : @"Open Book";
             cell.textLabel.textColor = self.theme.accentColor;
             break;
         case 1:
@@ -360,11 +387,11 @@ static NSString *k93_detailsDateString(double ts) {
             cell.textLabel.textColor = self.theme.textColor;
             break;
         case 2:
-            cell.textLabel.text = @"Reset Reading Progress";
+            cell.textLabel.text = isAudio ? @"Reset Listening Progress" : @"Reset Reading Progress";
             cell.textLabel.textColor = self.theme.textColor;
             break;
         default:
-            cell.textLabel.text = @"Delete Book";
+            cell.textLabel.text = isAudio ? @"Delete Audiobook" : @"Delete Book";
             cell.textLabel.textColor = [UIColor colorWithRed:0.84 green:0.22 blue:0.20 alpha:1.0];
             break;
     }
@@ -375,7 +402,7 @@ static NSString *k93_detailsDateString(double ts) {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     if (indexPath.section == 0) {
         NSDictionary *row = self.metadataRows[(NSUInteger)indexPath.row];
-        if (row[@"copy"] != nil && [row[@"v"] length] > 0 && ![row[@"v"] isEqualToString:@"—"]) {
+        if (row[@"copy"] != nil && [row[@"v"] length] > 0 && ![row[@"v"] isEqualToString:@"-"]) {
             [UIPasteboard generalPasteboard].string = row[@"v"];
             NSString *orig = self.title;
             self.title = [NSString stringWithFormat:@"Copied %@", row[@"k"]];

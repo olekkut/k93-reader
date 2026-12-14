@@ -3,6 +3,15 @@
 
 FOUNDATION_EXPORT NSString *const K93DefaultDatabasePath;
 
+@interface K93DictionaryCacheRecord : NSObject <NSCopying>
+@property (nonatomic, copy) NSString *word;
+@property (nonatomic, copy) NSString *lang;
+@property (nonatomic, copy) NSString *phonetic;
+@property (nonatomic, copy) NSString *definitionsJSON;
+@property (nonatomic, copy) NSString *source;
+@property (nonatomic, assign) double updatedAt;
+@end
+
 /*
  * Thread-safe SQLite3 persistence layer backed by a dedicated serial dispatch queue.
  * Defaults to /var/mobile/Documents/K93Reader/library.sqlite; supports custom paths
@@ -16,6 +25,8 @@ FOUNDATION_EXPORT NSString *const K93DefaultDatabasePath;
 + (instancetype)sharedDatabase;
 - (instancetype)initWithPath:(NSString *)dbPath error:(NSError **)error;
 - (void)close;
+- (BOOL)checkpointWAL;
+- (BOOL)reloadFromDiskWithError:(NSError **)error;
 
 #pragma mark - Books
 - (K93Book *)upsertBook:(K93Book *)book;
@@ -30,19 +41,33 @@ FOUNDATION_EXPORT NSString *const K93DefaultDatabasePath;
                        progress:(double)progress;
 - (BOOL)updateCoverCachePath:(NSString *)coverPath forBookId:(int64_t)bookId;
 - (BOOL)updateTitle:(NSString *)title forBookId:(int64_t)bookId;
+- (BOOL)updateTitle:(NSString *)title author:(NSString *)author forBookId:(int64_t)bookId;
 - (BOOL)resetProgressForBookId:(int64_t)bookId;
 - (BOOL)deleteBookWithId:(int64_t)bookId;
 - (BOOL)deleteBookAtPath:(NSString *)filePath;
 
+#pragma mark - Audiobook Progress & Duration (Schema v3)
+- (BOOL)updateAudiobookDuration:(double)durationSeconds forBookId:(int64_t)bookId;
+- (BOOL)updateAudiobookPosition:(double)positionSeconds
+                       duration:(double)durationSeconds
+                 currentChapter:(NSInteger)currentChapter
+                       progress:(double)progress
+                      forBookId:(int64_t)bookId;
+- (BOOL)readAudiobookPosition:(double *)outPositionSeconds
+                     duration:(double *)outDurationSeconds
+                    forBookId:(int64_t)bookId;
+
 #pragma mark - Bookmarks
 - (K93Bookmark *)addBookmark:(K93Bookmark *)bookmark;
 - (NSArray<K93Bookmark *> *)bookmarksForBookId:(int64_t)bookId;
+- (NSArray<K93Bookmark *> *)allBookmarks;
 - (BOOL)deleteBookmarkWithId:(int64_t)bookmarkId;
 
 #pragma mark - Highlights
 - (K93Highlight *)addHighlight:(K93Highlight *)highlight;
 - (BOOL)updateHighlightNote:(NSString *)note forHighlightId:(int64_t)highlightId;
 - (NSArray<K93Highlight *> *)highlightsForBookId:(int64_t)bookId;
+- (NSArray<K93Highlight *> *)allHighlights;
 - (BOOL)deleteHighlightWithId:(int64_t)highlightId;
 
 #pragma mark - Per-Book Settings
@@ -59,5 +84,12 @@ FOUNDATION_EXPORT NSString *const K93DefaultDatabasePath;
 - (BOOL)invalidateChapterCacheForBookId:(int64_t)bookId;
 - (BOOL)clearChapterCache;
 - (NSInteger)chapterCacheCount;
+
+#pragma mark - Dictionary Cache (Schema v3)
+- (K93DictionaryCacheRecord *)dictionaryCacheForWord:(NSString *)word lang:(NSString *)lang;
+- (BOOL)upsertDictionaryCache:(K93DictionaryCacheRecord *)record;
+- (BOOL)deleteDictionaryCacheForWord:(NSString *)word lang:(NSString *)lang;
+- (BOOL)clearDictionaryCache;
+- (NSInteger)dictionaryCacheCount;
 
 @end

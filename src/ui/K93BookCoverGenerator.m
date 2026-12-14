@@ -20,6 +20,8 @@ static K93RGB k93_coverPaletteForFormat(K93BookFormat format) {
         case K93BookFormatCBZ:  return (K93RGB){ 0.45, 0.22, 0.56 }; /* Deep Plum */
         case K93BookFormatMD:   return (K93RGB){ 0.15, 0.45, 0.34 }; /* Forest Green */
         case K93BookFormatTXT:  return (K93RGB){ 0.32, 0.36, 0.41 }; /* Charcoal Linen */
+        case K93BookFormatM4B:  return (K93RGB){ 0.56, 0.24, 0.14 }; /* Studio Copper */
+        case K93BookFormatMP3:  return (K93RGB){ 0.50, 0.28, 0.16 }; /* Warm Bronze */
         default:                return (K93RGB){ 0.34, 0.36, 0.40 };
     }
 }
@@ -69,6 +71,8 @@ static NSUInteger k93_stableHash(NSString *str) {
         case K93BookFormatCBZ:  return [UIColor colorWithRed:0.55 green:0.27 blue:0.70 alpha:1.0];
         case K93BookFormatMD:   return [UIColor colorWithRed:0.16 green:0.54 blue:0.39 alpha:1.0];
         case K93BookFormatTXT:  return [UIColor colorWithRed:0.42 green:0.45 blue:0.50 alpha:1.0];
+        case K93BookFormatM4B:  return [UIColor colorWithRed:0.74 green:0.31 blue:0.18 alpha:1.0];
+        case K93BookFormatMP3:  return [UIColor colorWithRed:0.66 green:0.36 blue:0.18 alpha:1.0];
         default:                return [UIColor colorWithRed:0.42 green:0.44 blue:0.48 alpha:1.0];
     }
 }
@@ -130,7 +134,10 @@ static NSUInteger k93_stableHash(NSString *str) {
 
     NSString *displayTitle = book.title.length > 0 ? book.title : (book.fileName ?: @"Untitled");
     NSString *displayAuthor = book.author ?: @"";
-    NSString *formatLabel = K93BookFormatBadgeTitle(book.format);
+    BOOL isAudio = K93BookFormatIsAudiobook(book.format);
+    NSString *formatLabel = isAudio
+        ? [NSString stringWithFormat:@"AUDIO / %@", K93BookFormatBadgeTitle(book.format)]
+        : K93BookFormatBadgeTitle(book.format);
 
     /* Subtle deterministic tonal shift so neighboring books of same format stay distinct */
     K93RGB base = k93_coverPaletteForFormat(book.format);
@@ -262,6 +269,26 @@ static NSUInteger k93_stableHash(NSString *str) {
         [[UIColor colorWithWhite:1.0 alpha:0.30] setFill];
         CGContextFillRect(ctx, CGRectMake(leftPad, ruleY, MIN(textW, 28.0), 1.5));
 
+        /* Subtle headphone/waveform badge on audiobook fallback covers */
+        if (isAudio) {
+            CGFloat emblemR = MAX(8.0, MIN(14.0, floor(w * 0.085)));
+            CGFloat cx = w - rightPad - emblemR - 2.0;
+            CGFloat cy = topY + emblemR * 0.85;
+            CGContextSaveGState(ctx);
+            CGContextSetStrokeColorWithColor(ctx, [UIColor colorWithWhite:1.0 alpha:0.42].CGColor);
+            CGContextSetLineWidth(ctx, MAX(1.3, emblemR * 0.16));
+            CGContextSetLineCap(ctx, kCGLineCapRound);
+            CGContextAddArc(ctx, cx, cy, emblemR * 0.72, (CGFloat)M_PI, 0.0f, 0);
+            CGContextStrokePath(ctx);
+            /* Ear cups */
+            CGFloat cupW = MAX(2.5, emblemR * 0.28);
+            CGFloat cupH = MAX(5.0, emblemR * 0.56);
+            [[UIColor colorWithWhite:1.0 alpha:0.42] setFill];
+            CGContextFillRect(ctx, CGRectMake(cx - emblemR * 0.72 - cupW * 0.5, cy, cupW, cupH));
+            CGContextFillRect(ctx, CGRectMake(cx + emblemR * 0.72 - cupW * 0.5, cy, cupW, cupH));
+            CGContextRestoreGState(ctx);
+        }
+
         /* Typeset book title (adaptive font size based on length & cover width) */
         CGFloat baseTitleSize = floor(w * 0.118);
         if (displayTitle.length > 48) {
@@ -292,8 +319,15 @@ static NSUInteger k93_stableHash(NSString *str) {
                         attributes:titleAttrs
                            context:nil];
 
-        /* Bottom hairline + Author credit */
-        if (displayAuthor.length > 0) {
+        /* Bottom hairline + Author credit (or audiobook duration fallback) */
+        NSString *footerText = displayAuthor;
+        if (isAudio && book.durationSeconds > 1.0) {
+            NSString *dur = K93FormatDurationSeconds(book.durationSeconds);
+            footerText = (displayAuthor.length > 0)
+                ? [NSString stringWithFormat:@"%@ (%@)", displayAuthor, dur]
+                : [NSString stringWithFormat:@"Duration %@", dur];
+        }
+        if (footerText.length > 0) {
             CGFloat authorFontSize = MAX(9.0, MIN(13.0, floor(w * 0.078)));
             UIFont *authorFont = [UIFont fontWithName:@"Georgia-Italic" size:authorFontSize]
                               ?: [UIFont italicSystemFontOfSize:authorFontSize];
@@ -313,10 +347,10 @@ static NSUInteger k93_stableHash(NSString *str) {
 
             CGFloat authorY = bottomRuleY + 5.0;
             CGFloat authorH = MAX(14.0, h - authorY - floor(h * 0.055));
-            [displayAuthor drawWithRect:CGRectMake(leftPad, authorY, textW, authorH)
-                                options:(NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingTruncatesLastVisibleLine)
-                             attributes:authorAttrs
-                                context:nil];
+            [footerText drawWithRect:CGRectMake(leftPad, authorY, textW, authorH)
+                             options:(NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingTruncatesLastVisibleLine)
+                          attributes:authorAttrs
+                             context:nil];
         }
     }
 

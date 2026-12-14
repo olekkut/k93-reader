@@ -45,6 +45,60 @@ BOOL K93BookFormatIsAudiobook(K93BookFormat format) {
     return (format == K93BookFormatM4B || format == K93BookFormatMP3);
 }
 
+K93MediaScope K93MediaScopeForBookFormat(K93BookFormat format) {
+    switch (format) {
+        case K93BookFormatEPUB:
+        case K93BookFormatFB2:
+        case K93BookFormatMOBI:
+        case K93BookFormatRTF:
+        case K93BookFormatMD:
+        case K93BookFormatTXT:
+        case K93BookFormatHTML:
+        case K93BookFormatDOCX:
+            return K93MediaScopeBooks;
+        case K93BookFormatPDF:
+        case K93BookFormatDjVu:
+            return K93MediaScopeDocuments;
+        case K93BookFormatCBZ:
+            return K93MediaScopeComics;
+        case K93BookFormatM4B:
+        case K93BookFormatMP3:
+            return K93MediaScopeAudio;
+        default:
+            return K93MediaScopeBooks;
+    }
+}
+
+NSString *K93CropRectToString(CGRect rect) {
+    if (rect.size.width <= 0.001 || rect.size.height <= 0.001) {
+        return @"";
+    }
+    CGFloat x = fmax(0.0, fmin(1.0, rect.origin.x));
+    CGFloat y = fmax(0.0, fmin(1.0, rect.origin.y));
+    CGFloat w = fmax(0.01, fmin(1.0 - x, rect.size.width));
+    CGFloat h = fmax(0.01, fmin(1.0 - y, rect.size.height));
+    return [NSString stringWithFormat:@"%.4f,%.4f,%.4f,%.4f", (double)x, (double)y, (double)w, (double)h];
+}
+
+CGRect K93CropRectFromString(NSString *str) {
+    if (str.length == 0) return CGRectZero;
+    NSArray<NSString *> *parts = [str componentsSeparatedByString:@","];
+    if (parts.count != 4) return CGRectZero;
+    double x = [parts[0] doubleValue];
+    double y = [parts[1] doubleValue];
+    double w = [parts[2] doubleValue];
+    double h = [parts[3] doubleValue];
+    if (isnan(x) || isnan(y) || isnan(w) || isnan(h) || w <= 0.001 || h <= 0.001) {
+        return CGRectZero;
+    }
+    if (x < 0.0) x = 0.0;
+    if (y < 0.0) y = 0.0;
+    if (x >= 1.0 || y >= 1.0) return CGRectZero;
+    if (w > 1.0 - x) w = 1.0 - x;
+    if (h > 1.0 - y) h = 1.0 - y;
+    return CGRectMake((CGFloat)x, (CGFloat)y, (CGFloat)w, (CGFloat)h);
+}
+
 NSString *K93BookFormatBadgeTitle(K93BookFormat format) {
     switch (format) {
         case K93BookFormatEPUB: return @"EPUB";
@@ -140,6 +194,11 @@ NSString *K93FormatISOTimestamp(double epochSeconds) {
     self = [super init];
     if (self) {
         _playbackRate = 1.0;
+        _seriesName = @"";
+        _seriesIndex = 0.0;
+        _readingStatus = K93ReadingStatusUnread;
+        _tags = @"";
+        _folderRelPath = @"";
     }
     return self;
 }
@@ -167,11 +226,104 @@ NSString *K93FormatISOTimestamp(double epochSeconds) {
     c.playbackRate = self.playbackRate;
     c.lastOpened = self.lastOpened;
     c.addedAt = self.addedAt;
+    c.seriesName = self.seriesName;
+    c.seriesIndex = self.seriesIndex;
+    c.readingStatus = self.readingStatus;
+    c.tags = self.tags;
+    c.folderRelPath = self.folderRelPath;
     return c;
 }
 
 - (BOOL)isAudiobook {
     return K93BookFormatIsAudiobook(self.format);
+}
+
+@end
+
+@implementation K93Collection
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _name = @"";
+    }
+    return self;
+}
+
+- (id)copyWithZone:(NSZone *)zone {
+    K93Collection *c = [[[self class] allocWithZone:zone] init];
+    c.collectionId = self.collectionId;
+    c.name = self.name;
+    c.createdAt = self.createdAt;
+    c.bookCount = self.bookCount;
+    return c;
+}
+
+@end
+
+@implementation K93CustomFontRecord
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _familyName = @"";
+        _styleName = @"";
+        _postscriptName = @"";
+        _filePath = @"";
+    }
+    return self;
+}
+
+- (id)copyWithZone:(NSZone *)zone {
+    K93CustomFontRecord *c = [[[self class] allocWithZone:zone] init];
+    c.fontId = self.fontId;
+    c.familyName = self.familyName;
+    c.styleName = self.styleName;
+    c.postscriptName = self.postscriptName;
+    c.filePath = self.filePath;
+    c.fileSize = self.fileSize;
+    c.addedAt = self.addedAt;
+    return c;
+}
+
+@end
+
+@implementation K93LibraryFTSHit
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _entityType = @"book";
+        _snippet = @"";
+    }
+    return self;
+}
+
+- (id)copyWithZone:(NSZone *)zone {
+    K93LibraryFTSHit *c = [[[self class] allocWithZone:zone] init];
+    c.entityType = self.entityType;
+    c.bookId = self.bookId;
+    c.snippet = self.snippet;
+    return c;
+}
+
+@end
+
+@implementation K93ActiveBookFTSHit
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _snippet = @"";
+    }
+    return self;
+}
+
+- (id)copyWithZone:(NSZone *)zone {
+    K93ActiveBookFTSHit *c = [[[self class] allocWithZone:zone] init];
+    c.chapterIndex = self.chapterIndex;
+    c.snippet = self.snippet;
+    return c;
 }
 
 @end
@@ -314,7 +466,40 @@ NSString *K93FormatISOTimestamp(double epochSeconds) {
     s.twoPageSpread = NO;
     s.showFooter = YES;
     s.rememberPerBook = NO;
+    s.oddCrop = @"";
+    s.evenCrop = @"";
+    s.articleFlow = K93ArticleFlowModeOff;
+    s.zoomLock = NO;
+    s.scanContrast = 1.0;
+    s.scanWhiteClip = 255;
+    s.inkBoldness = K93InkBoldnessOff;
     return s;
+}
+
+- (void)setPdfCropMode:(K93PDFCropMode)pdfCropMode {
+    _pdfCropMode = pdfCropMode;
+    _cropMode = (NSInteger)pdfCropMode;
+}
+
+- (void)setCropMode:(NSInteger)cropMode {
+    _cropMode = cropMode;
+    _pdfCropMode = (K93PDFCropMode)cropMode;
+}
+
+- (CGRect)oddCropRect {
+    return K93CropRectFromString(_oddCrop);
+}
+
+- (void)setOddCropRect:(CGRect)oddCropRect {
+    _oddCrop = [K93CropRectToString(oddCropRect) copy];
+}
+
+- (CGRect)evenCropRect {
+    return K93CropRectFromString(_evenCrop);
+}
+
+- (void)setEvenCropRect:(CGRect)evenCropRect {
+    _evenCrop = [K93CropRectToString(evenCropRect) copy];
 }
 
 - (id)copyWithZone:(NSZone *)zone {
@@ -333,6 +518,13 @@ NSString *K93FormatISOTimestamp(double epochSeconds) {
     c.twoPageSpread = self.twoPageSpread;
     c.showFooter = self.showFooter;
     c.rememberPerBook = self.rememberPerBook;
+    c.oddCrop = self.oddCrop;
+    c.evenCrop = self.evenCrop;
+    c.articleFlow = self.articleFlow;
+    c.zoomLock = self.zoomLock;
+    c.scanContrast = self.scanContrast;
+    c.scanWhiteClip = self.scanWhiteClip;
+    c.inkBoldness = self.inkBoldness;
     return c;
 }
 
@@ -441,6 +633,8 @@ NSString *K93FormatISOTimestamp(double epochSeconds) {
         _title = @"";
         _author = @"";
         _language = @"";
+        _seriesName = @"";
+        _seriesIndex = 0.0;
         _chapters = @[];
         _tableOfContents = @[];
     }

@@ -1,9 +1,333 @@
 #include "K93SQLiteSchema.h"
 
+#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <unistd.h>
+
+/* =========================================================================
+ * Deterministic UTF-8 Folding & FTS4 Prefix Query Builder (C99)
+ * ========================================================================= */
+
+static size_t k93_utf8_decode_one(const unsigned char *s, uint32_t *out_cp) {
+    unsigned char b0 = s[0];
+    if (b0 == 0) {
+        *out_cp = 0;
+        return 0;
+    }
+    if (b0 < 0x80) {
+        *out_cp = b0;
+        return 1;
+    }
+    if ((b0 & 0xE0) == 0xC0) {
+        unsigned char b1 = s[1];
+        if ((b1 & 0xC0) != 0x80) { *out_cp = 0xFFFD; return 1; }
+        uint32_t cp = ((uint32_t)(b0 & 0x1F) << 6) | (uint32_t)(b1 & 0x3F);
+        if (cp < 0x80) { *out_cp = 0xFFFD; return 2; }
+        *out_cp = cp;
+        return 2;
+    }
+    if ((b0 & 0xF0) == 0xE0) {
+        unsigned char b1 = s[1];
+        if ((b1 & 0xC0) != 0x80) { *out_cp = 0xFFFD; return 1; }
+        unsigned char b2 = s[2];
+        if ((b2 & 0xC0) != 0x80) { *out_cp = 0xFFFD; return 2; }
+        uint32_t cp = ((uint32_t)(b0 & 0x0F) << 12) |
+                      ((uint32_t)(b1 & 0x3F) << 6) |
+                      (uint32_t)(b2 & 0x3F);
+        if (cp < 0x800) { *out_cp = 0xFFFD; return 3; }
+        *out_cp = cp;
+        return 3;
+    }
+    if ((b0 & 0xF8) == 0xF0) {
+        unsigned char b1 = s[1];
+        if ((b1 & 0xC0) != 0x80) { *out_cp = 0xFFFD; return 1; }
+        unsigned char b2 = s[2];
+        if ((b2 & 0xC0) != 0x80) { *out_cp = 0xFFFD; return 2; }
+        unsigned char b3 = s[3];
+        if ((b3 & 0xC0) != 0x80) { *out_cp = 0xFFFD; return 3; }
+        uint32_t cp = ((uint32_t)(b0 & 0x07) << 18) |
+                      ((uint32_t)(b1 & 0x3F) << 12) |
+                      ((uint32_t)(b2 & 0x3F) << 6) |
+                      (uint32_t)(b3 & 0x3F);
+        if (cp < 0x10000 || cp > 0x10FFFF) { *out_cp = 0xFFFD; return 4; }
+        *out_cp = cp;
+        return 4;
+    }
+    *out_cp = 0xFFFD;
+    return 1;
+}
+
+static size_t k93_utf8_encode_one(uint32_t cp, char out[4]) {
+    if (cp < 0x80) {
+        out[0] = (char)cp;
+        return 1;
+    }
+    if (cp < 0x800) {
+        out[0] = (char)(0xC0 | (cp >> 6));
+        out[1] = (char)(0x80 | (cp & 0x3F));
+        return 2;
+    }
+    if (cp < 0x10000) {
+        out[0] = (char)(0xE0 | (cp >> 12));
+        out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[2] = (char)(0x80 | (cp & 0x3F));
+        return 3;
+    }
+    if (cp <= 0x10FFFF) {
+        out[0] = (char)(0xF0 | (cp >> 18));
+        out[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+        out[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[3] = (char)(0x80 | (cp & 0x3F));
+        return 4;
+    }
+    return 0;
+}
+
+static int k93_is_combining_mark(uint32_t cp) {
+    return (cp >= 0x0300 && cp <= 0x036F) ||
+           (cp >= 0x1AB0 && cp <= 0x1AFF) ||
+           (cp >= 0x1DC0 && cp <= 0x1DFF) ||
+           (cp >= 0xFE20 && cp <= 0xFE2F);
+}
+
+static int k93_is_unicode_sep_or_punct(uint32_t cp) {
+    if (cp <= 0x7F) {
+        if ((cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z') || (cp >= '0' && cp <= '9')) {
+            return 0;
+        }
+        return 1;
+    }
+    if (cp >= 0x0080 && cp <= 0x00BF) return 1; /* NBSP, guillemets, symbols, punctuation */
+    if (cp == 0x00D7 || cp == 0x00F7) return 1; /* multiplication / division */
+    if (cp >= 0x2000 && cp <= 0x206F) return 1; /* General Punctuation (dashes, quotes, bullets) */
+    if (cp >= 0x2190 && cp <= 0x27BF) return 1; /* Arrows, math, box drawing, dingbats */
+    if (cp >= 0x3000 && cp <= 0x303F) return 1; /* CJK punctuation & ideographic space */
+    if (cp == 0xFEFF || cp == 0xFFFD) return 1; /* BOM / replacement */
+    if (cp >= 0xFF01 && cp <= 0xFF0F) return 1; /* Fullwidth punctuation */
+    if (cp >= 0xFF1A && cp <= 0xFF20) return 1;
+    if (cp >= 0xFF3B && cp <= 0xFF40) return 1;
+    if (cp >= 0xFF5B && cp <= 0xFF65) return 1;
+    return 0;
+}
+
+/* Maps a Latin-1 Supplement or Latin Extended-A/B codepoint to 1-2 ASCII chars.
+ * Returns number of bytes written to dst (0 if unhandled). */
+static size_t k93_fold_latin_cp(uint32_t cp, char dst[4]) {
+    switch (cp) {
+        /* Latin-1 Supplement (0x00C0..0x00FF) */
+        case 0x00C0: case 0x00C1: case 0x00C2: case 0x00C3: case 0x00C4: case 0x00C5:
+        case 0x00E0: case 0x00E1: case 0x00E2: case 0x00E3: case 0x00E4: case 0x00E5:
+            dst[0] = 'a'; return 1;
+        case 0x00C6: case 0x00E6:
+            dst[0] = 'a'; dst[1] = 'e'; return 2;
+        case 0x00C7: case 0x00E7:
+            dst[0] = 'c'; return 1;
+        case 0x00C8: case 0x00C9: case 0x00CA: case 0x00CB:
+        case 0x00E8: case 0x00E9: case 0x00EA: case 0x00EB:
+            dst[0] = 'e'; return 1;
+        case 0x00CC: case 0x00CD: case 0x00CE: case 0x00CF:
+        case 0x00EC: case 0x00ED: case 0x00EE: case 0x00EF:
+            dst[0] = 'i'; return 1;
+        case 0x00D0: case 0x00F0:
+            dst[0] = 'd'; return 1;
+        case 0x00D1: case 0x00F1:
+            dst[0] = 'n'; return 1;
+        case 0x00D2: case 0x00D3: case 0x00D4: case 0x00D5: case 0x00D6: case 0x00D8:
+        case 0x00F2: case 0x00F3: case 0x00F4: case 0x00F5: case 0x00F6: case 0x00F8:
+            dst[0] = 'o'; return 1;
+        case 0x00D9: case 0x00DA: case 0x00DB: case 0x00DC:
+        case 0x00F9: case 0x00FA: case 0x00FB: case 0x00FC:
+            dst[0] = 'u'; return 1;
+        case 0x00DD: case 0x00FD: case 0x00FF:
+            dst[0] = 'y'; return 1;
+        case 0x00DE: case 0x00FE:
+            dst[0] = 't'; dst[1] = 'h'; return 2;
+        case 0x00DF: case 0x1E9E: /* German sharp s */
+            dst[0] = 's'; dst[1] = 's'; return 2;
+
+        /* Latin Extended-A (0x0100..0x017F) including all Polish diacritics */
+        case 0x0100: case 0x0101: case 0x0102: case 0x0103: case 0x0104: case 0x0105:
+            dst[0] = 'a'; return 1;
+        case 0x0106: case 0x0107: case 0x0108: case 0x0109: case 0x010A: case 0x010B:
+        case 0x010C: case 0x010D:
+            dst[0] = 'c'; return 1;
+        case 0x010E: case 0x010F: case 0x0110: case 0x0111:
+            dst[0] = 'd'; return 1;
+        case 0x0112: case 0x0113: case 0x0114: case 0x0115: case 0x0116: case 0x0117:
+        case 0x0118: case 0x0119: case 0x011A: case 0x011B:
+            dst[0] = 'e'; return 1;
+        case 0x011C: case 0x011D: case 0x011E: case 0x011F: case 0x0120: case 0x0121:
+        case 0x0122: case 0x0123:
+            dst[0] = 'g'; return 1;
+        case 0x0124: case 0x0125: case 0x0126: case 0x0127:
+            dst[0] = 'h'; return 1;
+        case 0x0128: case 0x0129: case 0x012A: case 0x012B: case 0x012C: case 0x012D:
+        case 0x012E: case 0x012F: case 0x0130: case 0x0131:
+            dst[0] = 'i'; return 1;
+        case 0x0132: case 0x0133:
+            dst[0] = 'i'; dst[1] = 'j'; return 2;
+        case 0x0134: case 0x0135:
+            dst[0] = 'j'; return 1;
+        case 0x0136: case 0x0137: case 0x0138:
+            dst[0] = 'k'; return 1;
+        case 0x0139: case 0x013A: case 0x013B: case 0x013C: case 0x013D: case 0x013E:
+        case 0x013F: case 0x0140: case 0x0141: case 0x0142: /* Polish L-stroke / l-stroke */
+            dst[0] = 'l'; return 1;
+        case 0x0143: case 0x0144: case 0x0145: case 0x0146: case 0x0147: case 0x0148:
+        case 0x0149: case 0x014A: case 0x014B:
+            dst[0] = 'n'; return 1;
+        case 0x014C: case 0x014D: case 0x014E: case 0x014F: case 0x0150: case 0x0151:
+            dst[0] = 'o'; return 1;
+        case 0x0152: case 0x0153:
+            dst[0] = 'o'; dst[1] = 'e'; return 2;
+        case 0x0154: case 0x0155: case 0x0156: case 0x0157: case 0x0158: case 0x0159:
+            dst[0] = 'r'; return 1;
+        case 0x015A: case 0x015B: case 0x015C: case 0x015D: case 0x015E: case 0x015F:
+        case 0x0160: case 0x0161: case 0x017F: case 0x0218: case 0x0219:
+            dst[0] = 's'; return 1;
+        case 0x0162: case 0x0163: case 0x0164: case 0x0165: case 0x0166: case 0x0167:
+        case 0x021A: case 0x021B:
+            dst[0] = 't'; return 1;
+        case 0x0168: case 0x0169: case 0x016A: case 0x016B: case 0x016C: case 0x016D:
+        case 0x016E: case 0x016F: case 0x0170: case 0x0171: case 0x0172: case 0x0173:
+            dst[0] = 'u'; return 1;
+        case 0x0174: case 0x0175:
+            dst[0] = 'w'; return 1;
+        case 0x0176: case 0x0177: case 0x0178:
+            dst[0] = 'y'; return 1;
+        case 0x0179: case 0x017A: case 0x017B: case 0x017C: case 0x017D: case 0x017E:
+            dst[0] = 'z'; return 1;
+        default:
+            return 0;
+    }
+}
+
+size_t k93_fold_utf8(const char *src, char *out_buf, size_t out_cap) {
+    if (out_buf == NULL || out_cap == 0) {
+        return 0;
+    }
+    out_buf[0] = '\0';
+    if (src == NULL || src[0] == '\0') {
+        return 0;
+    }
+
+    const unsigned char *p = (const unsigned char *)src;
+    size_t out_len = 0;
+    size_t max_len = out_cap - 1;
+    int pending_space = 0;
+
+    while (*p != '\0') {
+        uint32_t cp = 0;
+        size_t adv = k93_utf8_decode_one(p, &cp);
+        if (adv == 0) break;
+        p += adv;
+
+        if (k93_is_combining_mark(cp)) {
+            continue;
+        }
+
+        if (k93_is_unicode_sep_or_punct(cp)) {
+            if (out_len > 0) {
+                pending_space = 1;
+            }
+            continue;
+        }
+
+        char piece[4];
+        size_t piece_len = 0;
+
+        if (cp <= 0x7F) {
+            if (cp >= 'A' && cp <= 'Z') {
+                cp += ('a' - 'A');
+            }
+            piece[0] = (char)cp;
+            piece_len = 1;
+        } else {
+            piece_len = k93_fold_latin_cp(cp, piece);
+            if (piece_len == 0) {
+                /* Cyrillic folding */
+                if (cp == 0x0401 || cp == 0x0451) {
+                    /* Yo / yo -> Cyrillic small ie (U+0435) */
+                    cp = 0x0435;
+                } else if (cp >= 0x0410 && cp <= 0x042F) {
+                    cp += 0x20;
+                } else if (cp >= 0x0400 && cp <= 0x040F) {
+                    cp += 0x50;
+                } else if (cp == 0x0490) {
+                    cp = 0x0491;
+                } else if (cp >= 0x0460 && cp <= 0x04FF && (cp & 1u) == 0) {
+                    /* Extended Cyrillic uppercase pairs are even -> odd */
+                    cp += 1;
+                } else if (cp >= 0x0391 && cp <= 0x03AB) {
+                    /* Greek uppercase -> lowercase */
+                    cp += 0x20;
+                }
+                piece_len = k93_utf8_encode_one(cp, piece);
+            }
+        }
+
+        if (piece_len == 0) continue;
+
+        size_t need = piece_len + (pending_space ? 1u : 0u);
+        if (out_len + need > max_len) {
+            break;
+        }
+        if (pending_space) {
+            out_buf[out_len++] = ' ';
+            pending_space = 0;
+        }
+        memcpy(out_buf + out_len, piece, piece_len);
+        out_len += piece_len;
+    }
+
+    out_buf[out_len] = '\0';
+    return out_len;
+}
+
+size_t k93_fts4_build_prefix_query(const char *raw_query, char *out_buf, size_t out_cap) {
+    if (out_buf == NULL || out_cap == 0) {
+        return 0;
+    }
+    out_buf[0] = '\0';
+    if (raw_query == NULL || raw_query[0] == '\0') {
+        return 0;
+    }
+
+    char folded[512];
+    size_t flen = k93_fold_utf8(raw_query, folded, sizeof(folded));
+    if (flen == 0) {
+        return 0;
+    }
+
+    size_t out_len = 0;
+    size_t max_len = out_cap - 1;
+    const char *p = folded;
+    while (*p != '\0') {
+        while (*p == ' ') p++;
+        if (*p == '\0') break;
+        const char *tok_start = p;
+        while (*p != '\0' && *p != ' ') p++;
+        size_t tok_len = (size_t)(p - tok_start);
+        if (tok_len == 0) continue;
+
+        size_t need = tok_len + 1u + (out_len > 0 ? 1u : 0u); /* [space] + token + '*' */
+        if (out_len + need > max_len) {
+            break;
+        }
+        if (out_len > 0) {
+            out_buf[out_len++] = ' ';
+        }
+        memcpy(out_buf + out_len, tok_start, tok_len);
+        out_len += tok_len;
+        out_buf[out_len++] = '*';
+    }
+
+    out_buf[out_len] = '\0';
+    return out_len;
+}
 
 static void k93_set_err(char *err_buf, size_t err_cap, const char *msg) {
     if (err_buf != NULL && err_cap > 0) {
@@ -177,6 +501,141 @@ static const char *k93_migration_v4_finalize_sql =
     "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version', '4');"
     "PRAGMA user_version = 4;";
 
+static const char *k93_migration_v5_tables_sql =
+    "CREATE TABLE IF NOT EXISTS collections ("
+    "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+    "  name TEXT NOT NULL UNIQUE,"
+    "  created_at REAL NOT NULL DEFAULT 0"
+    ");"
+    "CREATE TABLE IF NOT EXISTS book_collections ("
+    "  book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,"
+    "  collection_id INTEGER NOT NULL REFERENCES collections(id) ON DELETE CASCADE,"
+    "  PRIMARY KEY (book_id, collection_id)"
+    ");"
+    "CREATE INDEX IF NOT EXISTS idx_book_collections_col ON book_collections(collection_id);"
+    "CREATE TABLE IF NOT EXISTS custom_fonts ("
+    "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+    "  family_name TEXT NOT NULL DEFAULT '',"
+    "  style_name TEXT NOT NULL DEFAULT '',"
+    "  postscript_name TEXT NOT NULL UNIQUE,"
+    "  file_path TEXT NOT NULL UNIQUE,"
+    "  file_size INTEGER NOT NULL DEFAULT 0,"
+    "  added_at REAL NOT NULL DEFAULT 0"
+    ");"
+    "CREATE INDEX IF NOT EXISTS idx_custom_fonts_family ON custom_fonts(family_name COLLATE NOCASE);"
+    "CREATE VIRTUAL TABLE IF NOT EXISTS library_fts USING fts4(entity_type, book_id, folded_text, tokenize=simple);"
+    "CREATE VIRTUAL TABLE IF NOT EXISTS active_book_fts USING fts4(chapter_idx, folded_body, tokenize=simple);";
+
+static const char *k93_migration_v5_indexes_and_backfill_sql =
+    "CREATE INDEX IF NOT EXISTS idx_books_series ON books(series_name COLLATE NOCASE, series_index ASC);"
+    "CREATE INDEX IF NOT EXISTS idx_books_status ON books(reading_status);"
+    "UPDATE books SET reading_status = CASE "
+    "  WHEN progress >= 0.98 THEN 2 "
+    "  WHEN progress > 0.0 OR last_opened > 0.0 THEN 1 "
+    "  ELSE 0 END "
+    "WHERE reading_status = 0 AND (progress > 0.0 OR last_opened > 0.0);"
+    "UPDATE book_settings SET crop_mode = pdf_crop_mode "
+    "WHERE crop_mode = 0 AND pdf_crop_mode != 0;";
+
+static const char *k93_migration_v5_finalize_sql =
+    "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version', '5');"
+    "PRAGMA user_version = 5;";
+
+static int k93_backfill_library_fts_v5(sqlite3 *db, char *err_buf, size_t err_cap) {
+    int rc = k93_exec_sql(db, "DELETE FROM library_fts;", err_buf, err_cap);
+    if (rc != SQLITE_OK) return rc;
+
+    sqlite3_stmt *ins = NULL;
+    rc = sqlite3_prepare_v2(db,
+                            "INSERT INTO library_fts(entity_type, book_id, folded_text) VALUES(?, ?, ?);",
+                            -1, &ins, NULL);
+    if (rc != SQLITE_OK) {
+        k93_set_err(err_buf, err_cap, sqlite3_errmsg(db));
+        return rc;
+    }
+
+    char raw_buf[4096];
+    char fold_buf[4096];
+
+    /* 1. Backfill books */
+    sqlite3_stmt *sel = NULL;
+    if (sqlite3_prepare_v2(db,
+                           "SELECT id, title, author, series_name, tags, filename FROM books;",
+                           -1, &sel, NULL) == SQLITE_OK) {
+        while (sqlite3_step(sel) == SQLITE_ROW) {
+            sqlite3_int64 book_id = sqlite3_column_int64(sel, 0);
+            const char *title = (const char *)sqlite3_column_text(sel, 1);
+            const char *author = (const char *)sqlite3_column_text(sel, 2);
+            const char *series = (const char *)sqlite3_column_text(sel, 3);
+            const char *tags = (const char *)sqlite3_column_text(sel, 4);
+            const char *fname = (const char *)sqlite3_column_text(sel, 5);
+            snprintf(raw_buf, sizeof(raw_buf), "%s %s %s %s %s",
+                     title ? title : "", author ? author : "",
+                     series ? series : "", tags ? tags : "", fname ? fname : "");
+            if (k93_fold_utf8(raw_buf, fold_buf, sizeof(fold_buf)) > 0) {
+                sqlite3_reset(ins);
+                sqlite3_bind_text(ins, 1, "book", -1, SQLITE_STATIC);
+                sqlite3_bind_int64(ins, 2, book_id);
+                sqlite3_bind_text(ins, 3, fold_buf, -1, SQLITE_TRANSIENT);
+                (void)sqlite3_step(ins);
+            }
+        }
+        sqlite3_finalize(sel);
+    }
+
+    /* 2. Backfill highlights & notes */
+    sel = NULL;
+    if (sqlite3_prepare_v2(db,
+                           "SELECT book_id, selected_text, note FROM highlights;",
+                           -1, &sel, NULL) == SQLITE_OK) {
+        while (sqlite3_step(sel) == SQLITE_ROW) {
+            sqlite3_int64 book_id = sqlite3_column_int64(sel, 0);
+            const char *sel_txt = (const char *)sqlite3_column_text(sel, 1);
+            const char *note_txt = (const char *)sqlite3_column_text(sel, 2);
+            if (sel_txt && k93_fold_utf8(sel_txt, fold_buf, sizeof(fold_buf)) > 0) {
+                sqlite3_reset(ins);
+                sqlite3_bind_text(ins, 1, "highlight", -1, SQLITE_STATIC);
+                sqlite3_bind_int64(ins, 2, book_id);
+                sqlite3_bind_text(ins, 3, fold_buf, -1, SQLITE_TRANSIENT);
+                (void)sqlite3_step(ins);
+            }
+            if (note_txt && k93_fold_utf8(note_txt, fold_buf, sizeof(fold_buf)) > 0) {
+                sqlite3_reset(ins);
+                sqlite3_bind_text(ins, 1, "note", -1, SQLITE_STATIC);
+                sqlite3_bind_int64(ins, 2, book_id);
+                sqlite3_bind_text(ins, 3, fold_buf, -1, SQLITE_TRANSIENT);
+                (void)sqlite3_step(ins);
+            }
+        }
+        sqlite3_finalize(sel);
+    }
+
+    /* 3. Backfill audio_notes */
+    sel = NULL;
+    if (sqlite3_prepare_v2(db,
+                           "SELECT book_id, chapter_title, note FROM audio_notes;",
+                           -1, &sel, NULL) == SQLITE_OK) {
+        while (sqlite3_step(sel) == SQLITE_ROW) {
+            sqlite3_int64 book_id = sqlite3_column_int64(sel, 0);
+            const char *chap = (const char *)sqlite3_column_text(sel, 1);
+            const char *note_txt = (const char *)sqlite3_column_text(sel, 2);
+            snprintf(raw_buf, sizeof(raw_buf), "%s %s",
+                     chap ? chap : "", note_txt ? note_txt : "");
+            if (k93_fold_utf8(raw_buf, fold_buf, sizeof(fold_buf)) > 0) {
+                sqlite3_reset(ins);
+                sqlite3_bind_text(ins, 1, "audio_note", -1, SQLITE_STATIC);
+                sqlite3_bind_int64(ins, 2, book_id);
+                sqlite3_bind_text(ins, 3, fold_buf, -1, SQLITE_TRANSIENT);
+                (void)sqlite3_step(ins);
+            }
+        }
+        sqlite3_finalize(sel);
+    }
+
+    sqlite3_finalize(ins);
+    return SQLITE_OK;
+}
+
 int k93_db_apply_migrations(sqlite3 *db, char *err_buf, size_t err_cap) {
     if (db == NULL) {
         k93_set_err(err_buf, err_cap, "db handle is NULL");
@@ -186,9 +645,11 @@ int k93_db_apply_migrations(sqlite3 *db, char *err_buf, size_t err_cap) {
     int rc = k93_exec_sql(db, "PRAGMA foreign_keys = ON;", err_buf, err_cap);
     if (rc != SQLITE_OK) return rc;
 
-    /* Enforce 1 MB SQLite page cache cap on every connection for 512 MB iPad 2 */
+    /* Enforce 1 MB SQLite page cache cap & file-backed temp store on 512 MB iPad 2 */
     rc = k93_exec_sql(db, "PRAGMA cache_size = -1024;", err_buf, err_cap);
     if (rc != SQLITE_OK) return rc;
+
+    (void)sqlite3_exec(db, "PRAGMA temp_store = FILE;", NULL, NULL, NULL);
 
     sqlite3_busy_timeout(db, 5000);
 
@@ -324,6 +785,71 @@ int k93_db_apply_migrations(sqlite3 *db, char *err_buf, size_t err_cap) {
         }
 
         rc = k93_exec_sql(db, k93_migration_v4_finalize_sql, err_buf, err_cap);
+        if (rc != SQLITE_OK) {
+            (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+            return rc;
+        }
+
+        rc = k93_exec_sql(db, "COMMIT;", err_buf, err_cap);
+        if (rc != SQLITE_OK) {
+            (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+            return rc;
+        }
+    }
+
+    if (version < 5) {
+        rc = k93_exec_sql(db, "BEGIN IMMEDIATE;", err_buf, err_cap);
+        if (rc != SQLITE_OK) return rc;
+
+        rc = k93_exec_sql(db, k93_migration_v5_tables_sql, err_buf, err_cap);
+        if (rc != SQLITE_OK) {
+            (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+            return rc;
+        }
+
+        static const struct {
+            const char *table;
+            const char *col;
+            const char *ddl;
+        } v5_cols[] = {
+            { "books", "series_name",    "ALTER TABLE books ADD COLUMN series_name TEXT NOT NULL DEFAULT '';" },
+            { "books", "series_index",   "ALTER TABLE books ADD COLUMN series_index REAL NOT NULL DEFAULT 0.0;" },
+            { "books", "reading_status", "ALTER TABLE books ADD COLUMN reading_status INTEGER NOT NULL DEFAULT 0;" },
+            { "books", "tags",           "ALTER TABLE books ADD COLUMN tags TEXT NOT NULL DEFAULT '';" },
+            { "books", "folder_relpath", "ALTER TABLE books ADD COLUMN folder_relpath TEXT NOT NULL DEFAULT '';" },
+            { "book_settings", "crop_mode",       "ALTER TABLE book_settings ADD COLUMN crop_mode INTEGER NOT NULL DEFAULT 0;" },
+            { "book_settings", "odd_crop",        "ALTER TABLE book_settings ADD COLUMN odd_crop TEXT NOT NULL DEFAULT '';" },
+            { "book_settings", "even_crop",       "ALTER TABLE book_settings ADD COLUMN even_crop TEXT NOT NULL DEFAULT '';" },
+            { "book_settings", "article_flow",    "ALTER TABLE book_settings ADD COLUMN article_flow INTEGER NOT NULL DEFAULT 0;" },
+            { "book_settings", "zoom_lock",       "ALTER TABLE book_settings ADD COLUMN zoom_lock INTEGER NOT NULL DEFAULT 0;" },
+            { "book_settings", "scan_contrast",   "ALTER TABLE book_settings ADD COLUMN scan_contrast REAL NOT NULL DEFAULT 1.0;" },
+            { "book_settings", "scan_white_clip", "ALTER TABLE book_settings ADD COLUMN scan_white_clip INTEGER NOT NULL DEFAULT 255;" },
+            { "book_settings", "ink_boldness",    "ALTER TABLE book_settings ADD COLUMN ink_boldness INTEGER NOT NULL DEFAULT 0;" }
+        };
+
+        for (size_t i = 0; i < sizeof(v5_cols) / sizeof(v5_cols[0]); i++) {
+            if (!k93_table_has_column(db, v5_cols[i].table, v5_cols[i].col)) {
+                rc = k93_exec_sql(db, v5_cols[i].ddl, err_buf, err_cap);
+                if (rc != SQLITE_OK) {
+                    (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+                    return rc;
+                }
+            }
+        }
+
+        rc = k93_exec_sql(db, k93_migration_v5_indexes_and_backfill_sql, err_buf, err_cap);
+        if (rc != SQLITE_OK) {
+            (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+            return rc;
+        }
+
+        rc = k93_backfill_library_fts_v5(db, err_buf, err_cap);
+        if (rc != SQLITE_OK) {
+            (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+            return rc;
+        }
+
+        rc = k93_exec_sql(db, k93_migration_v5_finalize_sql, err_buf, err_cap);
         if (rc != SQLITE_OK) {
             (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
             return rc;

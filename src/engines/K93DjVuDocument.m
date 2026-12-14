@@ -1,4 +1,5 @@
 #import "K93DjVuDocument.h"
+#import "K93ArticleFlow.h"
 #import <math.h>
 #import <stdlib.h>
 #import <string.h>
@@ -47,7 +48,7 @@ static NSUInteger K93DjVuImageByteCost(UIImage *image) {
 @property (nonatomic, assign) NSInteger viewportW;
 @property (nonatomic, assign) NSInteger viewportH;
 @property (nonatomic, assign) K93PDFCropMode cropMode;
-@property (nonatomic, assign) K93ThemeMode theme;
+@property (nonatomic, assign) K93ScanEnhanceConfig enhanceConfig;
 @property (nonatomic, assign) CGRect cropRect;
 @property (nonatomic, strong) UIImage *image;
 @property (nonatomic, assign) NSUInteger byteCost;
@@ -98,58 +99,6 @@ static NSUInteger K93DjVuImageByteCost(UIImage *image) {
 @implementation K93DjVuDocument
 
 #if HAVE_DJVULIBRE
-
-#pragma mark - Theme Pixel LUT (Matches K93PDFDocument)
-
-static void K93DjVuApplyThemeLUT(uint8_t *rgba, size_t pixelCount, K93ThemeMode theme) {
-    if (theme == K93ThemeModeDay || rgba == NULL || pixelCount == 0) {
-        return;
-    }
-    if (theme == K93ThemeModeNight) {
-        uint8_t lutR[256], lutG[256], lutB[256];
-        for (int i = 0; i < 256; i++) {
-            int inv = 255 - i;
-            lutR[i] = (uint8_t)(26 + ((inv * 194) >> 8));
-            lutG[i] = (uint8_t)(26 + ((inv * 194) >> 8));
-            lutB[i] = (uint8_t)(30 + ((inv * 188) >> 8));
-        }
-        uint8_t *p = rgba;
-        for (size_t i = 0; i < pixelCount; i++, p += 4) {
-            p[0] = lutR[p[0]];
-            p[1] = lutG[p[1]];
-            p[2] = lutB[p[2]];
-        }
-    } else if (theme == K93ThemeModeSepia) {
-        uint8_t lutR[256], lutG[256], lutB[256];
-        for (int i = 0; i < 256; i++) {
-            lutR[i] = (uint8_t)((i * 246) >> 8);
-            lutG[i] = (uint8_t)((i * 234) >> 8);
-            lutB[i] = (uint8_t)((i * 206) >> 8);
-        }
-        uint8_t *p = rgba;
-        for (size_t i = 0; i < pixelCount; i++, p += 4) {
-            p[0] = lutR[p[0]];
-            p[1] = lutG[p[1]];
-            p[2] = lutB[p[2]];
-        }
-    } else if (theme == K93ThemeModeEInk) {
-        uint8_t lut[256];
-        for (int i = 0; i < 256; i++) {
-            int v = (i - 20) * 255 / 215;
-            if (v < 0) v = 0;
-            if (v > 255) v = 255;
-            lut[i] = (uint8_t)v;
-        }
-        uint8_t *p = rgba;
-        for (size_t i = 0; i < pixelCount; i++, p += 4) {
-            uint8_t g = (uint8_t)((p[0] * 77 + p[1] * 150 + p[2] * 29) >> 8);
-            uint8_t c = lut[g];
-            p[0] = c;
-            p[1] = c;
-            p[2] = c;
-        }
-    }
-}
 
 static void K93DjVuPumpMessages(ddjvu_context_t *ctx, BOOL wait) {
     if (ctx == NULL) return;
@@ -910,6 +859,40 @@ static NSString *K93DjVuStringFromUTF8(const char *s) {
 #endif
 }
 
+- (CGRect)cropRectForPage:(NSInteger)pageIndex
+                     mode:(K93PDFCropMode)cropMode
+              oddNormCrop:(CGRect)oddNormCrop
+             evenNormCrop:(CGRect)evenNormCrop {
+    if (pageIndex < 0 || pageIndex >= _pageCount) {
+        return CGRectZero;
+    }
+    if (cropMode == K93PDFCropModeManual || cropMode == K93PDFCropModeManualOddEven) {
+        CGRect fullRect = [self mediaBoxForPage:pageIndex];
+        if (CGRectIsEmpty(fullRect)) return CGRectZero;
+
+        CGRect norm = CGRectZero;
+        if (cropMode == K93PDFCropModeManual) {
+            norm = !CGRectIsEmpty(oddNormCrop) ? oddNormCrop : evenNormCrop;
+        } else {
+            BOOL isOddPage = ((pageIndex % 2) == 0);
+            norm = isOddPage ? oddNormCrop : evenNormCrop;
+        }
+        if (CGRectIsEmpty(norm) || norm.size.width <= 0.01 || norm.size.height <= 0.01) {
+            return fullRect;
+        }
+        K93NormRect raw = { (double)norm.origin.x, (double)norm.origin.y, (double)norm.size.width, (double)norm.size.height };
+        K93NormRect c = k93_norm_rect_clamp(raw);
+        /* DjVu page space uses top-left origin matching K93NormRect */
+        CGRect res = CGRectIntersection(CGRectMake((CGFloat)c.x * fullRect.size.width,
+                                                   (CGFloat)c.y * fullRect.size.height,
+                                                   (CGFloat)c.w * fullRect.size.width,
+                                                   (CGFloat)c.h * fullRect.size.height),
+                                        fullRect);
+        return CGRectIsEmpty(res) ? fullRect : res;
+    }
+    return [self autoCropBoxForPage:pageIndex mode:cropMode];
+}
+
 #pragma mark - LRU Bitmap Cache
 
 - (NSString *)cacheKeyForPage:(NSInteger)pageIndex
@@ -984,7 +967,7 @@ static NSString *K93DjVuStringFromUTF8(const char *s) {
                                           subRect:(CGRect)subRect
                                        pixelWidth:(NSInteger)outW
                                       pixelHeight:(NSInteger)outH
-                                            theme:(K93ThemeMode)theme
+                                    enhanceConfig:(K93ScanEnhanceConfig)enhanceConfig
                                       cancelCheck:(nullable BOOL (^)(void))cancelCheck
                                       outByteCost:(NSUInteger *)outByteCost CF_RETURNS_RETAINED {
     if (_document == NULL || _rgbaFormat == NULL || pageIndex < 0 || pageIndex >= _pageCount) {
@@ -1046,7 +1029,12 @@ static NSString *K93DjVuStringFromUTF8(const char *s) {
         memset(rgba, 255, totalBytes);
     }
 
-    K93DjVuApplyThemeLUT(rgba, (size_t)outW * (size_t)outH, theme);
+    [K93ScanEnhancer enhancePixels:rgba
+                             width:(size_t)outW
+                            height:(size_t)outH
+                       bytesPerRow:rowBytes
+                            layout:K93PixelLayoutRGBA
+                            config:enhanceConfig];
 
     CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
     CGBitmapInfo info = (CGBitmapInfo)(kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
@@ -1071,7 +1059,7 @@ static NSString *K93DjVuStringFromUTF8(const char *s) {
                               cropRect:(CGRect)cropRect
                             targetSize:(CGSize)targetSize
                                  scale:(CGFloat)scale
-                                 theme:(K93ThemeMode)theme
+                         enhanceConfig:(K93ScanEnhanceConfig)enhanceConfig
                            cancelCheck:(nullable BOOL (^)(void))cancelCheck
                            outByteCost:(NSUInteger *)outByteCost {
     CGRect fullRect = [self fullRectForPageLocked:pageIndex];
@@ -1105,7 +1093,7 @@ static NSString *K93DjVuStringFromUTF8(const char *s) {
                                                 subRect:cropRect
                                              pixelWidth:w
                                             pixelHeight:h
-                                                  theme:theme
+                                          enhanceConfig:enhanceConfig
                                             cancelCheck:cancelCheck
                                             outByteCost:outByteCost];
     if (cgImg == NULL) return nil;
@@ -1113,6 +1101,24 @@ static NSString *K93DjVuStringFromUTF8(const char *s) {
     UIImage *img = [UIImage imageWithCGImage:cgImg scale:effScale orientation:UIImageOrientationUp];
     CGImageRelease(cgImg);
     return img;
+}
+
+- (nullable UIImage *)renderPageLocked:(NSInteger)pageIndex
+                             usingPage:(nullable ddjvu_page_t *)providedPage
+                              cropRect:(CGRect)cropRect
+                            targetSize:(CGSize)targetSize
+                                 scale:(CGFloat)scale
+                                 theme:(K93ThemeMode)theme
+                           cancelCheck:(nullable BOOL (^)(void))cancelCheck
+                           outByteCost:(NSUInteger *)outByteCost {
+    return [self renderPageLocked:pageIndex
+                        usingPage:providedPage
+                         cropRect:cropRect
+                       targetSize:targetSize
+                            scale:scale
+                    enhanceConfig:K93ScanEnhanceConfigDefault(theme)
+                      cancelCheck:cancelCheck
+                      outByteCost:outByteCost];
 }
 
 - (nullable UIImage *)renderPageLocked:(NSInteger)pageIndex
@@ -1152,8 +1158,22 @@ static NSString *K93DjVuStringFromUTF8(const char *s) {
                                     pixelSize:(CGSize)pixelSize
                                         theme:(K93ThemeMode)theme
                                   cancelCheck:(nullable BOOL (^)(void))cancelCheck CF_RETURNS_RETAINED {
+    return [self createTileImageForPage:pageIndex
+                               cropRect:cropRect
+                         normalizedTile:normalizedTile
+                              pixelSize:pixelSize
+                          enhanceConfig:K93ScanEnhanceConfigDefault(theme)
+                            cancelCheck:cancelCheck];
+}
+
+- (nullable CGImageRef)createTileImageForPage:(NSInteger)pageIndex
+                                     cropRect:(CGRect)cropRect
+                               normalizedTile:(CGRect)normalizedTile
+                                    pixelSize:(CGSize)pixelSize
+                                enhanceConfig:(K93ScanEnhanceConfig)enhanceConfig
+                                  cancelCheck:(nullable BOOL (^)(void))cancelCheck CF_RETURNS_RETAINED {
 #if !HAVE_DJVULIBRE
-    (void)pageIndex; (void)cropRect; (void)normalizedTile; (void)pixelSize; (void)theme; (void)cancelCheck;
+    (void)pageIndex; (void)cropRect; (void)normalizedTile; (void)pixelSize; (void)enhanceConfig; (void)cancelCheck;
     return NULL;
 #else
     if (pageIndex < 0 || pageIndex >= _pageCount) return NULL;
@@ -1182,7 +1202,7 @@ static NSString *K93DjVuStringFromUTF8(const char *s) {
                                           subRect:sub
                                        pixelWidth:pxW
                                       pixelHeight:pxH
-                                            theme:theme
+                                    enhanceConfig:enhanceConfig
                                       cancelCheck:cancelCheck
                                       outByteCost:NULL];
     });
@@ -1237,18 +1257,30 @@ static NSString *K93DjVuStringFromUTF8(const char *s) {
                                    cropRect:(CGRect)cropRect
                                  targetSize:(CGSize)targetSize
                                       theme:(K93ThemeMode)theme {
+    return [self renderUnderlayForPage:pageIndex
+                              cropRect:cropRect
+                            targetSize:targetSize
+                         enhanceConfig:K93ScanEnhanceConfigDefault(theme)];
+}
+
+- (nullable UIImage *)renderUnderlayForPage:(NSInteger)pageIndex
+                                   cropRect:(CGRect)cropRect
+                                 targetSize:(CGSize)targetSize
+                              enhanceConfig:(K93ScanEnhanceConfig)enhanceConfig {
 #if !HAVE_DJVULIBRE
-    (void)pageIndex; (void)cropRect; (void)targetSize; (void)theme;
+    (void)pageIndex; (void)cropRect; (void)targetSize; (void)enhanceConfig;
     return nil;
 #else
     if (pageIndex < 0 || pageIndex >= _pageCount) return nil;
     __block UIImage *img = nil;
     dispatch_sync(_djvuQueue, ^{
         img = [self renderPageLocked:pageIndex
+                           usingPage:NULL
                             cropRect:cropRect
                           targetSize:targetSize
                                scale:1.0
-                               theme:theme
+                       enhanceConfig:enhanceConfig
+                         cancelCheck:nil
                          outByteCost:NULL];
     });
     return img;
@@ -1305,6 +1337,18 @@ static NSString *K93DjVuStringFromUTF8(const char *s) {
                                       cropMode:(K93PDFCropMode)cropMode
                                          theme:(K93ThemeMode)theme
                                    outCropRect:(nullable CGRect *)outCropRect {
+    return [self preheatedUnderlayForPage:pageIndex
+                             viewportSize:viewportSize
+                                 cropMode:cropMode
+                            enhanceConfig:K93ScanEnhanceConfigDefault(theme)
+                              outCropRect:outCropRect];
+}
+
+- (nullable UIImage *)preheatedUnderlayForPage:(NSInteger)pageIndex
+                                  viewportSize:(CGSize)viewportSize
+                                      cropMode:(K93PDFCropMode)cropMode
+                                 enhanceConfig:(K93ScanEnhanceConfig)enhanceConfig
+                                   outCropRect:(nullable CGRect *)outCropRect {
     if (!_cacheQueue || pageIndex < 0 || pageIndex >= _pageCount ||
         viewportSize.width < 1.0 || viewportSize.height < 1.0) {
         return nil;
@@ -1321,7 +1365,7 @@ static NSString *K93DjVuStringFromUTF8(const char *s) {
                 labs(e.viewportW - vw) <= 1 &&
                 labs(e.viewportH - vh) <= 1 &&
                 e.cropMode == cropMode &&
-                e.theme == theme) {
+                K93ScanEnhanceConfigEqual(e.enhanceConfig, enhanceConfig)) {
                 foundImg = e.image;
                 foundCrop = e.cropRect;
                 if (i != self->_preheatCache.count - 1) {
@@ -1344,6 +1388,20 @@ static NSString *K93DjVuStringFromUTF8(const char *s) {
                viewportSize:(CGSize)viewportSize
                    cropMode:(K93PDFCropMode)cropMode
                       theme:(K93ThemeMode)theme {
+    [self seedPreheatUnderlay:image
+                     cropRect:cropRect
+                      forPage:pageIndex
+                 viewportSize:viewportSize
+                     cropMode:cropMode
+                enhanceConfig:K93ScanEnhanceConfigDefault(theme)];
+}
+
+- (void)seedPreheatUnderlay:(UIImage *)image
+                   cropRect:(CGRect)cropRect
+                    forPage:(NSInteger)pageIndex
+               viewportSize:(CGSize)viewportSize
+                   cropMode:(K93PDFCropMode)cropMode
+              enhanceConfig:(K93ScanEnhanceConfig)enhanceConfig {
     if (!_cacheQueue || !image || pageIndex < 0 || pageIndex >= _pageCount ||
         viewportSize.width < 1.0 || viewportSize.height < 1.0) {
         return;
@@ -1353,7 +1411,7 @@ static NSString *K93DjVuStringFromUTF8(const char *s) {
     entry.viewportW = (NSInteger)llround(viewportSize.width);
     entry.viewportH = (NSInteger)llround(viewportSize.height);
     entry.cropMode = cropMode;
-    entry.theme = theme;
+    entry.enhanceConfig = enhanceConfig;
     entry.cropRect = cropRect;
     entry.image = image;
     entry.byteCost = K93DjVuImageByteCost(image);
@@ -1367,8 +1425,22 @@ static NSString *K93DjVuStringFromUTF8(const char *s) {
                    viewportSize:(CGSize)viewportSize
                        cropMode:(K93PDFCropMode)cropMode
                           theme:(K93ThemeMode)theme {
+    [self preheatNeighborsForPage:pageIndex
+                     viewportSize:viewportSize
+                         cropMode:cropMode
+                      oddNormCrop:CGRectZero
+                     evenNormCrop:CGRectZero
+                    enhanceConfig:K93ScanEnhanceConfigDefault(theme)];
+}
+
+- (void)preheatNeighborsForPage:(NSInteger)pageIndex
+                   viewportSize:(CGSize)viewportSize
+                       cropMode:(K93PDFCropMode)cropMode
+                    oddNormCrop:(CGRect)oddNormCrop
+                   evenNormCrop:(CGRect)evenNormCrop
+                  enhanceConfig:(K93ScanEnhanceConfig)enhanceConfig {
 #if !HAVE_DJVULIBRE
-    (void)pageIndex; (void)viewportSize; (void)cropMode; (void)theme;
+    (void)pageIndex; (void)viewportSize; (void)cropMode; (void)oddNormCrop; (void)evenNormCrop; (void)enhanceConfig;
 #else
     if (!_cacheQueue || !_preheatQueue || _pageCount <= 1 ||
         pageIndex < 0 || pageIndex >= _pageCount ||
@@ -1396,7 +1468,7 @@ static NSString *K93DjVuStringFromUTF8(const char *s) {
             BOOL matchesParams = (labs(e.viewportW - vw) <= 1 &&
                                   labs(e.viewportH - vh) <= 1 &&
                                   e.cropMode == cropMode &&
-                                  e.theme == theme);
+                                  K93ScanEnhanceConfigEqual(e.enhanceConfig, enhanceConfig));
             if (!isNeighbor || !matchesParams) {
                 self->_preheatBytes = (self->_preheatBytes >= e.byteCost)
                     ? (self->_preheatBytes - e.byteCost) : 0;
@@ -1436,6 +1508,13 @@ static NSString *K93DjVuStringFromUTF8(const char *s) {
                 __block NSUInteger cost = 0;
                 __block BOOL cancelled = NO;
 
+                if (cropMode == K93PDFCropModeManual || cropMode == K93PDFCropModeManualOddEven) {
+                    cropRect = [strongSelf cropRectForPage:targetPage
+                                                      mode:cropMode
+                                               oddNormCrop:oddNormCrop
+                                              evenNormCrop:evenNormCrop];
+                }
+
                 dispatch_sync(strongSelf->_djvuQueue, ^{
                     if (isCancelled()) {
                         cancelled = YES;
@@ -1454,9 +1533,11 @@ static NSString *K93DjVuStringFromUTF8(const char *s) {
                         return;
                     }
 
-                    cropRect = [strongSelf autoCropBoxForPageLocked:targetPage
-                                                               mode:cropMode
-                                                          usingPage:tmpPage];
+                    if (CGRectIsEmpty(cropRect)) {
+                        cropRect = [strongSelf autoCropBoxForPageLocked:targetPage
+                                                                   mode:cropMode
+                                                              usingPage:tmpPage];
+                    }
                     if (!CGRectIsEmpty(cropRect) && !isCancelled()) {
                         CGSize targetSize = [K93DjVuDocument targetSizeForCropRect:cropRect
                                                                         inViewport:viewportSize
@@ -1467,7 +1548,7 @@ static NSString *K93DjVuStringFromUTF8(const char *s) {
                                                       cropRect:cropRect
                                                     targetSize:targetSize
                                                          scale:1.0
-                                                         theme:theme
+                                                 enhanceConfig:enhanceConfig
                                                    cancelCheck:isCancelled
                                                    outByteCost:&cost];
                         }
@@ -1494,7 +1575,7 @@ static NSString *K93DjVuStringFromUTF8(const char *s) {
                 entry.viewportW = vw;
                 entry.viewportH = vh;
                 entry.cropMode = cropMode;
-                entry.theme = theme;
+                entry.enhanceConfig = enhanceConfig;
                 entry.cropRect = cropRect;
                 entry.image = img;
                 entry.byteCost = (cost > 0) ? cost : K93DjVuImageByteCost(img);

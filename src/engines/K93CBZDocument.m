@@ -1,9 +1,11 @@
 #define MINIZ_NO_ZLIB_COMPATIBLE_NAMES
 #import "K93CBZDocument.h"
 #import "K93NaturalCompare.h"
+#import "K93XMLHelpers.h"
 #import "miniz.h"
 
 #import <ImageIO/ImageIO.h>
+#import <ctype.h>
 #import <math.h>
 #import <stdlib.h>
 #import <string.h>
@@ -405,3 +407,108 @@ static CGImageRef K93AutoCropCGImage(CGImageRef cgImage) {
 }
 
 @end
+
+#pragma mark - ComicInfo.xml Series Metadata Extraction
+
+static NSString *K93ComicInfoExtractTagValue(const char *xml, size_t len, const char *tagName) {
+    if (xml == NULL || len == 0 || tagName == NULL) return nil;
+    size_t tlen = strlen(tagName);
+    size_t i = 0;
+    while (i + tlen + 2 < len) {
+        if (xml[i] == '<' && xml[i + 1] != '/' && xml[i + 1] != '?' && xml[i + 1] != '!') {
+            size_t s = i + 1;
+            if (s + tlen < len && strncasecmp(xml + s, tagName, tlen) == 0 &&
+                (xml[s + tlen] == '>' || isspace((unsigned char)xml[s + tlen]) || xml[s + tlen] == '/')) {
+                size_t gt = s + tlen;
+                while (gt < len && xml[gt] != '>') gt++;
+                if (gt >= len) break;
+                if (gt > 0 && xml[gt - 1] == '/') {
+                    i = gt + 1;
+                    continue;
+                }
+                size_t contentStart = gt + 1;
+                size_t j = contentStart;
+                while (j + tlen + 3 <= len) {
+                    if (xml[j] == '<' && xml[j + 1] == '/' &&
+                        strncasecmp(xml + j + 2, tagName, tlen) == 0 &&
+                        (xml[j + 2 + tlen] == '>' || isspace((unsigned char)xml[j + 2 + tlen]))) {
+                        size_t outLen = 0;
+                        char *dec = k93_decode_html_entities_alloc(xml + contentStart, j - contentStart, &outLen);
+                        if (dec == NULL) return nil;
+                        NSString *val = [[NSString alloc] initWithBytesNoCopy:dec
+                                                                       length:outLen
+                                                                     encoding:NSUTF8StringEncoding
+                                                                 freeWhenDone:YES];
+                        if (val == nil) {
+                            free(dec);
+                            return nil;
+                        }
+                        NSString *trimmed = [val stringByTrimmingCharactersInSet:
+                                             [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                        return trimmed.length > 0 ? trimmed : nil;
+                    }
+                    j++;
+                }
+                return nil;
+            }
+        }
+        i++;
+    }
+    return nil;
+}
+
+NSDictionary<NSString *, id> *K93CBZExtractComicInfoMetadata(NSString *filePath) {
+    if (filePath.length == 0) return @{};
+
+    mz_zip_archive zip;
+    memset(&zip, 0, sizeof(zip));
+    if (!mz_zip_reader_init_file(&zip, filePath.UTF8String, 0)) {
+        return @{};
+    }
+
+    int comicInfoIdx = -1;
+    mz_uint numFiles = mz_zip_reader_get_num_files(&zip);
+    mz_zip_archive_file_stat st;
+    for (mz_uint i = 0; i < numFiles; i++) {
+        if (!mz_zip_reader_file_stat(&zip, i, &st)) continue;
+        if (st.m_is_directory) continue;
+        const char *base = strrchr(st.m_filename, '/');
+        base = base ? (base + 1) : st.m_filename;
+        if (strcasecmp(base, "ComicInfo.xml") == 0) {
+            comicInfoIdx = (int)i;
+            break;
+        }
+    }
+
+    if (comicInfoIdx < 0) {
+        mz_zip_reader_end(&zip);
+        return @{};
+    }
+
+    size_t uncompSize = 0;
+    void *ptr = mz_zip_reader_extract_to_heap(&zip, (mz_uint)comicInfoIdx, &uncompSize, 0);
+    mz_zip_reader_end(&zip);
+    if (ptr == NULL || uncompSize == 0 || uncompSize > 512 * 1024) {
+        if (ptr) mz_free(ptr);
+        return @{};
+    }
+
+    const char *xml = (const char *)ptr;
+    NSMutableDictionary<NSString *, id> *meta = [NSMutableDictionary dictionary];
+    NSString *title  = K93ComicInfoExtractTagValue(xml, uncompSize, "Title");
+    NSString *writer = K93ComicInfoExtractTagValue(xml, uncompSize, "Writer");
+    NSString *series = K93ComicInfoExtractTagValue(xml, uncompSize, "Series");
+    NSString *number = K93ComicInfoExtractTagValue(xml, uncompSize, "Number");
+    NSString *volume = K93ComicInfoExtractTagValue(xml, uncompSize, "Volume");
+    mz_free(ptr);
+
+    if (title.length > 0) meta[@"title"] = title;
+    if (writer.length > 0) meta[@"author"] = writer;
+    if (series.length > 0) meta[@"seriesName"] = series;
+    double idxVal = 0.0;
+    if (number.length > 0) idxVal = [number doubleValue];
+    if (idxVal <= 0.0 && volume.length > 0) idxVal = [volume doubleValue];
+    if (idxVal > 0.0) meta[@"seriesIndex"] = @(idxVal);
+
+    return meta;
+}

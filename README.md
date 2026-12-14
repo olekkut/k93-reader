@@ -2,10 +2,10 @@
 
 A fast, lean, **native Objective-C / C99 UIKit** e-book, PDF, DjVu, comic, and audiobook reader engineered specifically for 32-bit **Apple A5 / 512 MB RAM / 132 PPI 1x IPS** hardware (built and verified on **Apple iPad 2 Mid 2012, `iPad2,4` / `K93aAP`, untethered jailbroken iOS 8.4.1**). Zero `UIWebView`, zero Swift runtime, zero `UIVisualEffectView` blur, zero drop shadows, razor-sharp `CATiledLayer` zoom, **11 formats**, **112 modern Root CAs via embedded Mbed TLS 3.6.8 (TLS 1.3)**, and a built-in browser **K93Center** control panel.
 
-> **Hardware-Verified Footprint (`iPad2,4`, iOS 8.4.1, 512 MB RAM, `v0.5.0`):**
-> - Installable `.deb` package: **`2.2 MB`** (includes static Mbed TLS 3.6.8, DjVuLibre, and 8 bundled static OFL fonts)
-> - Measured Peak RSS: **`14.85 MB`** core self-test / **`22.85 MB`** full 16-book real-world corpus (including 10.55 MB RTF, 501-page PDF, and 246 MB M4B audiobook; well under the 25 MB budget)
-> - Verification: **18/18** host test suites + **6/6** static gates + **47/47** on-device silicon checks PASS, **0 compiler warnings** (`-Wall -Wextra -Os -fobjc-arc`), **0 crashes**
+> **Hardware-Verified Footprint (`iPad2,4`, iOS 8.4.1, 512 MB RAM, `v0.6.0`):**
+> - Installable `.deb` package: **`2.4 MB`** (includes static Mbed TLS 3.6.8, DjVuLibre, and 8 bundled static OFL fonts)
+> - Measured Peak RSS: **`15.29 MB`** steady / **`23.51 MB`** peak across all 16 real-world corpus books (including 10.55 MB RTF, 501-page PDF, and 246 MB M4B audiobook; under the 25 MB budget)
+> - Verification: **21/21** host test suites + **7/7** static gates + **50/50** on-device silicon checks PASS, **0 compiler warnings** (`-Wall -Wextra -Os -fobjc-arc`), **0 crashes**
 
 ---
 
@@ -27,16 +27,16 @@ A fast, lean, **native Objective-C / C99 UIKit** e-book, PDF, DjVu, comic, and a
 
 ---
 
-## Architecture & UX Highlights (`v0.5.0`)
+## Architecture & UX Highlights (`v0.6.0`)
 
-- **132 PPI Integer-Pixel CoreText Typography:** Bundled static (non-variable) **Literata (12pt optical)** and **Atkinson Hyperlegible Next** (OFL-1.1) with Cyrillic cascade fallback, plus Georgia, Palatino, Charter, Baskerville, Iowan Old Style, Avenir, Helvetica Neue, and Menlo. Integer pixel-snapped baselines and line metrics tuned for 1x non-Retina LCD clarity.
-- **Landscape Two-Column Reflow:** `Columns: Auto | 1 | 2` in the `Aa` popover (`320x396pt`) with dual portrait/landscape SQLite `chapter_cache` keys preserving reading position across rotation.
-- **5 Calibrated WCAG 2.1 IPS Themes:** *Day Paper* (`#F7F5F0`), *Warm Sepia* (`#EFE6D5`), *E-Ink High-Contrast* (`#FFFFFF`), *Night IPS Slate* (`#16181C`), and *OLED Black* (`#000000`).
-- **60-FPS Flat GPU Architecture:** Zero `UIVisualEffectView` blur, zero CoreAnimation drop shadows, zero per-cell offscreen `clipsToBounds + cornerRadius` FBO masks, full opaque cell compositing, and 1x `168x252` cover sizing with synchronous RAM-cache binding for smooth PowerVR SGX543MP2 scrolling.
-- **Calm Reader Chrome:** Fixed-width `24pt` footer with 2px progress rail and Level-1 chapter tick marks, tap-to-cycle progress display, interactive scrubber, left-edge vertical brightness gesture, and online/offline SQLite Dictionary lookup.
-- **Modular Extensions (`K93ModuleRegistry`):** Independently toggle individual format engines and features (Dictionary, OPDS, KoSync, Control Center) at runtime to keep RAM and CPU minimal.
-- **K93Center Browser Control Center (Port `8080`):** Four security modes (*Off*, *Read-Only*, *Simple*, *Full Control*) + optional PIN login (rate-limited `5/60s` with 128-bit session token), DNS-rebinding `Host` allowlist + `X-K93-CSRF` / `Origin` protection, 64 KB chunked drag-and-drop uploads, atomic `sqlite3_backup_init` hot ZIP backup & restore, Obsidian YAML Markdown ZIP & Readwise CSV highlight exports, and Light/Dark theme toggle.
-- **OPDS 1.2 & KoSync over Native TLS 1.3:** Embedded static **Mbed TLS 3.6.8** with **112 Mozilla NSS Root CAs** enables modern HTTPS OPDS catalogs (Project Gutenberg, ManyBooks, Wolne Lektury, Unglue.it), online dictionary queries, and `kosync` progress sync directly on iOS 8.4.1.
+- **Academic PDF & DjVu Study Suite:** Deterministic **Article Flow** (`Off / 2-Column LTR & RTL / 2x2 Quadrant` with 12% vertical overlap), interactive flat `1px` proportional manual crop (`Odd / Even / Both`), **Zoom Lock** + `52x52pt` top-left Full-Page Peek, ARMv7 NEON `Accelerate / vImage` single-pass 256-byte LUT (Contrast + White-Clip Dewatermark + Theme) + pre-inversion `3x3` Ink Boldness, lazy PDF internal link & footnote quick-peek popover (`360x220pt`) with back-stack, and adaptive PDF/DjVu `Aa` popover.
+- **Scalable 1,000+ Library IA & Hybrid FTS4 Search:** Relational browse (`Books | Series | Authors | Collections` + `Folders`), 4 media scopes (`All / Books / Documents / Comics / Audio`) + reading status filter, automatic Series extraction (EPUB OPF, FB2 `<sequence>`, CBZ `ComicInfo.xml`, subfolders) with flat stacked Series cards, compact `92pt` Continue Reading strip, and SQLite 3.8.5-safe `tokenize=simple` FTS4 (`library_fts` + ephemeral `active_book_fts`) powered by pure C99 `k93_fold_utf8` (Polish `ł/Ł -> l`, Cyrillic `ё/Ё -> е`, German `ß -> ss`).
+- **Zero-Lag CoreText Selection & Highlights:** Long-press `CFStringTokenizer` word & sentence selection across 1-col and 2-col layouts, flat `CAShapeLayer` 4-color highlights, two-tap passage `Range` selection, right-margin lined note indicators (`44x44pt` hit zones), `< Return to p. X` jump-back pill, and inline Dictionary lookup.
+- **132 PPI Integer-Pixel CoreText & Custom Font Sideloading:** Bundled static OFL **Literata (12pt optical)** and **Atkinson Hyperlegible Next** (with Cyrillic cascade), plus pure C99 **SFNT validator** (rejecting WOFF/WOFF2/variable `fvar`) and lazy `CTFontManagerRegisterFontsForURL` single-family custom font sideloading via `K93Center`.
+- **Three-Tier `K93MemoryCoordinator` & 60-FPS Flat GPU UI:** Zero `UIVisualEffectView` blur, zero drop shadows app-wide, zero per-cell `clipsToBounds + cornerRadius` FBO masks, full opaque compositing, 1x `168x252` covers, and automatic Tier 1/2/3 memory eviction.
+- **5 Calibrated WCAG 2.1 IPS Themes & Landscape 2-Column Reflow:** *Day Paper*, *Warm Sepia*, *E-Ink High-Contrast*, *Night IPS Slate*, and *OLED Black*; explicit `Columns: Auto | 1 | 2` with dual portrait/landscape SQLite cache.
+- **K93Center Browser Control Center (Port `8080`):** 4 modes (*Off*, *Read-Only*, *Simple*, *Full Control*) + PIN rate-limiting (`5/60s`), DNS-rebinding `Host` + `X-K93-CSRF` / `Origin` guards, 64 KB chunked drag-and-drop & `webkitdirectory` folder/series upload, `/api/fonts` manager, client `<canvas>` `400x600` cover replacement, atomic `sqlite3_backup_init` hot ZIP backup/restore, Obsidian YAML ZIP & Readwise CSV exports, and Light/Dark toggle.
+- **OPDS 1.2, Dictionary & KoSync over Native TLS 1.3:** Embedded static **Mbed TLS 3.6.8** with **112 Mozilla NSS Root CAs** + `K93ModuleRegistry` runtime format/feature toggles.
 
 ---
 
@@ -45,7 +45,7 @@ A fast, lean, **native Objective-C / C99 UIKit** e-book, PDF, DjVu, comic, and a
 Download a release `.deb` from [Releases](https://github.com/olekkut/k93-reader/releases) (or build from source below), copy it to your iPad via SSH/SCP, and run:
 
 ```sh
-dpkg -i org.olekkut.k93reader_0.5.0_iphoneos-arm.deb
+dpkg -i org.olekkut.k93reader_0.6.0_iphoneos-arm.deb
 ```
 
 `postinst` automatically runs `su mobile -c uicache`. Books and audiobooks live in `/var/mobile/Documents/K93Reader/`.
@@ -57,7 +57,7 @@ dpkg -i org.olekkut.k93reader_0.5.0_iphoneos-arm.deb
 No Mac or Xcode required. Builds cleanly on Linux with `clang`, `ld64` (`darwin-tools`), `ldid`, `dpkg-deb`, and an open iOS 9.3 SDK (`theos/sdks`):
 
 ```bash
-# 1. Generate synthetic sample books & run host test suite (18/18 suites + 6 static gates)
+# 1. Generate synthetic sample books & run host test suite (21/21 suites + 7 static gates)
 python3 scripts/generate_sample_books.py
 python3 tests/run_host_tests.py
 

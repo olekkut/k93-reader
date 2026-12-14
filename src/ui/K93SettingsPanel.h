@@ -30,6 +30,10 @@ typedef void (^K93SettingsChangedBlock)(K93BookSettings *settings);
 @property (nonatomic, assign) BOOL rememberPerBook;
 @property (nonatomic, copy, nullable) void (^onRememberPerBookChanged)(BOOL rememberPerBook);
 
+/* v0.6.0 PDF/DjVu manual crop editor & study settings reset callbacks. */
+@property (nonatomic, copy, nullable) void (^onRequestManualCrop)(void);
+@property (nonatomic, copy, nullable) void (^onResetStudySettings)(void);
+
 - (instancetype)initWithSettings:(K93BookSettings *)settings mode:(K93SettingsPanelMode)mode;
 
 /*

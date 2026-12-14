@@ -27,6 +27,7 @@ FOUNDATION_EXPORT NSString *const K93DefaultDatabasePath;
 - (void)close;
 - (BOOL)checkpointWAL;
 - (BOOL)reloadFromDiskWithError:(NSError **)error;
+- (void)releaseMemory;
 
 #pragma mark - Books
 - (K93Book *)upsertBook:(K93Book *)book;
@@ -42,6 +43,13 @@ FOUNDATION_EXPORT NSString *const K93DefaultDatabasePath;
 - (BOOL)updateCoverCachePath:(NSString *)coverPath forBookId:(int64_t)bookId;
 - (BOOL)updateTitle:(NSString *)title forBookId:(int64_t)bookId;
 - (BOOL)updateTitle:(NSString *)title author:(NSString *)author forBookId:(int64_t)bookId;
+- (BOOL)updateSeriesName:(NSString *)seriesName seriesIndex:(double)seriesIndex forBookId:(int64_t)bookId;
+- (BOOL)updateReadingStatus:(K93ReadingStatus)status forBookId:(int64_t)bookId;
+- (BOOL)updateTags:(NSString *)tags forBookId:(int64_t)bookId;
+- (BOOL)updateFolderRelPath:(NSString *)folderRelPath forBookId:(int64_t)bookId;
+- (NSArray<K93Book *> *)booksInSeries:(NSString *)seriesName;
+- (NSArray<NSString *> *)allSeriesNames;
+- (NSArray<NSString *> *)allFolderRelPaths;
 - (BOOL)resetProgressForBookId:(int64_t)bookId;
 - (BOOL)deleteBookWithId:(int64_t)bookId;
 - (BOOL)deleteBookAtPath:(NSString *)filePath;
@@ -94,6 +102,52 @@ FOUNDATION_EXPORT NSString *const K93DefaultDatabasePath;
 - (BOOL)hasSavedSettingsForBookId:(int64_t)bookId;
 - (BOOL)saveSettings:(K93BookSettings *)settings;
 - (BOOL)deleteSettingsForBookId:(int64_t)bookId;
+
+#pragma mark - PDF / DjVu Study Settings Helpers (Schema v5)
+- (BOOL)updatePDFCropMode:(NSInteger)cropMode
+                  oddCrop:(NSString *)oddCrop
+                 evenCrop:(NSString *)evenCrop
+                forBookId:(int64_t)bookId;
+- (BOOL)updateArticleFlow:(K93ArticleFlowMode)articleFlow
+                 zoomLock:(BOOL)zoomLock
+                forBookId:(int64_t)bookId;
+- (BOOL)updateScanContrast:(CGFloat)scanContrast
+                 whiteClip:(NSInteger)scanWhiteClip
+               inkBoldness:(K93InkBoldnessMode)inkBoldness
+                 forBookId:(int64_t)bookId;
+- (BOOL)resetPDFStudySettingsForBookId:(int64_t)bookId;
+
+#pragma mark - Collections (Schema v5)
+- (K93Collection *)createCollectionWithName:(NSString *)name;
+- (BOOL)renameCollectionId:(int64_t)collectionId toName:(NSString *)name;
+- (BOOL)deleteCollectionWithId:(int64_t)collectionId;
+- (NSArray<K93Collection *> *)allCollections;
+- (BOOL)addBookId:(int64_t)bookId toCollectionId:(int64_t)collectionId;
+- (BOOL)removeBookId:(int64_t)bookId fromCollectionId:(int64_t)collectionId;
+- (NSArray<K93Book *> *)booksInCollectionId:(int64_t)collectionId;
+- (NSArray<K93Collection *> *)collectionsForBookId:(int64_t)bookId;
+
+#pragma mark - Custom Fonts (Schema v5)
+- (K93CustomFontRecord *)upsertCustomFont:(K93CustomFontRecord *)record;
+- (NSArray<K93CustomFontRecord *> *)allCustomFonts;
+- (NSArray<K93CustomFontRecord *> *)customFontsForFamilyName:(NSString *)familyName;
+- (K93CustomFontRecord *)customFontForId:(int64_t)fontId;
+- (K93CustomFontRecord *)customFontForPostscriptName:(NSString *)postscriptName;
+- (BOOL)deleteCustomFontWithId:(int64_t)fontId;
+- (BOOL)deleteCustomFontAtPath:(NSString *)filePath;
+
+#pragma mark - Hybrid FTS4 Search (Schema v5)
+- (BOOL)reindexLibraryFTSForBookId:(int64_t)bookId;
+- (BOOL)rebuildAllLibraryFTS;
+- (BOOL)deleteLibraryFTSForBookId:(int64_t)bookId;
+- (NSArray<K93LibraryFTSHit *> *)searchLibraryFTS:(NSString *)query limit:(NSInteger)limit;
+- (NSArray<NSNumber *> *)searchBookIdsMatchingFTS:(NSString *)query;
+
+- (BOOL)purgeActiveBookFTS;
+- (BOOL)indexActiveBookChapter:(NSInteger)chapterIndex plainText:(NSString *)plainText;
+- (BOOL)indexActiveBookChapters:(NSArray<NSString *> *)chapterTexts;
+- (NSArray<K93ActiveBookFTSHit *> *)searchActiveBookFTS:(NSString *)query limit:(NSInteger)limit;
+- (NSInteger)activeBookFTSCount;
 
 #pragma mark - Chapter Pagination Cache (Schema v2)
 - (K93ChapterCacheEntry *)chapterCacheForBookId:(int64_t)bookId

@@ -588,7 +588,9 @@ static void K93FB2ParseDescriptionUTF8(const char *xml, size_t len,
                                       NSString **outTitle,
                                       NSString **outAuthor,
                                       NSString **outLang,
-                                      NSString **outCoverId) {
+                                      NSString **outCoverId,
+                                      NSString **outSeriesName,
+                                      double *outSeriesIndex) {
     __block BOOL inDesc = NO;
     __block BOOL inTitleInfo = NO;
     __block BOOL inAuthor = NO;
@@ -603,6 +605,8 @@ static void K93FB2ParseDescriptionUTF8(const char *xml, size_t len,
     NSMutableString *curLast = [NSMutableString string];
     NSMutableString *curNick = [NSMutableString string];
     __block NSString *coverId = nil;
+    __block NSString *seriesName = nil;
+    __block double seriesIndex = 0.0;
 
     K93FB2ScanXML(xml, len,
     ^(const char *tag, const char *rawTag, size_t rawLen, BOOL isClosing, BOOL isSelfClosing) {
@@ -654,6 +658,23 @@ static void K93FB2ParseDescriptionUTF8(const char *xml, size_t len,
             return;
         }
 
+        if (strcmp(tag, "sequence") == 0 && !isClosing && seriesName.length == 0) {
+            NSString *seqName = K93FB2Attr(rawTag, rawLen, "name");
+            if (seqName.length > 0) {
+                NSCharacterSet *ws = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+                NSString *clean = [K93FB2CollapseWhitespace(seqName) stringByTrimmingCharactersInSet:ws];
+                if (clean.length > 0) {
+                    seriesName = clean;
+                    NSString *seqNum = K93FB2Attr(rawTag, rawLen, "number");
+                    if (seqNum.length > 0) {
+                        double num = [seqNum doubleValue];
+                        if (num > 0.0) seriesIndex = num;
+                    }
+                }
+            }
+            return;
+        }
+
         if (isSelfClosing) return;
 
         if (!isClosing) {
@@ -690,6 +711,8 @@ static void K93FB2ParseDescriptionUTF8(const char *xml, size_t len,
     if (outAuthor) *outAuthor = finalAuthor;
     if (outLang) *outLang = finalLang;
     if (outCoverId) *outCoverId = coverId;
+    if (outSeriesName) *outSeriesName = seriesName ?: @"";
+    if (outSeriesIndex) *outSeriesIndex = seriesIndex;
 }
 
 @implementation K93FB2Parser
@@ -733,20 +756,29 @@ static void K93FB2ParseDescriptionUTF8(const char *xml, size_t len,
         : [K93TextEncoding decodeBytes:(const uint8_t *)buf length:descEnd codepage:detectedCP];
 
     NSData *utf8Data = [descUTF8 dataUsingEncoding:NSUTF8StringEncoding];
-    NSString *title = nil, *author = nil, *lang = nil, *coverId = nil;
+    NSString *title = nil, *author = nil, *lang = nil, *coverId = nil, *seriesName = nil;
+    double seriesIndex = 0.0;
     if (utf8Data.length > 0) {
-        K93FB2ParseDescriptionUTF8((const char *)utf8Data.bytes, utf8Data.length, &title, &author, &lang, &coverId);
+        K93FB2ParseDescriptionUTF8((const char *)utf8Data.bytes, utf8Data.length,
+                                   &title, &author, &lang, &coverId, &seriesName, &seriesIndex);
     }
 
     if (outCoverData && coverId.length > 0) {
         *outCoverData = K93FB2ExtractSingleBinary(scanData, coverId);
     }
 
-    return @{
+    NSMutableDictionary *meta = [NSMutableDictionary dictionaryWithDictionary:@{
         @"title": title ?: @"",
         @"author": author ?: @"",
         @"language": lang ?: @""
-    };
+    }];
+    if (seriesName.length > 0) {
+        meta[@"seriesName"] = seriesName;
+    }
+    if (seriesIndex > 0.0) {
+        meta[@"seriesIndex"] = @(seriesIndex);
+    }
+    return meta;
 }
 
 #pragma mark - Full FB2 Parser
@@ -793,8 +825,9 @@ static void K93FB2ParseDescriptionUTF8(const char *xml, size_t len,
     size_t xmlLen = utf8XML.length;
 
     /* 1. Extract metadata from <description><title-info> */
-    NSString *metaTitle = nil, *metaAuthor = nil, *metaLang = nil, *coverId = nil;
-    K93FB2ParseDescriptionUTF8(xmlBuf, xmlLen, &metaTitle, &metaAuthor, &metaLang, &coverId);
+    NSString *metaTitle = nil, *metaAuthor = nil, *metaLang = nil, *coverId = nil, *metaSeries = nil;
+    double metaSeriesIndex = 0.0;
+    K93FB2ParseDescriptionUTF8(xmlBuf, xmlLen, &metaTitle, &metaAuthor, &metaLang, &coverId, &metaSeries, &metaSeriesIndex);
 
     NSString *fallbackTitle = filePath.lastPathComponent;
     if ([fallbackTitle.lowercaseString hasSuffix:@".fb2.zip"]) {
@@ -809,6 +842,8 @@ static void K93FB2ParseDescriptionUTF8(const char *xml, size_t len,
     doc.title = (metaTitle.length > 0) ? metaTitle : (fallbackTitle.length > 0 ? fallbackTitle : @"FB2 Book");
     doc.author = metaAuthor ?: @"";
     doc.language = metaLang ?: @"";
+    doc.seriesName = metaSeries ?: @"";
+    doc.seriesIndex = metaSeriesIndex;
     doc.coverImageHref = coverId;
 
     /* Decode cover image immediately if present */
@@ -1792,9 +1827,11 @@ static NSArray<K93TextBlock *> *K93FB2ParseSliceToBlocks(NSData *xmlNoBinaries,
         ? [K93TextEncoding decodeData:descSlice declaredCharset:declaredCharset]
         : [K93TextEncoding decodeBytes:(const uint8_t *)buf length:descEnd codepage:detectedCP];
     NSData *descUTF8 = [descStr dataUsingEncoding:NSUTF8StringEncoding];
-    NSString *metaTitle = nil, *metaAuthor = nil, *metaLang = nil, *coverId = nil;
+    NSString *metaTitle = nil, *metaAuthor = nil, *metaLang = nil, *coverId = nil, *metaSeries = nil;
+    double metaSeriesIndex = 0.0;
     if (descUTF8.length > 0) {
-        K93FB2ParseDescriptionUTF8((const char *)descUTF8.bytes, descUTF8.length, &metaTitle, &metaAuthor, &metaLang, &coverId);
+        K93FB2ParseDescriptionUTF8((const char *)descUTF8.bytes, descUTF8.length,
+                                   &metaTitle, &metaAuthor, &metaLang, &coverId, &metaSeries, &metaSeriesIndex);
     }
 
     NSString *fallbackTitle = filePath.lastPathComponent;
@@ -1810,6 +1847,8 @@ static NSArray<K93TextBlock *> *K93FB2ParseSliceToBlocks(NSData *xmlNoBinaries,
     doc.title = (metaTitle.length > 0) ? metaTitle : (fallbackTitle.length > 0 ? fallbackTitle : @"FB2 Book");
     doc.author = metaAuthor ?: @"";
     doc.language = metaLang ?: @"";
+    doc.seriesName = metaSeries ?: @"";
+    doc.seriesIndex = metaSeriesIndex;
     doc.coverImageHref = coverId;
     /* Skip base64-decoding cover image during lazy reader open (K93LibraryManager handles thumbnails). */
 

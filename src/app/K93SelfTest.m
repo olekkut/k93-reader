@@ -30,6 +30,10 @@
 #import "K93CoreTextPaginator.h"
 #import "K93PDFDocument.h"
 #import "K93TiledPDFView.h"
+#import "K93ArticleFlow.h"
+#import "K93ScanEnhancer.h"
+#import "K93SFNTValidator.h"
+#import "K93MemoryCoordinator.h"
 #if defined(HAVE_DJVULIBRE) && HAVE_DJVULIBRE
 #import "K93DjVuDocument.h"
 #endif
@@ -214,6 +218,53 @@ static void k93_print_rss_checkpoint(const char *label) {
            (double)machPeak / (1024.0 * 1024.0),
            (double)ruPeak / (1024.0 * 1024.0));
     fflush(stdout);
+}
+
+static NSData *k93_build_minimal_static_ttf_data(void) {
+    /* Minimal valid static SFNT (0x00010000 + 'name' table with MacRoman family/style/postscript). */
+    const char *fam = "K93SelfTestSerif";
+    const char *sty = "Regular";
+    const char *ps  = "K93SelfTestSerif-Regular";
+    size_t l0 = strlen(fam), l1 = strlen(sty), l2 = strlen(ps);
+    uint16_t strOff = (uint16_t)(6 + 3 * 12);
+    size_t nameLen = (size_t)strOff + l0 + l1 + l2;
+    size_t paddedName = (nameLen + 3) & ~(size_t)3;
+    size_t total = 12 + 16 + paddedName;
+
+    NSMutableData *data = [NSMutableData dataWithLength:total];
+    uint8_t *b = (uint8_t *)data.mutableBytes;
+    /* SFNT offset table */
+    b[0] = 0x00; b[1] = 0x01; b[2] = 0x00; b[3] = 0x00;
+    b[4] = 0x00; b[5] = 0x01; /* numTables = 1 */
+    /* Directory entry: 'name' at offset 28 */
+    b[12] = 'n'; b[13] = 'a'; b[14] = 'm'; b[15] = 'e';
+    b[20] = 0x00; b[21] = 0x00; b[22] = 0x00; b[23] = 28;
+    b[24] = (uint8_t)((nameLen >> 24) & 0xFF);
+    b[25] = (uint8_t)((nameLen >> 16) & 0xFF);
+    b[26] = (uint8_t)((nameLen >> 8) & 0xFF);
+    b[27] = (uint8_t)(nameLen & 0xFF);
+
+    uint8_t *nt = b + 28;
+    nt[0] = 0; nt[1] = 0; /* format 0 */
+    nt[2] = 0; nt[3] = 3; /* count = 3 */
+    nt[4] = (uint8_t)(strOff >> 8); nt[5] = (uint8_t)(strOff & 0xFF);
+
+    const char *strs[3] = { fam, sty, ps };
+    const size_t lens[3] = { l0, l1, l2 };
+    const uint16_t ids[3] = { 1, 2, 6 };
+    uint16_t cur = 0;
+    for (int i = 0; i < 3; i++) {
+        uint8_t *r = nt + 6 + i * 12;
+        r[0] = 0; r[1] = 1; /* platform 1 (MacRoman) */
+        r[2] = 0; r[3] = 0; /* encoding 0 */
+        r[4] = 0; r[5] = 0; /* lang 0 */
+        r[6] = 0; r[7] = (uint8_t)ids[i];
+        r[8] = (uint8_t)(lens[i] >> 8); r[9] = (uint8_t)(lens[i] & 0xFF);
+        r[10] = (uint8_t)(cur >> 8); r[11] = (uint8_t)(cur & 0xFF);
+        memcpy(nt + strOff + cur, strs[i], lens[i]);
+        cur += (uint16_t)lens[i];
+    }
+    return data;
 }
 
 static void k93_remove_sqlite_files(NSFileManager *fm, NSString *dbPath) {
@@ -498,7 +549,7 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
         fflush(stdout);
     };
 
-    printf("=== K93Reader v0.5.0 On-Device Silicon Self-Test ===\n");
+    printf("=== K93Reader v0.6.0 On-Device Silicon Self-Test ===\n");
     printf("Books directory: %s\n", rootDir.UTF8String);
     if (realBooksDir.length > 0) {
         printf("Real books directory: %s\n", realBooksDir.UTF8String);
@@ -675,7 +726,7 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
                 (unsigned long)lruCount, (unsigned long)(lruBytes / 1024),
                 evictedOldest, keptNewest, clearedOK]);
     }
-    k93_print_rss_checkpoint("After v0.5.0 Fonts + Themes + Chrome + Cover LRU");
+    k93_print_rss_checkpoint("After v0.6.0 Fonts + Themes + Chrome + Cover LRU");
 
     NSString *epubPath = [rootDir stringByAppendingPathComponent:@"sample-guide.epub"];
     NSString *mdPath   = [rootDir stringByAppendingPathComponent:@"sample-notes.md"];
@@ -946,6 +997,61 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
             NSString *cleanLog = [[tileLog stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
                                   stringByReplacingOccurrencesOfString:@"\n" withString:@" | "];
             record(tileOK, @"PDF 4x CATiledLayer Sharp Zoom (sample)", cleanLog.length > 0 ? cleanLog : @"done");
+
+            /* 4b. K93ArticleFlow + K93ScanEnhancer (vImage LUT + vImageErode_ARGB8888 + scratch release) */
+            K93NormRect afCrop = { 0.08, 0.06, 0.84, 0.88 };
+            K93ArticleFlowPlan afTwoLTR, afTwoRTL, afQuad;
+            size_t nLTR = k93_article_flow_compute_default(afCrop, K93ArticleFlowTwoColumn, K93ArticleFlowLTR, &afTwoLTR);
+            size_t nRTL = k93_article_flow_compute_default(afCrop, K93ArticleFlowTwoColumn, K93ArticleFlowRTL, &afTwoRTL);
+            size_t nQuad = k93_article_flow_compute_default(afCrop, K93ArticleFlowQuadrant, K93ArticleFlowLTR, &afQuad);
+            double afOverlap = (nLTR >= 2 && afTwoLTR.rects[0].h > 0.0)
+                ? (((afTwoLTR.rects[0].y + afTwoLTR.rects[0].h) - afTwoLTR.rects[1].y) / afTwoLTR.rects[0].h)
+                : 0.0;
+            BOOL afOK = (nLTR == 4 && nRTL == 4 && nQuad == 4 &&
+                         fabs(afOverlap - 0.12) < 0.001 &&
+                         afTwoRTL.rects[0].x > afTwoLTR.rects[0].x);
+
+            /* Render real PDF tile into 256x256 RGBA bitmap context & run vImage LUT + Ink Boldness erosion */
+            [K93ScanEnhancer releaseScratchBuffers];
+            const size_t tw = 256, th = 256;
+            const size_t tbpr = tw * 4;
+            NSMutableData *tileBuf = [NSMutableData dataWithLength:th * tbpr];
+            CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+            CGContextRef tctx = CGBitmapContextCreate(tileBuf.mutableBytes, tw, th, 8, tbpr, cs,
+                                                      kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+            CGColorSpaceRelease(cs);
+
+            BOOL lutDayOK = NO, lutNightErodeOK = NO, scratchAllocOK = NO, scratchFreedOK = NO;
+            if (tctx != NULL) {
+                /* White-clip test: fill pale gray (232,232,232) watermark + dark text stroke */
+                CGContextSetRGBFillColor(tctx, 232.0 / 255.0, 232.0 / 255.0, 232.0 / 255.0, 1.0);
+                CGContextFillRect(tctx, CGRectMake(0, 0, tw, th));
+                if (dayImg && dayImg.CGImage) {
+                    CGContextDrawImage(tctx, CGRectMake(24, 24, tw - 48, th - 48), dayImg.CGImage);
+                }
+                K93ScanEnhanceConfig dayCfg = { K93ThemeModeDay, 1.5, 220, K93InkBoldnessOff };
+                BOOL dApplied = [K93ScanEnhancer enhanceBitmapContext:tctx config:dayCfg];
+                const uint8_t *px = (const uint8_t *)tileBuf.bytes;
+                /* Corner pixel (232 >= whiteClip 220) must clip cleanly to pure white 255 */
+                lutDayOK = (dApplied && px[0] >= 250 && px[1] >= 250 && px[2] >= 250);
+
+                /* Night + Strong Ink Boldness erosion strictly BEFORE Night LUT inversion */
+                K93ScanEnhanceConfig nightCfg = { K93ThemeModeNight, 1.6, 225, K93InkBoldnessStrong };
+                BOOL nApplied = [K93ScanEnhancer enhanceBitmapContext:tctx config:nightCfg];
+                scratchAllocOK = ([K93ScanEnhancer allocatedScratchBytes] > 0);
+                /* White corner must now be dark Night canvas (luma < 60) */
+                double cornerLuma = (0.299 * px[0] + 0.587 * px[1] + 0.114 * px[2]);
+                lutNightErodeOK = (nApplied && cornerLuma < 60.0);
+
+                CGContextRelease(tctx);
+            }
+            [K93ScanEnhancer releaseScratchBuffers];
+            scratchFreedOK = ([K93ScanEnhancer allocatedScratchBytes] == 0);
+
+            record(afOK && lutDayOK && lutNightErodeOK && scratchAllocOK && scratchFreedOK,
+                   @"K93ArticleFlow & Accelerate/vImage Scan Enhancer",
+                   [NSString stringWithFormat:@"flow=(%zu/%zu/%zu,ov=%.2f) dayClip=%d nightErode=%d scratchAlloc=%d freed=%d",
+                    nLTR, nRTL, nQuad, afOverlap, lutDayOK, lutNightErodeOK, scratchAllocOK, scratchFreedOK]);
         }
     }
     k93_print_rss_checkpoint("After sample PDF + CATiledLayer + Pre-Heat");
@@ -1366,7 +1472,7 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
         BOOL v4OK = NO;
         NSString *v4Detail = v4Err.localizedDescription ?: @"v3 seed failed";
         if (v4DB) {
-            BOOL schemaOK = (v4DB.schemaVersion == 4);
+            BOOL schemaOK = (v4DB.schemaVersion == K93_DB_SCHEMA_VERSION);
             BOOL rateOK = [v4DB updateAudiobookPlaybackRate:1.35 forBookId:1] &&
                           fabs([v4DB audiobookPlaybackRateForBookId:1] - 1.35) < 0.001;
 
@@ -1417,7 +1523,229 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
         k93_remove_sqlite_files(fm, v3Path);
         k93_remove_sqlite_files(fm, snapPath);
         [fm removeItemAtPath:badPath error:nil];
-        record(v4OK, @"SQLite v3->v4, Audio Notes & Atomic Hot Backup/Restore", v4Detail);
+        record(v4OK, @"SQLite v3->v5, Audio Notes & Atomic Hot Backup/Restore", v4Detail);
+    }
+
+    /* 6e. SQLite v4->v5 Migration, Hybrid FTS4 (Polish/Cyrillic) & Active Book FTS Lifecycle */
+    @autoreleasepool {
+        NSString *v4Path = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                            [NSString stringWithFormat:@"k93_mig_v4v5_%d.sqlite", getpid()]];
+        k93_remove_sqlite_files(fm, v4Path);
+
+        BOOL v4Seeded = NO;
+        sqlite3 *rawV4 = NULL;
+        if (sqlite3_open(v4Path.UTF8String, &rawV4) == SQLITE_OK && rawV4 != NULL) {
+            const char *v4DDL =
+                "CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+                "CREATE TABLE books ("
+                "  id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL UNIQUE, filename TEXT NOT NULL,"
+                "  title TEXT NOT NULL, author TEXT NOT NULL DEFAULT '', language TEXT NOT NULL DEFAULT '',"
+                "  format INTEGER NOT NULL DEFAULT 0, file_size INTEGER NOT NULL DEFAULT 0,"
+                "  file_mtime REAL NOT NULL DEFAULT 0, partial_md5 TEXT NOT NULL DEFAULT '',"
+                "  cover_path TEXT NOT NULL DEFAULT '', total_pages INTEGER NOT NULL DEFAULT 0,"
+                "  current_page INTEGER NOT NULL DEFAULT 0, current_chapter INTEGER NOT NULL DEFAULT 0,"
+                "  char_offset INTEGER NOT NULL DEFAULT 0, progress REAL NOT NULL DEFAULT 0.0,"
+                "  last_opened REAL NOT NULL DEFAULT 0, added_at REAL NOT NULL DEFAULT 0,"
+                "  duration_sec REAL NOT NULL DEFAULT 0.0, last_position_sec REAL NOT NULL DEFAULT 0.0,"
+                "  playback_rate REAL NOT NULL DEFAULT 1.0"
+                ");"
+                "CREATE TABLE bookmarks ("
+                "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                "  book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,"
+                "  page_index INTEGER NOT NULL DEFAULT 0, chapter_index INTEGER NOT NULL DEFAULT 0,"
+                "  char_offset INTEGER NOT NULL DEFAULT 0, label TEXT NOT NULL DEFAULT '',"
+                "  excerpt TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL DEFAULT 0,"
+                "  timestamp_sec REAL NOT NULL DEFAULT -1.0"
+                ");"
+                "CREATE TABLE highlights ("
+                "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                "  book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,"
+                "  chapter_index INTEGER NOT NULL DEFAULT 0, char_offset INTEGER NOT NULL DEFAULT 0,"
+                "  char_length INTEGER NOT NULL DEFAULT 0, page_index INTEGER NOT NULL DEFAULT 0,"
+                "  selected_text TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '',"
+                "  color_hex TEXT NOT NULL DEFAULT '#FFE58F', created_at REAL NOT NULL DEFAULT 0"
+                ");"
+                "CREATE TABLE book_settings ("
+                "  book_id INTEGER PRIMARY KEY REFERENCES books(id) ON DELETE CASCADE,"
+                "  theme_mode INTEGER NOT NULL DEFAULT 0, font_family TEXT NOT NULL DEFAULT 'Literata',"
+                "  font_size REAL NOT NULL DEFAULT 19.0, line_height REAL NOT NULL DEFAULT 1.45,"
+                "  margin_h REAL NOT NULL DEFAULT 44.0, margin_v REAL NOT NULL DEFAULT 36.0,"
+                "  text_alignment INTEGER NOT NULL DEFAULT 1, pdf_crop_mode INTEGER NOT NULL DEFAULT 3,"
+                "  reading_direction INTEGER NOT NULL DEFAULT 0, two_page_spread INTEGER NOT NULL DEFAULT 0,"
+                "  show_footer INTEGER NOT NULL DEFAULT 1, updated_at REAL NOT NULL DEFAULT 0,"
+                "  column_mode INTEGER NOT NULL DEFAULT 0"
+                ");"
+                "CREATE TABLE chapter_cache ("
+                "  book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,"
+                "  file_mtime REAL NOT NULL, file_size INTEGER NOT NULL, font_key TEXT NOT NULL,"
+                "  viewport_key TEXT NOT NULL, chapter_page_counts_json TEXT NOT NULL DEFAULT '[]',"
+                "  total_pages INTEGER NOT NULL DEFAULT 0, toc_json TEXT NOT NULL DEFAULT '[]',"
+                "  updated_at REAL NOT NULL DEFAULT 0,"
+                "  PRIMARY KEY (book_id, file_mtime, file_size, font_key, viewport_key)"
+                ");"
+                "CREATE TABLE dictionary_cache ("
+                "  word TEXT NOT NULL, lang TEXT NOT NULL, phonetic TEXT NOT NULL DEFAULT '',"
+                "  definitions_json TEXT NOT NULL DEFAULT '[]', source TEXT NOT NULL DEFAULT '',"
+                "  updated_at REAL NOT NULL DEFAULT 0, PRIMARY KEY (word, lang)"
+                ");"
+                "CREATE TABLE audio_notes ("
+                "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                "  book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,"
+                "  timestamp_sec REAL NOT NULL DEFAULT 0.0, chapter_index INTEGER NOT NULL DEFAULT 0,"
+                "  chapter_title TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '',"
+                "  created_at REAL NOT NULL DEFAULT 0"
+                ");"
+                "INSERT INTO schema_meta(key, value) VALUES('schema_version', '4');"
+                "INSERT INTO books(id, path, filename, title, author, format) "
+                "  VALUES(1, '/tmp/v4-pl.epub', 'v4-pl.epub', 'G\xc5\x82\xc3\xb3wna \xc5\x81\xc3\xb3\x64\xc5\xba', 'Autor', 1);"
+                "INSERT INTO books(id, path, filename, title, author, format) "
+                "  VALUES(2, '/tmp/v4-ru.fb2', 'v4-ru.fb2', '\xd0\x81\xd0\xbb\xd0\xba\xd0\xb0 \xd0\xb8 \xd0\x81\xd0\xb6\xd0\xb8\xd0\xba', 'Author', 7);"
+                "PRAGMA user_version = 4;";
+            v4Seeded = (sqlite3_exec(rawV4, v4DDL, NULL, NULL, NULL) == SQLITE_OK);
+            sqlite3_close(rawV4);
+        }
+
+        NSError *v5Err = nil;
+        K93Database *v5DB = v4Seeded ? [[K93Database alloc] initWithPath:v4Path error:&v5Err] : nil;
+        BOOL v5OK = NO;
+        NSString *v5Detail = v5Err.localizedDescription ?: @"v4 seed failed";
+
+        if (v5DB) {
+            BOOL verOK = (v5DB.schemaVersion == 5);
+            NSArray<NSNumber *> *plIds = [v5DB searchBookIdsMatchingFTS:@"glow"];
+            NSArray<NSNumber *> *ruIds = [v5DB searchBookIdsMatchingFTS:@"\u0435\u043b\u043a"];
+            BOOL libFtsOK = ([plIds containsObject:@(1)] && [ruIds containsObject:@(2)]);
+
+            /* Collections + PDF study settings + custom_fonts CRUD */
+            K93Collection *col = [v5DB createCollectionWithName:@"Study Papers"];
+            BOOL colOK = (col != nil && [v5DB addBookId:1 toCollectionId:col.collectionId] &&
+                          [v5DB booksInCollectionId:col.collectionId].count == 1);
+            BOOL studyOK = [v5DB updatePDFCropMode:K93PDFCropModeManualOddEven
+                                           oddCrop:@"0.05,0.05,0.90,0.90"
+                                          evenCrop:@"0.06,0.05,0.88,0.90"
+                                         forBookId:1] &&
+                           [v5DB updateArticleFlow:K93ArticleFlowModeTwoColumn zoomLock:YES forBookId:1] &&
+                           [v5DB updateScanContrast:1.5 whiteClip:225 inkBoldness:K93InkBoldnessLight forBookId:1];
+            K93BookSettings *reSt = [v5DB settingsForBookId:1];
+            studyOK = studyOK && (reSt.articleFlow == K93ArticleFlowModeTwoColumn &&
+                                  reSt.zoomLock == YES &&
+                                  reSt.scanWhiteClip == 225 &&
+                                  reSt.inkBoldness == K93InkBoldnessLight);
+
+            /* Active book ephemeral FTS4 lifecycle */
+            BOOL idxOK = [v5DB indexActiveBookChapters:@[
+                @"Rozdzia\u0142 1: G\u0142\u00f3wna ulica w \u0141odzi.",
+                @"\u0413\u043b\u0430\u0432\u0430 2: \u0401\u043b\u043a\u0430 \u0438 \u0401\u0436\u0438\u043a."
+            ]];
+            NSArray<K93ActiveBookFTSHit *> *actPl = [v5DB searchActiveBookFTS:@"lodz" limit:5];
+            NSArray<K93ActiveBookFTSHit *> *actRu = [v5DB searchActiveBookFTS:@"\u0435\u043b\u043a" limit:5];
+            NSInteger countBefore = [v5DB activeBookFTSCount];
+            BOOL purgeOK = [v5DB purgeActiveBookFTS] && ([v5DB activeBookFTSCount] == 0);
+            BOOL activeFtsOK = (idxOK && countBefore == 2 &&
+                                actPl.count >= 1 && actPl[0].chapterIndex == 0 &&
+                                actRu.count >= 1 && actRu[0].chapterIndex == 1 && purgeOK);
+
+            v5OK = (verOK && libFtsOK && colOK && studyOK && activeFtsOK);
+            v5Detail = [NSString stringWithFormat:@"v4->v%ld libFTS(pl=%lu,ru=%lu) col=%d study=%d activeFTS(n=%ld,pl=%lu,ru=%lu,purge=%d)",
+                        (long)v5DB.schemaVersion, (unsigned long)plIds.count, (unsigned long)ruIds.count,
+                        colOK, studyOK, (long)countBefore, (unsigned long)actPl.count, (unsigned long)actRu.count, purgeOK];
+            [v5DB close];
+        }
+        k93_remove_sqlite_files(fm, v4Path);
+        record(v5OK, @"SQLite v4->v5 & Hybrid FTS4 (Polish/Cyrillic + Active Book)", v5Detail);
+    }
+
+    /* 6f. K93SFNTValidator + CTFontManagerRegisterFontsForURL/Unregister Round-Trip + fvar Rejection */
+    @autoreleasepool {
+        NSString *bundledTTF = [[NSBundle mainBundle] pathForResource:@"AtkinsonHyperlegibleNext-Regular"
+                                                               ofType:@"ttf"
+                                                          inDirectory:@"fonts"];
+        if (!bundledTTF) {
+            bundledTTF = [[[NSBundle mainBundle] bundlePath] stringByAppendingPathComponent:@"fonts/AtkinsonHyperlegibleNext-Regular.ttf"];
+        }
+        NSString *tmpTTFPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                                [NSString stringWithFormat:@"k93_sfnt_rt_%d.ttf", getpid()]];
+        [fm removeItemAtPath:tmpTTFPath error:nil];
+
+        BOOL copied = (bundledTTF.length > 0 && [fm fileExistsAtPath:bundledTTF] &&
+                       [fm copyItemAtPath:bundledTTF toPath:tmpTTFPath error:nil]);
+        k93_sfnt_info_t sfntInfo;
+        char sfntErr[256] = {0};
+        BOOL validStaticOK = NO;
+        BOOL regOK = NO;
+        BOOL unregOK = NO;
+        if (copied) {
+            validStaticOK = (k93_sfnt_validate_file(tmpTTFPath.UTF8String, &sfntInfo, sfntErr, sizeof(sfntErr)) == K93_SFNT_OK &&
+                             !sfntInfo.has_fvar && sfntInfo.family_name[0] != '\0');
+            NSURL *tmpURL = [NSURL fileURLWithPath:tmpTTFPath];
+            NSError *fErr = nil;
+            regOK = [K93FontManager registerCustomFontAtURL:tmpURL error:&fErr];
+            unregOK = [K93FontManager unregisterCustomFontAtURL:tmpURL error:&fErr];
+        }
+        [fm removeItemAtPath:tmpTTFPath error:nil];
+
+        /* Synthetic minimal SFNT containing 'fvar' table -> MUST reject */
+        uint8_t fvarBuf[44];
+        memset(fvarBuf, 0, sizeof(fvarBuf));
+        fvarBuf[0] = 0x00; fvarBuf[1] = 0x01; fvarBuf[2] = 0x00; fvarBuf[3] = 0x00;
+        fvarBuf[4] = 0x00; fvarBuf[5] = 0x01; /* numTables = 1 */
+        fvarBuf[12] = 'f'; fvarBuf[13] = 'v'; fvarBuf[14] = 'a'; fvarBuf[15] = 'r';
+        fvarBuf[20] = 0x00; fvarBuf[21] = 0x00; fvarBuf[22] = 0x00; fvarBuf[23] = 28; /* offset = 28 */
+        fvarBuf[24] = 0x00; fvarBuf[25] = 0x00; fvarBuf[26] = 0x00; fvarBuf[27] = 16; /* length = 16 */
+        k93_sfnt_info_t varInfo;
+        char varErr[256] = {0};
+        BOOL fvarRejectOK = (k93_sfnt_validate_memory(fvarBuf, sizeof(fvarBuf), &varInfo, varErr, sizeof(varErr)) == K93_SFNT_ERR_VARIABLE_FONT &&
+                             varInfo.has_fvar);
+
+        record(copied && validStaticOK && regOK && unregOK && fvarRejectOK,
+               @"K93SFNTValidator & Custom Font URL Register/Unregister",
+               [NSString stringWithFormat:@"staticOK=%d(fam=%s) reg=%d unreg=%d fvarReject=%d",
+                validStaticOK, validStaticOK ? sfntInfo.family_name : "", regOK, unregOK, fvarRejectOK]);
+    }
+
+    /* 6g. K93MemoryCoordinator Tier 1 / Tier 2 / Tier 3 Synchronous Dispatch */
+    @autoreleasepool {
+        K93MemoryCoordinator *mc = [K93MemoryCoordinator sharedCoordinator];
+        __block NSInteger tierHits = 0;
+        __block BOOL sawEvict = NO;
+        __block BOOL sawResetZoom = NO;
+
+        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+        id obsEvict = [nc addObserverForName:K93MemoryCoordinatorEvictPageCacheNotification
+                                      object:nil
+                                       queue:nil
+                                  usingBlock:^(NSNotification *note) {
+            (void)note;
+            sawEvict = YES;
+        }];
+        id obsZoom = [nc addObserverForName:K93MemoryCoordinatorResetTiledZoomNotification
+                                     object:nil
+                                      queue:nil
+                                 usingBlock:^(NSNotification *note) {
+            (void)note;
+            sawResetZoom = YES;
+        }];
+        [mc registerHandler:^(K93MemoryTier tier) {
+            if (tier >= K93MemoryTier1) tierHits++;
+        } forMinTier:K93MemoryTier1 key:@"k93.selftest.mc"];
+
+        [mc handleMemoryTier:K93MemoryTier1];
+        BOOL t1OK = (mc.lastTriggeredTier == K93MemoryTier1);
+        [mc handleMemoryTier:K93MemoryTier2];
+        BOOL t2OK = (mc.lastTriggeredTier == K93MemoryTier2 && sawEvict);
+        [mc handleMemoryTier:K93MemoryTier3];
+        BOOL t3OK = (mc.lastTriggeredTier == K93MemoryTier3 && sawResetZoom &&
+                     [K93ScanEnhancer allocatedScratchBytes] == 0);
+
+        [mc unregisterHandlerForKey:@"k93.selftest.mc"];
+        [nc removeObserver:obsEvict];
+        [nc removeObserver:obsZoom];
+        [mc resetWarningEscalation];
+
+        record(t1OK && t2OK && t3OK && tierHits == 3,
+               @"K93MemoryCoordinator Tier 1/2/3 Dispatch",
+               [NSString stringWithFormat:@"t1=%d t2=%d(evict=%d) t3=%d(zoomReset=%d) hits=%ld",
+                t1OK, t2OK, sawEvict, t3OK, sawResetZoom, (long)tierHits]);
     }
 
     /* 7. Live Wi-Fi HTTP Server (GET / + 80 KB POST /upload + stats + GET /books + GET /books/<name> + DELETE) */
@@ -1802,6 +2130,148 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
                 backupZipOK, obsZipOK, rwCsvOK, expJsonOK]);
     }
 
+    /* 7d. K93Center v0.6.0: /api/fonts, X-K93-Relative-Path + Traversal Rejection, PUT /api/books/{id}/cover */
+    @autoreleasepool {
+        NSString *tmpV6Dir = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                              [NSString stringWithFormat:@"k93_center_v6_%d", getpid()]];
+        NSString *tmpFontsDir = [tmpV6Dir stringByAppendingPathComponent:@".fonts"];
+        [fm removeItemAtPath:tmpV6Dir error:nil];
+        [fm createDirectoryAtPath:tmpFontsDir withIntermediateDirectories:YES attributes:nil error:nil];
+
+        NSString *prevFontsDir = [K93FontManager customFontsDirectory];
+        [K93FontManager setCustomFontsDirectory:tmpFontsDir];
+
+        K93ModuleRegistry *reg = [K93ModuleRegistry sharedRegistry];
+        BOOL prevCCEnabled = [reg isModuleEnabled:K93ModuleIdControlCenter];
+        K93ServerMode prevMode = [K93WiFiServer savedServerMode];
+        BOOL prevPinEnabled = [K93WiFiServer savedPinEnabled];
+        NSString *prevPinCode = [K93WiFiServer savedPinCode];
+        [reg setModule:K93ModuleIdControlCenter enabled:YES];
+
+        K93WiFiServer *v6Srv = [[K93WiFiServer alloc] initWithRootDirectory:tmpV6Dir];
+        v6Srv.pinEnabled = NO;
+        NSError *v6Err = nil;
+        BOOL v6Started = [v6Srv startWithMode:K93ServerModeFullControl port:0 loopbackOnly:YES error:&v6Err];
+
+        BOOL fontsGetOK = NO, fontsWoff400OK = NO, fontsUploadDelOK = NO;
+        BOOL relPathOK = NO, traversal400OK = NO, coverPutOK = NO, coverBad400OK = NO;
+
+        if (v6Started && v6Srv.boundPort > 0) {
+            usleep(40000);
+            uint16_t p = v6Srv.boundPort;
+
+            /* 1. GET /api/fonts */
+            NSString *fontsBody = nil;
+            NSInteger getFontsCode = k93_loopback_http_request(p, @"GET", @"/api/fonts", nil, nil, &fontsBody);
+            fontsGetOK = (getFontsCode == 200 && [fontsBody rangeOfString:@"\"fonts\""].location != NSNotFound);
+
+            /* 2. POST /api/fonts rejects WOFF with HTTP 400 */
+            const uint8_t woffBytes[16] = { 'w', 'O', 'F', 'F', 0, 1, 0, 0, 0, 0, 0, 32, 0, 1, 0, 0 };
+            NSData *woffData = [NSData dataWithBytes:woffBytes length:sizeof(woffBytes)];
+            NSInteger woffCode = k93_loopback_http_request(p, @"POST", @"/api/fonts",
+                                                           @{@"X-K93-CSRF": @"1",
+                                                             @"X-K93-Filename": @"bad.woff",
+                                                             @"Content-Type": @"application/octet-stream"},
+                                                           woffData, nil);
+            fontsWoff400OK = (woffCode == 400);
+
+            /* 3. POST /api/fonts accepts valid static TTF + DELETE /api/fonts/{postscript} cleans up */
+            NSData *validTTF = k93_build_minimal_static_ttf_data();
+            NSString *upFontResp = nil;
+            NSInteger upFontCode = k93_loopback_http_request(p, @"POST", @"/api/fonts",
+                                                             @{@"X-K93-CSRF": @"1",
+                                                               @"X-K93-Filename": @"K93SelfTestSerif.ttf",
+                                                               @"Content-Type": @"application/octet-stream"},
+                                                             validTTF, &upFontResp);
+            NSInteger delFontCode = -1;
+            if (upFontCode == 200 && [upFontResp rangeOfString:@"K93SelfTestSerif-Regular"].location != NSNotFound) {
+                delFontCode = k93_loopback_http_request(p, @"DELETE", @"/api/fonts/K93SelfTestSerif-Regular",
+                                                        @{@"X-K93-CSRF": @"1"}, nil, nil);
+            }
+            fontsUploadDelOK = (upFontCode == 200 && delFontCode == 200);
+
+            /* 4. POST /api/upload with X-K93-Relative-Path traversal -> 400; valid nested path -> 200 */
+            NSString *boundary = @"----K93V6RelBoundary";
+            NSString *mpStr = [NSString stringWithFormat:
+                               @"--%@\r\nContent-Disposition: form-data; name=\"file\"; filename=\"vol1.txt\"\r\n"
+                               @"Content-Type: text/plain\r\n\r\nHello nested series\r\n--%@--\r\n",
+                               boundary, boundary];
+            NSData *mpBody = [mpStr dataUsingEncoding:NSUTF8StringEncoding];
+            NSString *mpCT = [NSString stringWithFormat:@"multipart/form-data; boundary=%@", boundary];
+
+            NSInteger trav1 = k93_loopback_http_request(p, @"POST", @"/api/upload",
+                                                        @{@"X-K93-CSRF": @"1",
+                                                          @"X-K93-Relative-Path": @"../escape/evil",
+                                                          @"Content-Type": mpCT},
+                                                        mpBody, nil);
+            NSInteger trav2 = k93_loopback_http_request(p, @"POST", @"/api/upload",
+                                                        @{@"X-K93-CSRF": @"1",
+                                                          @"X-K93-Relative-Path": @"/etc/passwd",
+                                                          @"Content-Type": mpCT},
+                                                        mpBody, nil);
+            traversal400OK = (trav1 == 400 && trav2 == 400);
+
+            NSInteger nestedCode = k93_loopback_http_request(p, @"POST", @"/api/upload",
+                                                             @{@"X-K93-CSRF": @"1",
+                                                               @"X-K93-Relative-Path": @"SciFi/Chronicles",
+                                                               @"Content-Type": mpCT},
+                                                             mpBody, nil);
+            NSString *expectedNested = [tmpV6Dir stringByAppendingPathComponent:@"SciFi/Chronicles/vol1.txt"];
+            relPathOK = (nestedCode == 200 && [fm fileExistsAtPath:expectedNested]);
+
+            /* 5. PUT /api/books/{id}/cover (valid JPEG -> 200 + .covers/book.jpg; invalid non-JPEG -> 400) */
+            K93Database *sharedDB = [K93Database sharedDatabase];
+            K93Book *tmpBook = [[K93Book alloc] init];
+            tmpBook.filePath = expectedNested;
+            tmpBook.fileName = @"vol1.txt";
+            tmpBook.title = @"SelfTest Cover Target";
+            tmpBook.format = K93BookFormatTXT;
+            K93Book *savedTmp = [sharedDB upsertBook:tmpBook];
+            if (savedTmp && savedTmp.bookId > 0) {
+                NSString *coverRoute = [NSString stringWithFormat:@"/api/books/%lld/cover", savedTmp.bookId];
+                uint8_t fakeJpeg[32];
+                memset(fakeJpeg, 0x11, sizeof(fakeJpeg));
+                fakeJpeg[0] = 0xFF; fakeJpeg[1] = 0xD8; fakeJpeg[2] = 0xFF; fakeJpeg[3] = 0xE0;
+                fakeJpeg[30] = 0xFF; fakeJpeg[31] = 0xD9;
+                NSData *jpegBody = [NSData dataWithBytes:fakeJpeg length:sizeof(fakeJpeg)];
+
+                NSString *covResp = nil;
+                NSInteger covCode = k93_loopback_http_request(p, @"PUT", coverRoute,
+                                                              @{@"X-K93-CSRF": @"1",
+                                                                @"Content-Type": @"image/jpeg"},
+                                                              jpegBody, &covResp);
+                NSString *covPath = [tmpV6Dir stringByAppendingPathComponent:
+                                     [NSString stringWithFormat:@".covers/book_%lld.jpg", savedTmp.bookId]];
+                coverPutOK = (covCode == 200 && [fm fileExistsAtPath:covPath]);
+
+                NSData *badCov = [@"NOT_A_JPEG_IMAGE_PAYLOAD" dataUsingEncoding:NSUTF8StringEncoding];
+                NSInteger badCovCode = k93_loopback_http_request(p, @"PUT", coverRoute,
+                                                                 @{@"X-K93-CSRF": @"1",
+                                                                   @"Content-Type": @"image/jpeg"},
+                                                                 badCov, nil);
+                coverBad400OK = (badCovCode == 400);
+
+                [sharedDB deleteBookWithId:savedTmp.bookId];
+            }
+
+            [v6Srv stop];
+        }
+
+        [K93FontManager setCustomFontsDirectory:prevFontsDir];
+        [K93FontManager invalidateCustomFontCache];
+        [K93WiFiServer setSavedServerMode:prevMode];
+        [K93WiFiServer setSavedPinEnabled:prevPinEnabled];
+        [K93WiFiServer setSavedPinCode:prevPinCode];
+        [reg setModule:K93ModuleIdControlCenter enabled:prevCCEnabled];
+        [fm removeItemAtPath:tmpV6Dir error:nil];
+
+        record(fontsGetOK && fontsWoff400OK && fontsUploadDelOK &&
+               relPathOK && traversal400OK && coverPutOK && coverBad400OK,
+               @"K93Center v0.6.0 (/api/fonts, Relative-Path & Cover PUT)",
+               [NSString stringWithFormat:@"fonts(get=%d,woff400=%d,upDel=%d) relPath=%d trav400=%d cover(ok=%d,bad400=%d)",
+                fontsGetOK, fontsWoff400OK, fontsUploadDelOK, relPathOK, traversal400OK, coverPutOK, coverBad400OK]);
+    }
+
     /* 8. PartialMD5 / kosync Payload + Embedded TLS 1.3 Context (Full Mozilla CA) + OPDS Parser */
     @autoreleasepool {
         NSString *hash = [fm fileExistsAtPath:epubPath]
@@ -2097,7 +2567,7 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
 
     /* 9. Real-World Multi-Format Library Verification (--real-books-dir / --test-dir) */
     if (realBooksDir.length > 0) {
-        printf("\n--- Real-World v0.5.0 Latency & Multi-Format Verification (%s) ---\n", realBooksDir.UTF8String);
+        printf("\n--- Real-World v0.6.0 Latency & Multi-Format Verification (%s) ---\n", realBooksDir.UTF8String);
         fflush(stdout);
 
         NSString *benchDBPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
@@ -2188,13 +2658,34 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
                         K93DjVuDocument *djvu = [[K93DjVuDocument alloc] initWithFilePath:path];
                         NSString *preheatDetail = nil;
                         BOOL preheatOK = k93_verify_djvu_preheat_lru(djvu, &preheatDetail);
+
+                        /* Verify Accelerate/vImage K93ScanEnhancer on real DjVu rendered tile */
+                        BOOL djvuScanOK = YES;
+                        UIImage *djvuTile = [djvu renderPage:0 targetSize:CGSizeMake(256.0, 256.0) scale:1.0
+                                                    cropMode:K93PDFCropModeAutoCrop theme:K93ThemeModeDay];
+                        if (djvuTile && djvuTile.CGImage) {
+                            size_t dw = 256, dh = 256, dbpr = 256 * 4;
+                            NSMutableData *dBuf = [NSMutableData dataWithLength:dh * dbpr];
+                            CGColorSpaceRef dcs = CGColorSpaceCreateDeviceRGB();
+                            CGContextRef dctx = CGBitmapContextCreate(dBuf.mutableBytes, dw, dh, 8, dbpr, dcs,
+                                                                      kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+                            CGColorSpaceRelease(dcs);
+                            if (dctx) {
+                                CGContextDrawImage(dctx, CGRectMake(0, 0, dw, dh), djvuTile.CGImage);
+                                K93ScanEnhanceConfig dcfg = { K93ThemeModeSepia, 1.4, 230, K93InkBoldnessLight };
+                                djvuScanOK = [K93ScanEnhancer enhanceBitmapContext:dctx config:dcfg];
+                                CGContextRelease(dctx);
+                            }
+                            [K93ScanEnhancer releaseScratchBuffers];
+                            djvuScanOK = djvuScanOK && ([K93ScanEnhancer allocatedScratchBytes] == 0);
+                        }
                         [djvu clearCache];
 
                         NSString *cleanLog = [[djvuLog stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
                                               stringByReplacingOccurrencesOfString:@"\n" withString:@" | "];
-                        record(baseOK && preheatOK, tag,
-                               [NSString stringWithFormat:@"elapsed_ms=%.1f preheat=[%@] detail=[%@]",
-                                elapsedMs, preheatDetail ?: @"", cleanLog.length > 0 ? cleanLog : @"done"]);
+                        record(baseOK && preheatOK && djvuScanOK, tag,
+                               [NSString stringWithFormat:@"elapsed_ms=%.1f preheat=[%@] scanLUT=%d detail=[%@]",
+                                elapsedMs, preheatDetail ?: @"", djvuScanOK, cleanLog.length > 0 ? cleanLog : @"done"]);
 #else
                         record(NO, tag, @"Built without HAVE_DJVULIBRE=1");
 #endif
@@ -2261,7 +2752,7 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
         k93_remove_sqlite_files(fm, benchDBPath);
     }
 
-    /* 10. Real Peak RSS Telemetry via Mach task_info + getrusage (< 25.0 MB budget for v0.5.0) */
+    /* 10. Real Peak RSS Telemetry via Mach task_info + getrusage (< 25.0 MB budget for v0.6.0) */
     uint64_t curRSS = 0, machPeakRSS = 0, ruPeakRSS = 0;
     k93_query_rss_bytes(&curRSS, &machPeakRSS, &ruPeakRSS);
     uint64_t peakBytes = (machPeakRSS > ruPeakRSS) ? machPeakRSS : ruPeakRSS;

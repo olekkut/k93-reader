@@ -18,6 +18,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly, assign) NSInteger pageIndex;
 @property (nonatomic, readonly, assign) CGRect cropRect;
 @property (nonatomic, readonly, assign) K93ThemeMode themeMode;
+@property (nonatomic, readonly, assign) K93ScanEnhanceConfig enhanceConfig;
 
 - (instancetype)initWithFrame:(CGRect)frame
                      document:(K93PDFDocument *)document
@@ -25,11 +26,22 @@ NS_ASSUME_NONNULL_BEGIN
                      cropRect:(CGRect)cropRect
                         theme:(K93ThemeMode)theme;
 
+- (instancetype)initWithFrame:(CGRect)frame
+                     document:(K93PDFDocument *)document
+                    pageIndex:(NSInteger)pageIndex
+                     cropRect:(CGRect)cropRect
+                enhanceConfig:(K93ScanEnhanceConfig)enhanceConfig;
+
 /* Updates document/page/crop/theme atomically and cancels any stale in-flight tile renders. */
 - (void)configureWithDocument:(nullable K93PDFDocument *)document
                     pageIndex:(NSInteger)pageIndex
                      cropRect:(CGRect)cropRect
                         theme:(K93ThemeMode)theme;
+
+- (void)configureWithDocument:(nullable K93PDFDocument *)document
+                    pageIndex:(NSInteger)pageIndex
+                     cropRect:(CGRect)cropRect
+                enhanceConfig:(K93ScanEnhanceConfig)enhanceConfig;
 
 /* Cancels in-flight CATiledLayer draws and detaches layer delegate safely prior to removal/dealloc. */
 - (void)invalidate;

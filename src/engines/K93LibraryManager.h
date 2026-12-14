@@ -46,6 +46,13 @@ FOUNDATION_EXPORT NSString *const K93DefaultLibraryDirectory;
 /* Renames display title in SQLite and posts K93LibraryDidChangeNotification. */
 - (BOOL)renameBook:(K93Book *)book toTitle:(NSString *)newTitle;
 
+/* Updates reading status or series metadata in SQLite and notifies observers. */
+- (BOOL)updateReadingStatus:(K93ReadingStatus)status forBook:(K93Book *)book;
+- (BOOL)updateSeriesName:(NSString *)seriesName seriesIndex:(double)seriesIndex forBook:(K93Book *)book;
+
+/* Invalidates cached in-memory thumbnail & miss flag for a single book (e.g. cover replaced). */
+- (void)invalidateCoverCacheForBook:(K93Book *)book;
+
 /* Resets reading progress (page/chapter/offset/progress/lastOpened) in SQLite. */
 - (BOOL)resetProgressForBook:(K93Book *)book;
 

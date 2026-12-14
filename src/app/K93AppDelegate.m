@@ -2,7 +2,9 @@
 #import "K93LibraryViewController.h"
 #import "K93LibraryManager.h"
 #import "K93ModuleRegistry.h"
+#import "K93MemoryCoordinator.h"
 #import "K93AudioPlayerViewController.h"
+#import "K93WiFiServer.h"
 #import "K93Theme.h"
 #import "K93FontManager.h"
 
@@ -16,12 +18,17 @@
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
     (void)launchOptions;
 
-    /* Register bundled static OFL fonts via read-only mmap before UI creation */
+    /* Register bundled static OFL fonts via read-only mmap before UI creation. */
     [K93FontManager registerBundledFonts];
 
-    /* Initialize module registry and library directories */
+    /* Initialize module registry, library directories, and 3-tier memory coordinator. */
     [K93ModuleRegistry sharedRegistry];
     [[K93LibraryManager sharedManager] ensureDirectoriesExist];
+    [[K93MemoryCoordinator sharedCoordinator] startObserving];
+
+    /* Lazy custom fonts: register ZERO custom fonts at launch unless active default. */
+    NSString *savedDefaultFont = [[NSUserDefaults standardUserDefaults] stringForKey:K93DefaultFontFamilyKey];
+    [K93FontManager registerActiveCustomFontIfNeeded:savedDefaultFont];
 
     /* Prepare playback audio session category if audiobook module is enabled */
     if ([[K93ModuleRegistry sharedRegistry] isModuleEnabled:K93ModuleIdAudiobook]) {
@@ -88,6 +95,10 @@
 - (void)applicationDidEnterBackground:(UIApplication *)application {
     (void)application;
     [[K93AudioPlayerViewController activePlayer] persistCurrentProgress];
+    K93MemoryCoordinator *mc = [K93MemoryCoordinator sharedCoordinator];
+    if (!mc.isObserving) {
+        [mc notifyDidEnterBackground];
+    }
 }
 
 - (void)applicationWillTerminate:(UIApplication *)application {
@@ -97,8 +108,10 @@
 
 - (void)applicationDidReceiveMemoryWarning:(UIApplication *)application {
     (void)application;
-    [[K93LibraryManager sharedManager] clearMemoryCache];
-    [K93FontManager clearFontCache];
+    K93MemoryCoordinator *mc = [K93MemoryCoordinator sharedCoordinator];
+    if (!mc.isObserving) {
+        [mc handleDidReceiveMemoryWarning];
+    }
 }
 
 @end

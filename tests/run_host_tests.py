@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """
-Host x86_64 Unit Test Suite for K93Reader v0.5.0 (Gate 2 Verification).
+Host x86_64 Unit Test Suite for K93Reader v0.6.0 (Gate 2 Verification).
 
 Compiles and runs all portable C modules under `-std=c99 -Wall -Wextra -Werror`
 (serialized with `flock /tmp/k93-reader-build.lock`), tests synthetic fixtures for
 every format (FB2, FB2.ZIP, MOBI PalmDOC + HuffCDIC + DRM, RTF Win1251 + 2.5MB \\pict,
-HTML, DOCX, TextEncoding, EPUB, CBZ, partialMD5, multipart, SQLite3 v0/v1/v2/v3->v4,
-Mozilla Root CA bundle integrity, K93CenterHTML size/zero-CDN, Center security/exports),
-enforces all v0.5.0 automated gates (Anti-Slop Unicode, Zero-Blur UIVisualEffectView,
-Static non-fvar OFL Fonts, Privacy, CATiledLayer teardown safety), and automatically
-exercises any real test books present in `$K93_REAL_BOOKS_DIR (optional)`
+HTML, DOCX, TextEncoding, EPUB, CBZ, partialMD5, multipart, SQLite3 v0/v1/v2/v3/v4->v5,
+Mozilla Root CA bundle integrity, K93CenterHTML size/zero-CDN, Center security/exports,
+K93ArticleFlow, K93SFNTValidator, and k93_fold_utf8 + FTS4 MATCH), enforces all 7 v0.6.0
+automated static gates (Anti-Slop Unicode, Zero-Blur UIVisualEffectView, Zero Drop Shadows,
+Static non-fvar OFL Fonts, Privacy, CATiledLayer teardown safety, K93CenterHTML), and
+automatically exercises any real test books present in `$K93_REAL_BOOKS_DIR (optional)`
 (read-only, never copied).
 """
 
@@ -62,10 +63,46 @@ def run_cmd(cmd, check=True, timeout=60):
     return res
 
 
+def _is_build_lock_held() -> bool:
+    try:
+        ino = os.stat(BUILD_LOCK).st_ino
+    except OSError:
+        return False
+    try:
+        locks_lines = Path("/proc/locks").read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        return False
+    pid = os.getpid()
+    ancestors = set()
+    while pid > 1 and pid not in ancestors:
+        ancestors.add(pid)
+        try:
+            status = Path(f"/proc/{pid}/status").read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            break
+        m = re.search(r"^PPid:\s*(\d+)", status, flags=re.MULTILINE)
+        if not m:
+            break
+        pid = int(m.group(1))
+    suffix = f":{ino}"
+    for line in locks_lines:
+        parts = line.split()
+        if len(parts) >= 6 and parts[1] == "FLOCK" and parts[5].endswith(suffix):
+            try:
+                lock_pid = int(parts[4])
+            except ValueError:
+                continue
+            if lock_pid in ancestors:
+                return True
+    return False
+
+
+def _flock_prefix() -> list[str]:
+    return [] if _is_build_lock_held() else ["flock", BUILD_LOCK]
+
+
 def compile_c(out_bin: Path, sources, include_dirs, isystem_dirs=None, extra_flags=None, extra_libs=None):
-    cmd = [
-        "flock",
-        BUILD_LOCK,
+    cmd = _flock_prefix() + [
         "clang",
         "-std=c99",
         "-Wall",
@@ -145,7 +182,7 @@ def verify_sqlite_schema_py(db_path: Path, label: str = "fresh"):
     conn = sqlite3.connect(str(db_path))
     cur = conn.cursor()
     user_ver = cur.execute("PRAGMA user_version").fetchone()[0]
-    assert user_ver == 4, f"Expected PRAGMA user_version == 4, got {user_ver}"
+    assert user_ver == 5, f"Expected PRAGMA user_version == 5, got {user_ver}"
 
     tables = {
         row[0]
@@ -155,26 +192,38 @@ def verify_sqlite_schema_py(db_path: Path, label: str = "fresh"):
     }
     print(f"SQLite schema v{user_ver} ({label}) tables: {sorted(tables)}")
     expected_tables = {
+        "active_book_fts",
         "audio_notes",
+        "book_collections",
         "book_settings",
         "bookmarks",
         "books",
         "chapter_cache",
+        "collections",
+        "custom_fonts",
         "dictionary_cache",
         "highlights",
+        "library_fts",
         "schema_meta",
     }
     assert expected_tables.issubset(tables), f"Missing tables: {expected_tables - tables}"
 
     book_cols = {row[1] for row in cur.execute("PRAGMA table_info(books)").fetchall()}
-    for required_col in ("duration_sec", "last_position_sec", "playback_rate"):
+    for required_col in (
+        "duration_sec", "last_position_sec", "playback_rate",
+        "series_name", "series_index", "reading_status", "tags", "folder_relpath",
+    ):
         assert required_col in book_cols, f"Missing column books.{required_col} in {label}"
 
     bm_cols = {row[1] for row in cur.execute("PRAGMA table_info(bookmarks)").fetchall()}
     assert "timestamp_sec" in bm_cols, f"Missing column bookmarks.timestamp_sec in {label}"
 
     st_cols = {row[1] for row in cur.execute("PRAGMA table_info(book_settings)").fetchall()}
-    assert "column_mode" in st_cols, f"Missing column book_settings.column_mode in {label}"
+    for required_col in (
+        "column_mode", "crop_mode", "odd_crop", "even_crop",
+        "article_flow", "zoom_lock", "scan_contrast", "scan_white_clip", "ink_boldness",
+    ):
+        assert required_col in st_cols, f"Missing column book_settings.{required_col} in {label}"
 
     dict_cols = {row[1] for row in cur.execute("PRAGMA table_info(dictionary_cache)").fetchall()}
     expected_dict_cols = {"word", "lang", "phonetic", "definitions_json", "source", "updated_at"}
@@ -182,12 +231,18 @@ def verify_sqlite_schema_py(db_path: Path, label: str = "fresh"):
         f"Missing dictionary_cache columns in {label}: {expected_dict_cols - dict_cols}"
     )
 
+    cf_cols = {row[1] for row in cur.execute("PRAGMA table_info(custom_fonts)").fetchall()}
+    expected_cf_cols = {"id", "family_name", "style_name", "postscript_name", "file_path", "file_size", "added_at"}
+    assert expected_cf_cols.issubset(cf_cols), (
+        f"Missing custom_fonts columns in {label}: {expected_cf_cols - cf_cols}"
+    )
+
     integ = cur.execute("PRAGMA integrity_check").fetchone()[0]
     assert integ == "ok", f"SQLite integrity_check failed: {integ}"
     conn.close()
     print(
         f"PASS: sqlite3 schema inspection ({label}: v{user_ver}, {len(tables)} tables, "
-        f"v4 playback_rate + audio_notes + column_mode + dictionary_cache present, integrity=ok)"
+        f"v5 collections + custom_fonts + PDF study + FTS4 present, integrity=ok)"
     )
 
 
@@ -308,6 +363,42 @@ def verify_zero_blur_gate(repo_root: Path = REPO) -> int:
         sys.exit(1)
 
     print(f"PASS: Zero-Blur Gate (0 UIVisualEffectView/UIBlurEffect uses across {files_scanned} files in src/ui/)")
+    return files_scanned
+
+
+def verify_zero_drop_shadows_gate(repo_root: Path = REPO) -> int:
+    shadow_re = re.compile(r"\b(?:shadowRadius|shadowOpacity|shadowPath|shadowOffset)\b")
+    violations = []
+    files_scanned = 0
+    src_dir = repo_root / "src"
+    if src_dir.is_dir():
+        for path in sorted(src_dir.rglob("*")):
+            if not path.is_file() or path.suffix.lower() not in ANTI_SLOP_EXTS:
+                continue
+            files_scanned += 1
+            text = path.read_text(encoding="utf-8")
+            rel_path = path.relative_to(repo_root)
+            for lineno, line in enumerate(text.splitlines(), 1):
+                m = shadow_re.search(line)
+                if m:
+                    violations.append(
+                        f"{rel_path}:{lineno}: forbidden drop-shadow symbol {m.group(0)!r} in {line.strip()[:120]}"
+                    )
+
+    if violations:
+        print(
+            f"FAIL: Zero Drop Shadows Gate found {len(violations)} CoreAnimation drop-shadow occurrence(s) "
+            f"across {files_scanned} files in src/:",
+            file=sys.stderr,
+        )
+        for v in violations:
+            print(f"  {v}", file=sys.stderr)
+        sys.exit(1)
+
+    print(
+        f"PASS: Zero Drop Shadows Gate (0 shadowRadius/shadowOpacity/shadowPath/shadowOffset uses "
+        f"across {files_scanned} files in src/)"
+    )
     return files_scanned
 
 
@@ -533,11 +624,12 @@ def main():
     if "--gates-only" in sys.argv[1:]:
         verify_anti_slop_gate(REPO)
         verify_zero_blur_gate(REPO)
+        verify_zero_drop_shadows_gate(REPO)
         verify_tiled_layer_safety_gate(REPO)
         verify_static_font_gate(REPO)
         verify_privacy_gate(REPO)
         verify_center_html_gate(REPO)
-        print("=== ALL STATIC GATES PASSED (6/6) ===")
+        print("=== ALL STATIC GATES PASSED (7/7) ===")
         return
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="k93-host-tests-"))
@@ -550,9 +642,7 @@ def main():
 
         # Pre-compile miniz.o once
         miniz_obj = tmp_dir / "miniz.o"
-        run_cmd([
-            "flock",
-            BUILD_LOCK,
+        run_cmd(_flock_prefix() + [
             "clang",
             "-std=c99",
             "-O2",
@@ -615,7 +705,7 @@ def main():
         print(run_cmd([str(epub_bin), str(SAMPLES / "sample-guide.epub")]).stdout.strip())
         suites_passed += 1
 
-        # 5. SQLite3 schema & migrations (v0/v1/v2/v3->v4 + PRAGMA cache_size=-1024 + hot backup/integrity)
+        # 5. SQLite3 schema & migrations (v0/v1/v2/v3/v4->v5 + PRAGMA cache_size=-1024 + FTS4 + hot backup/integrity)
         sqlite_lib = "/usr/lib/x86_64-linux-gnu/libsqlite3.so.0"
         if not os.path.exists(sqlite_lib):
             raise FileNotFoundError(f"Missing {sqlite_lib}")
@@ -630,6 +720,7 @@ def main():
         test_db_v1 = tmp_dir / "test_library_v1_upgrade.sqlite"
         test_db_v2 = tmp_dir / "test_library_v2_upgrade.sqlite"
         test_db_v3 = tmp_dir / "test_library_v3_upgrade.sqlite"
+        test_db_v4 = tmp_dir / "test_library_v4_upgrade.sqlite"
         test_db_backup = tmp_dir / "test_library_hot_backup.sqlite"
         test_db_corrupt = tmp_dir / "test_library_corrupt.sqlite"
         print(run_cmd([
@@ -638,13 +729,15 @@ def main():
             str(test_db_v1),
             str(test_db_v2),
             str(test_db_v3),
+            str(test_db_v4),
             str(test_db_backup),
             str(test_db_corrupt),
         ]).stdout.strip())
-        verify_sqlite_schema_py(test_db_fresh, "v0->v4")
-        verify_sqlite_schema_py(test_db_v1, "v1->v4")
-        verify_sqlite_schema_py(test_db_v2, "v2->v4")
-        verify_sqlite_schema_py(test_db_v3, "v3->v4")
+        verify_sqlite_schema_py(test_db_fresh, "v0->v5")
+        verify_sqlite_schema_py(test_db_v1, "v1->v5")
+        verify_sqlite_schema_py(test_db_v2, "v2->v5")
+        verify_sqlite_schema_py(test_db_v3, "v3->v5")
+        verify_sqlite_schema_py(test_db_v4, "v4->v5")
         verify_sqlite_schema_py(test_db_backup, "hot-backup")
         suites_passed += 1
 
@@ -774,26 +867,74 @@ def main():
         print(run_cmd([str(sec_bin)]).stdout.strip())
         suites_passed += 1
 
-        # 12. Automated v0.5.0 Static Gates (Anti-Slop, Zero-Blur, CATiledLayer, Static Fonts, Privacy, K93CenterHTML)
+        # 11c. K93ArticleFlow (2-Col LTR/RTL + Adaptive + 2x2 Quadrant + 12% overlap + crop clamping)
+        af_bin = tmp_dir / "test_article_flow"
+        compile_c(
+            af_bin,
+            [REPO / "tests/test_article_flow.c", REPO / "src/engines/K93ArticleFlow.c"],
+            [REPO / "src/engines"],
+            extra_libs=["-lm"],
+        )
+        print(run_cmd([str(af_bin)]).stdout.strip())
+        suites_passed += 1
+
+        # 11d. K93SFNTValidator (synthetic static TTF/OTF/true + fvar/WOFF/WOFF2/corrupt rejections + 8 real OFL TTFs)
+        sfnt_bin = tmp_dir / "test_sfnt_validator"
+        compile_c(
+            sfnt_bin,
+            [REPO / "tests/test_sfnt_validator.c", REPO / "src/engines/K93SFNTValidator.c"],
+            [REPO / "src/engines"],
+        )
+        bundled_ttfs = sorted((REPO / "resources/fonts").glob("*.ttf"))
+        print(run_cmd([str(sfnt_bin)] + [str(p) for p in bundled_ttfs]).stdout.strip())
+        suites_passed += 1
+
+        # 11e. k93_fold_utf8 & SQLite FTS4 MATCH (Polish/Cyrillic/German folding + library_fts + active_book_fts)
+        fts_bin = tmp_dir / "test_fts4_fold"
+        compile_c(
+            fts_bin,
+            [REPO / "tests/test_fts4_fold.c", REPO / "src/engines/K93SQLiteSchema.c"],
+            [REPO / "src/engines", REPO / "tests/include"],
+            extra_libs=[sqlite_lib, "-lm"],
+        )
+        print(run_cmd([str(fts_bin)]).stdout.strip())
+        suites_passed += 1
+
+        # 12. Automated v0.6.0 Static Gates (7/7: Anti-Slop, Zero-Blur, Zero Drop Shadows, CATiledLayer, Static Fonts, Privacy, K93CenterHTML)
+        gates_passed = 0
+
         verify_anti_slop_gate(REPO)
         suites_passed += 1
+        gates_passed += 1
 
         verify_zero_blur_gate(REPO)
         suites_passed += 1
+        gates_passed += 1
+
+        verify_zero_drop_shadows_gate(REPO)
+        suites_passed += 1
+        gates_passed += 1
 
         verify_tiled_layer_safety_gate(REPO)
         suites_passed += 1
+        gates_passed += 1
 
         verify_static_font_gate(REPO)
         suites_passed += 1
+        gates_passed += 1
 
         verify_privacy_gate(REPO)
         suites_passed += 1
+        gates_passed += 1
 
         verify_center_html_gate(REPO, tmp_dir)
         suites_passed += 1
+        gates_passed += 1
 
-        print(f"\n=== ALL HOST UNIT TESTS PASSED ({suites_passed}/{suites_passed} suites, 0 warnings) ===")
+        print(
+            f"\n=== ALL HOST UNIT TESTS PASSED ({suites_passed}/{suites_passed} suites, "
+            f"{gates_passed}/{gates_passed} static gates, 0 warnings) ==="
+        )
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 

@@ -13,10 +13,13 @@
 #import "K93MarkupParser.h"
 #import "K93AudiobookDocument.h"
 #import "K93ModuleRegistry.h"
+#import "K93MemoryCoordinator.h"
 #import "K93PartialMD5.h"
 
 #import <ImageIO/ImageIO.h>
 #import <math.h>
+
+extern NSDictionary<NSString *, id> *K93CBZExtractComicInfoMetadata(NSString *filePath);
 
 NSString *const K93LibraryDidChangeNotification = @"K93LibraryDidChangeNotification";
 NSString *const K93DefaultLibraryDirectory      = @"/var/mobile/Documents/K93Reader";
@@ -72,6 +75,10 @@ NSString *const K93DefaultLibraryDirectory      = @"/var/mobile/Documents/K93Rea
                                                  name:UIApplicationDidReceiveMemoryWarningNotification
                                                object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(handleMemoryCoordinatorTier:)
+                                                 name:K93MemoryCoordinatorDidTriggerTierNotification
+                                               object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(handleModuleRegistryChange:)
                                                  name:K93ModuleRegistryDidChangeNotification
                                                object:nil];
@@ -85,6 +92,13 @@ NSString *const K93DefaultLibraryDirectory      = @"/var/mobile/Documents/K93Rea
 - (void)handleMemoryWarning:(NSNotification *)note {
     (void)note;
     [self clearMemoryCache];
+}
+
+- (void)handleMemoryCoordinatorTier:(NSNotification *)note {
+    NSNumber *tierNum = note.userInfo[K93MemoryCoordinatorTierKey];
+    if (tierNum.integerValue >= K93MemoryTier1) {
+        [self clearMemoryCache];
+    }
 }
 
 - (void)handleModuleRegistryChange:(NSNotification *)note {
@@ -214,6 +228,21 @@ static UIImage *K93DownsampleImageData(NSData *data, CGSize maxSize) {
 
 #pragma mark - Indexing
 
+- (NSString *)folderRelPathForFilePath:(NSString *)filePath {
+    if (filePath.length == 0 || self.rootDirectory.length == 0) return @"";
+    NSString *stdRoot = self.rootDirectory.stringByStandardizingPath;
+    NSString *stdDir = [filePath stringByDeletingLastPathComponent].stringByStandardizingPath;
+    if ([stdDir isEqualToString:stdRoot]) return @"";
+    NSString *prefix = [stdRoot hasSuffix:@"/"] ? stdRoot : [stdRoot stringByAppendingString:@"/"];
+    if ([stdDir hasPrefix:prefix]) {
+        NSString *rel = [stdDir substringFromIndex:prefix.length];
+        while ([rel hasPrefix:@"/"]) rel = [rel substringFromIndex:1];
+        while ([rel hasSuffix:@"/"]) rel = [rel substringToIndex:rel.length - 1];
+        return rel;
+    }
+    return @"";
+}
+
 - (K93Book *)indexFileAtPath:(NSString *)filePath existing:(K93Book *)existing {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSDictionary *attrs = [fm attributesOfItemAtPath:filePath error:nil];
@@ -225,10 +254,13 @@ static UIImage *K93DownsampleImageData(NSData *data, CGSize maxSize) {
 
     int64_t fsize = [attrs[NSFileSize] longLongValue];
     double fmtime = [attrs[NSFileModificationDate] timeIntervalSince1970];
+    NSString *relFolder = [self folderRelPathForFilePath:filePath];
 
     BOOL needsAudioMetadata = (K93BookFormatIsAudiobook(fmt) && existing.durationSeconds <= 0.0);
+    BOOL folderChanged = (existing != nil && ![(existing.folderRelPath ?: @"") isEqualToString:relFolder]);
     if (existing != nil &&
         !needsAudioMetadata &&
+        !folderChanged &&
         existing.fileSize == fsize &&
         fabs(existing.fileMtime - fmtime) < 1.0 &&
         existing.partialMD5.length == 32) {
@@ -241,6 +273,7 @@ static UIImage *K93DownsampleImageData(NSData *data, CGSize maxSize) {
     book.format = fmt;
     book.fileSize = fsize;
     book.fileMtime = fmtime;
+    book.folderRelPath = relFolder;
     if (book.addedAt <= 0) {
         book.addedAt = [[NSDate date] timeIntervalSince1970];
     }
@@ -262,7 +295,7 @@ static UIImage *K93DownsampleImageData(NSData *data, CGSize maxSize) {
     book.language = @"";
 
     UIImage *coverImg = nil;
-    CGSize thumbSize = CGSizeMake(240.0, 340.0);
+    CGSize thumbSize = CGSizeMake(168.0, 252.0);
 
     @autoreleasepool {
         if (fmt == K93BookFormatEPUB) {
@@ -271,6 +304,8 @@ static UIImage *K93DownsampleImageData(NSData *data, CGSize maxSize) {
             if ([meta[@"title"] length] > 0) book.title = meta[@"title"];
             if ([meta[@"author"] length] > 0) book.author = meta[@"author"];
             if ([meta[@"language"] length] > 0) book.language = meta[@"language"];
+            if ([meta[@"seriesName"] length] > 0) book.seriesName = meta[@"seriesName"];
+            if ([meta[@"seriesIndex"] doubleValue] > 0.0) book.seriesIndex = [meta[@"seriesIndex"] doubleValue];
             if (coverData.length > 0) {
                 coverImg = K93DownsampleImageData(coverData, thumbSize);
             }
@@ -298,6 +333,8 @@ static UIImage *K93DownsampleImageData(NSData *data, CGSize maxSize) {
             if ([meta[@"title"] length] > 0) book.title = meta[@"title"];
             if ([meta[@"author"] length] > 0) book.author = meta[@"author"];
             if ([meta[@"language"] length] > 0) book.language = meta[@"language"];
+            if ([meta[@"seriesName"] length] > 0) book.seriesName = meta[@"seriesName"];
+            if ([meta[@"seriesIndex"] doubleValue] > 0.0) book.seriesIndex = [meta[@"seriesIndex"] doubleValue];
             if (coverData.length > 0) {
                 coverImg = K93DownsampleImageData(coverData, thumbSize);
             }
@@ -338,6 +375,11 @@ static UIImage *K93DownsampleImageData(NSData *data, CGSize maxSize) {
                 coverImg = K93DownsampleImageData(coverData, thumbSize);
             }
         } else if (fmt == K93BookFormatCBZ) {
+            NSDictionary *comicMeta = K93CBZExtractComicInfoMetadata(filePath);
+            if ([comicMeta[@"title"] length] > 0) book.title = comicMeta[@"title"];
+            if ([comicMeta[@"author"] length] > 0) book.author = comicMeta[@"author"];
+            if ([comicMeta[@"seriesName"] length] > 0) book.seriesName = comicMeta[@"seriesName"];
+            if ([comicMeta[@"seriesIndex"] doubleValue] > 0.0) book.seriesIndex = [comicMeta[@"seriesIndex"] doubleValue];
             K93CBZDocument *cbz = [[K93CBZDocument alloc] initWithFilePath:filePath];
             if (cbz != nil) {
                 book.totalPages = cbz.pageCount;
@@ -381,6 +423,14 @@ static UIImage *K93DownsampleImageData(NSData *data, CGSize maxSize) {
         }
     }
 
+    /* Folder fallback: if a book has no embedded series metadata and lives in a subfolder, derive series from leaf folder. */
+    if (book.seriesName.length == 0 && relFolder.length > 0) {
+        NSString *leaf = relFolder.lastPathComponent;
+        if (leaf.length > 0 && ![leaf hasPrefix:@"."]) {
+            book.seriesName = leaf;
+        }
+    }
+
     if (coverImg != nil && book.partialMD5.length > 0) {
         book.coverCachePath = [self writeCoverThumbnailImage:coverImg forMD5:book.partialMD5];
     }
@@ -396,6 +446,30 @@ static UIImage *K93DownsampleImageData(NSData *data, CGSize maxSize) {
     return [self.database upsertBook:book];
 }
 
+- (void)collectBookPathsInDirectory:(NSString *)dir
+                              depth:(NSInteger)depth
+                        fileManager:(NSFileManager *)fm
+                           registry:(K93ModuleRegistry *)registry
+                                out:(NSMutableArray<NSString *> *)outPaths {
+    if (depth > 4) return;
+    NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:dir error:nil];
+    for (NSString *entry in entries) {
+        if ([entry hasPrefix:@"."]) continue;
+        if (depth == 0 && [entry isEqualToString:@"Inbox"]) continue;
+        NSString *fullPath = [dir stringByAppendingPathComponent:entry];
+        BOOL isDir = NO;
+        if (![fm fileExistsAtPath:fullPath isDirectory:&isDir]) continue;
+        if (isDir) {
+            [self collectBookPathsInDirectory:fullPath depth:(depth + 1) fileManager:fm registry:registry out:outPaths];
+            continue;
+        }
+        K93BookFormat fmt = K93BookFormatFromPath(fullPath);
+        if (fmt == K93BookFormatUnknown) continue;
+        if (![registry isBookFormatEnabled:fmt]) continue;
+        [outPaths addObject:fullPath];
+    }
+}
+
 - (NSArray<K93Book *> *)scanLibrary {
     [self ensureDirectoriesExist];
     NSFileManager *fm = [NSFileManager defaultManager];
@@ -408,20 +482,14 @@ static UIImage *K93DownsampleImageData(NSData *data, CGSize maxSize) {
         }
     }
 
-    NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:self.rootDirectory error:nil];
-    NSMutableSet<NSString *> *seenPaths = [NSMutableSet set];
+    NSMutableArray<NSString *> *discoveredPaths = [NSMutableArray array];
+    K93ModuleRegistry *registry = [K93ModuleRegistry sharedRegistry];
+    [self collectBookPathsInDirectory:self.rootDirectory depth:0 fileManager:fm registry:registry out:discoveredPaths];
+
+    NSMutableSet<NSString *> *seenPaths = [NSMutableSet setWithCapacity:discoveredPaths.count];
     BOOL changed = NO;
 
-    K93ModuleRegistry *registry = [K93ModuleRegistry sharedRegistry];
-    for (NSString *entry in entries) {
-        if ([entry hasPrefix:@"."]) continue;
-        NSString *fullPath = [self.rootDirectory stringByAppendingPathComponent:entry];
-        BOOL isDir = NO;
-        if (![fm fileExistsAtPath:fullPath isDirectory:&isDir] || isDir) continue;
-        K93BookFormat fmt = K93BookFormatFromPath(fullPath);
-        if (fmt == K93BookFormatUnknown) continue;
-        if (![registry isBookFormatEnabled:fmt]) continue;
-
+    for (NSString *fullPath in discoveredPaths) {
         [seenPaths addObject:fullPath];
         K93Book *prev = existingByPath[fullPath];
         K93Book *updated = [self indexFileAtPath:fullPath existing:prev];
@@ -592,6 +660,38 @@ static UIImage *K93DownsampleImageData(NSData *data, CGSize maxSize) {
     return ok;
 }
 
+- (BOOL)updateReadingStatus:(K93ReadingStatus)status forBook:(K93Book *)book {
+    if (book == nil || book.bookId <= 0) return NO;
+    BOOL ok = [self.database updateReadingStatus:status forBookId:book.bookId];
+    if (ok) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [[NSNotificationCenter defaultCenter] postNotificationName:K93LibraryDidChangeNotification
+                                                                object:self];
+        });
+    }
+    return ok;
+}
+
+- (BOOL)updateSeriesName:(NSString *)seriesName seriesIndex:(double)seriesIndex forBook:(K93Book *)book {
+    if (book == nil || book.bookId <= 0) return NO;
+    BOOL ok = [self.database updateSeriesName:seriesName seriesIndex:seriesIndex forBookId:book.bookId];
+    if (ok) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [[NSNotificationCenter defaultCenter] postNotificationName:K93LibraryDidChangeNotification
+                                                                object:self];
+        });
+    }
+    return ok;
+}
+
+- (void)invalidateCoverCacheForBook:(K93Book *)book {
+    if (book == nil || book.filePath.length == 0) return;
+    [self.coverCache removeObjectForKey:book.filePath];
+    @synchronized(self.coverMissPaths) {
+        [self.coverMissPaths removeObject:book.filePath];
+    }
+}
+
 - (BOOL)resetProgressForBook:(K93Book *)book {
     if (book == nil || book.bookId <= 0) return NO;
     BOOL ok = [self.database resetProgressForBookId:book.bookId];
@@ -634,7 +734,7 @@ static UIImage *K93DownsampleImageData(NSData *data, CGSize maxSize) {
         }
         CGSize thumbSize = (targetSize.width > 10 && targetSize.height > 10)
             ? targetSize
-            : CGSizeMake(240.0, 340.0);
+            : CGSizeMake(168.0, 252.0);
 
         @autoreleasepool {
             if (book.format == K93BookFormatEPUB) {

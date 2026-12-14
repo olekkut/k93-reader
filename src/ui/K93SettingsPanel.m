@@ -67,7 +67,7 @@ static UIImage *k93_settingsSunIcon(CGFloat size) {
 @property (nonatomic, strong) UIView *typeContainer;
 @property (nonatomic, strong) UIView *pageContainer;
 
-/* Tab 1: Type controls */
+/* Tab 1: Type / View controls */
 @property (nonatomic, strong) UIImageView *brightLowIcon;
 @property (nonatomic, strong) UIImageView *brightHighIcon;
 @property (nonatomic, strong) UISlider *brightnessSlider;
@@ -76,6 +76,8 @@ static UIImage *k93_settingsSunIcon(CGFloat size) {
 @property (nonatomic, strong) NSMutableArray<UIButton *> *themeButtons;
 @property (nonatomic, strong) NSMutableArray<UIButton *> *fontButtons;
 @property (nonatomic, strong) NSArray<NSString *> *fontFamilies;
+@property (nonatomic, assign) NSUInteger bundledFontCount;
+@property (nonatomic, assign) NSUInteger customFontCount;
 
 @property (nonatomic, strong) UIView *fontSizePill;
 @property (nonatomic, strong) UIButton *fontDecButton;
@@ -86,7 +88,15 @@ static UIImage *k93_settingsSunIcon(CGFloat size) {
 @property (nonatomic, strong) UILabel *lineHeightValueLabel;
 @property (nonatomic, strong) UISlider *lineHeightSlider;
 
-/* Tab 2: Page controls */
+/* PDF/DjVu View tab scan enhancement controls */
+@property (nonatomic, strong) UILabel *scanContrastValueLabel;
+@property (nonatomic, strong) UISlider *scanContrastSlider;
+@property (nonatomic, strong) UILabel *scanWhiteClipValueLabel;
+@property (nonatomic, strong) UISlider *scanWhiteClipSlider;
+@property (nonatomic, strong) UISegmentedControl *inkBoldnessControl;
+@property (nonatomic, strong) UIButton *resetStudyButton;
+
+/* Tab 2: Page / Crop & Flow controls */
 @property (nonatomic, strong) UILabel *marginValueLabel;
 @property (nonatomic, strong) NSMutableArray<UIButton *> *marginButtons;
 @property (nonatomic, strong) UISegmentedControl *columnsControl;
@@ -95,8 +105,12 @@ static UIImage *k93_settingsSunIcon(CGFloat size) {
 @property (nonatomic, strong) K93TouchTargetSwitch *rememberPerBookSwitch;
 
 @property (nonatomic, strong) NSMutableArray<UIButton *> *pdfCropButtons;
-@property (nonatomic, strong) UIButton *pdfTwoColumnRowButton;
-@property (nonatomic, strong) K93TouchTargetSwitch *pdfTwoColumnSwitch;
+@property (nonatomic, strong) UIButton *manualCropButton;
+@property (nonatomic, strong) UISegmentedControl *articleFlowControl;
+@property (nonatomic, strong) UISegmentedControl *pdfDirectionControl;
+@property (nonatomic, strong) UIButton *zoomLockRowButton;
+@property (nonatomic, strong) K93TouchTargetSwitch *zoomLockSwitch;
+
 @property (nonatomic, strong) UISegmentedControl *directionControl;
 @property (nonatomic, strong) UIButton *spreadRowButton;
 @property (nonatomic, strong) K93TouchTargetSwitch *spreadSwitch;
@@ -116,6 +130,12 @@ static UIImage *k93_settingsSunIcon(CGFloat size) {
     if (self) {
         _settings = [settings copy];
         _settings.fontFamily = [K93FontManager normalizedFontFamily:_settings.fontFamily];
+        if (_settings.scanContrast < 1.0 || _settings.scanContrast > 2.0) {
+            _settings.scanContrast = 1.0;
+        }
+        if (_settings.scanWhiteClip < 200 || _settings.scanWhiteClip > 255) {
+            _settings.scanWhiteClip = 255;
+        }
         _mode = mode;
         _showProgressBar = YES;
         _rememberPerBook = _settings.rememberPerBook;
@@ -123,11 +143,49 @@ static UIImage *k93_settingsSunIcon(CGFloat size) {
         _fontButtons = [NSMutableArray array];
         _marginButtons = [NSMutableArray array];
         _pdfCropButtons = [NSMutableArray array];
-        _fontFamilies = [K93FontManager availableFontFamilies];
-        self.title = @"Appearance & Layout";
+        [self loadFontFamilyGroups];
+        self.title = (mode == K93SettingsPanelModePDF) ? @"View & Crop" : @"Appearance & Layout";
         self.preferredContentSize = CGSizeMake(kK93PopoverWidth, kK93PopoverHeight);
     }
     return self;
+}
+
+- (void)loadFontFamilyGroups {
+    NSArray<NSString *> *bundled = [K93FontManager bundledFontFamilies] ?: @[];
+    NSArray<NSString *> *custom = [K93FontManager customFontFamilies] ?: @[];
+    NSArray<NSString *> *system = [K93FontManager systemFontFamilies] ?: @[];
+
+    NSMutableArray<NSString *> *ordered = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+
+    NSUInteger bCount = 0;
+    for (NSString *f in bundled) {
+        if (f.length > 0 && ![seen containsObject:f]) {
+            [ordered addObject:f];
+            [seen addObject:f];
+            bCount++;
+        }
+    }
+    NSUInteger cCount = 0;
+    for (NSString *f in custom) {
+        if (f.length > 0 && ![seen containsObject:f]) {
+            [ordered addObject:f];
+            [seen addObject:f];
+            cCount++;
+        }
+    }
+    for (NSString *f in system) {
+        if (f.length > 0 && ![seen containsObject:f]) {
+            [ordered addObject:f];
+            [seen addObject:f];
+        }
+    }
+    if (ordered.count == 0) {
+        ordered = [[K93FontManager availableFontFamilies] mutableCopy] ?: [NSMutableArray array];
+    }
+    self.bundledFontCount = bCount;
+    self.customFontCount = cCount;
+    self.fontFamilies = [ordered copy];
 }
 
 - (void)setRememberPerBook:(BOOL)rememberPerBook {
@@ -198,9 +256,13 @@ static UIImage *k93_settingsSunIcon(CGFloat size) {
                                                           action:@selector(closePanel)];
     }
 
-    /* Segmented Tabs Header: Type | Page */
+    /* Adaptive Segmented Tabs Header: PDF/DjVu uses "View | Crop & Flow"; Text/CBZ uses "Type | Page" */
+    NSArray<NSString *> *tabTitles = (self.mode == K93SettingsPanelModePDF)
+        ? @[@"View", @"Crop & Flow"]
+        : @[@"Type", @"Page"];
+
     self.tabHeaderView = [[UIView alloc] initWithFrame:CGRectZero];
-    self.tabSegmentControl = [[UISegmentedControl alloc] initWithItems:@[@"Type", @"Page"]];
+    self.tabSegmentControl = [[UISegmentedControl alloc] initWithItems:tabTitles];
     self.tabSegmentControl.selectedSegmentIndex = 0;
     [self.tabSegmentControl addTarget:self action:@selector(tabChanged:) forControlEvents:UIControlEventValueChanged];
     [self.tabHeaderView addSubview:self.tabSegmentControl];
@@ -271,7 +333,7 @@ static UIImage *k93_settingsSunIcon(CGFloat size) {
     return rowBtn;
 }
 
-#pragma mark - Tab 1: Type Controls
+#pragma mark - Tab 1: Type (Text/CBZ) or View (PDF/DjVu) Controls
 
 - (void)buildTypeControls {
     UIView *c = self.typeContainer;
@@ -300,7 +362,8 @@ static UIImage *k93_settingsSunIcon(CGFloat size) {
     [c addSubview:self.brightnessSlider];
 
     /* 5 Calibrated Theme Swatches */
-    [self sectionLabelInView:c text:@"THEME" tag:101];
+    NSString *themeTitle = (self.mode == K93SettingsPanelModePDF) ? @"THEME LUT" : @"THEME";
+    [self sectionLabelInView:c text:themeTitle tag:101];
     NSArray<K93Theme *> *themes = [K93Theme allThemes];
     for (K93Theme *t in themes) {
         UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
@@ -320,8 +383,12 @@ static UIImage *k93_settingsSunIcon(CGFloat size) {
     }
 
     if (self.mode == K93SettingsPanelModeText) {
-        /* Font Picker (runtime-verified K93FontManager families) */
+        /* Font Picker (Bundled + Custom + System via K93FontManager) */
         [self sectionLabelInView:c text:@"TYPEFACE" tag:103];
+        if (self.customFontCount > 0) {
+            [self sectionLabelInView:c text:@"CUSTOM FONTS" tag:105];
+            [self sectionLabelInView:c text:@"SYSTEM FONTS" tag:106];
+        }
         for (NSUInteger i = 0; i < self.fontFamilies.count; i++) {
             NSString *fam = self.fontFamilies[i];
             NSString *label = [K93FontManager displayNameForFontFamily:fam];
@@ -385,12 +452,62 @@ static UIImage *k93_settingsSunIcon(CGFloat size) {
         self.lineHeightSlider.value = (float)self.settings.lineHeight;
         [self.lineHeightSlider addTarget:self action:@selector(lineHeightChanged:) forControlEvents:UIControlEventValueChanged];
         [c addSubview:self.lineHeightSlider];
+    } else if (self.mode == K93SettingsPanelModePDF) {
+        /* Scan Contrast (1.0 .. 2.0) */
+        [self sectionLabelInView:c text:@"SCAN CONTRAST" tag:110];
+        self.scanContrastValueLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+        self.scanContrastValueLabel.font = [UIFont systemFontOfSize:12.0];
+        self.scanContrastValueLabel.textAlignment = NSTextAlignmentRight;
+        self.scanContrastValueLabel.tag = 210;
+        [c addSubview:self.scanContrastValueLabel];
+
+        self.scanContrastSlider = [[UISlider alloc] initWithFrame:CGRectZero];
+        self.scanContrastSlider.minimumValue = 1.0f;
+        self.scanContrastSlider.maximumValue = 2.0f;
+        self.scanContrastSlider.value = (float)self.settings.scanContrast;
+        self.scanContrastSlider.continuous = NO;
+        [self.scanContrastSlider addTarget:self action:@selector(scanContrastChanged:) forControlEvents:UIControlEventValueChanged];
+        [c addSubview:self.scanContrastSlider];
+
+        /* White-Clip Dewatermark (200 .. 255) */
+        [self sectionLabelInView:c text:@"WHITE-CLIP DEWATERMARK" tag:111];
+        self.scanWhiteClipValueLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+        self.scanWhiteClipValueLabel.font = [UIFont systemFontOfSize:12.0];
+        self.scanWhiteClipValueLabel.textAlignment = NSTextAlignmentRight;
+        self.scanWhiteClipValueLabel.tag = 211;
+        [c addSubview:self.scanWhiteClipValueLabel];
+
+        self.scanWhiteClipSlider = [[UISlider alloc] initWithFrame:CGRectZero];
+        self.scanWhiteClipSlider.minimumValue = 200.0f;
+        self.scanWhiteClipSlider.maximumValue = 255.0f;
+        self.scanWhiteClipSlider.value = (float)self.settings.scanWhiteClip;
+        self.scanWhiteClipSlider.continuous = NO;
+        [self.scanWhiteClipSlider addTarget:self action:@selector(scanWhiteClipChanged:) forControlEvents:UIControlEventValueChanged];
+        [c addSubview:self.scanWhiteClipSlider];
+
+        /* Ink Boldness (Off / Light / Strong) */
+        [self sectionLabelInView:c text:@"INK BOLDNESS" tag:112];
+        self.inkBoldnessControl = [[UISegmentedControl alloc] initWithItems:@[@"Off", @"Light", @"Strong"]];
+        NSInteger bIdx = (NSInteger)self.settings.inkBoldness;
+        if (bIdx < 0 || bIdx > 2) bIdx = 0;
+        self.inkBoldnessControl.selectedSegmentIndex = bIdx;
+        [self.inkBoldnessControl addTarget:self action:@selector(inkBoldnessChanged:) forControlEvents:UIControlEventValueChanged];
+        [c addSubview:self.inkBoldnessControl];
+
+        /* Reset Scan Enhancements */
+        self.resetStudyButton = [UIButton buttonWithType:UIButtonTypeCustom];
+        [self.resetStudyButton setTitle:@"Reset Scan Enhancements" forState:UIControlStateNormal];
+        self.resetStudyButton.titleLabel.font = [UIFont boldSystemFontOfSize:13.0];
+        self.resetStudyButton.layer.cornerRadius = 8.0;
+        self.resetStudyButton.layer.borderWidth = k93_settingsOnePixel();
+        [self.resetStudyButton addTarget:self action:@selector(resetStudyTapped) forControlEvents:UIControlEventTouchUpInside];
+        [c addSubview:self.resetStudyButton];
     }
 
     [self refreshValueLabels];
 }
 
-#pragma mark - Tab 2: Page Controls
+#pragma mark - Tab 2: Page (Text/CBZ) or Crop & Flow (PDF/DjVu) Controls
 
 - (void)buildPageControls {
     UIView *c = self.pageContainer;
@@ -445,8 +562,8 @@ static UIImage *k93_settingsSunIcon(CGFloat size) {
                                                  initialOn:self.rememberPerBook];
         self.rememberPerBookSwitch = remSw;
     } else if (self.mode == K93SettingsPanelModePDF) {
-        [self sectionLabelInView:c text:@"PAGE FIT & SMART CROP" tag:120];
-        NSArray<NSString *> *titles = @[@"Fit Page", @"Fit Width", @"Smart Auto-Crop", @"Odd / Even Crop"];
+        [self sectionLabelInView:c text:@"PAGE FIT & CROP" tag:120];
+        NSArray<NSString *> *titles = @[@"Fit Page", @"Fit Width", @"Auto Crop", @"Odd / Even"];
         const NSInteger modeValues[4] = {
             K93PDFCropModeFitPage,
             K93PDFCropModeFitWidth,
@@ -465,15 +582,46 @@ static UIImage *k93_settingsSunIcon(CGFloat size) {
             [self.pdfCropButtons addObject:btn];
         }
 
-        K93TouchTargetSwitch *twoColSw = nil;
-        self.pdfTwoColumnRowButton = [self makeSwitchRowInView:c
-                                                         title:@"2-Column Reading Mode"
-                                                      labelTag:221
-                                                     rowAction:@selector(togglePDFTwoColumnRow)
-                                                 outSwitchView:&twoColSw
-                                                  switchAction:@selector(spreadChanged:)
-                                                     initialOn:self.settings.twoPageSpread];
-        self.pdfTwoColumnSwitch = twoColSw;
+        self.manualCropButton = [UIButton buttonWithType:UIButtonTypeCustom];
+        BOOL isManual = (self.settings.pdfCropMode == K93PDFCropModeManual ||
+                         self.settings.pdfCropMode == K93PDFCropModeManualOddEven);
+        NSString *manualTitle = isManual
+            ? ((self.settings.pdfCropMode == K93PDFCropModeManualOddEven) ? @"Manual Crop (Odd/Even)" : @"Manual Crop (Active)")
+            : @"Edit Manual Crop...";
+        [self.manualCropButton setTitle:manualTitle forState:UIControlStateNormal];
+        self.manualCropButton.titleLabel.font = [UIFont boldSystemFontOfSize:13.5];
+        self.manualCropButton.layer.cornerRadius = 8.0;
+        self.manualCropButton.layer.borderWidth = k93_settingsOnePixel();
+        [self.manualCropButton addTarget:self action:@selector(manualCropTapped) forControlEvents:UIControlEventTouchUpInside];
+        [c addSubview:self.manualCropButton];
+
+        /* Article Flow: Off | 2-Col | Quad */
+        [self sectionLabelInView:c text:@"ARTICLE FLOW" tag:121];
+        self.articleFlowControl = [[UISegmentedControl alloc] initWithItems:@[@"Off", @"2-Col", @"Quad"]];
+        NSInteger afIdx = (NSInteger)self.settings.articleFlow;
+        if (afIdx < 0 || afIdx > 2) afIdx = 0;
+        if (afIdx == 0 && self.settings.twoPageSpread) afIdx = 1;
+        self.articleFlowControl.selectedSegmentIndex = afIdx;
+        [self.articleFlowControl addTarget:self action:@selector(articleFlowChanged:) forControlEvents:UIControlEventValueChanged];
+        [c addSubview:self.articleFlowControl];
+
+        /* Flow Direction: LTR | RTL */
+        [self sectionLabelInView:c text:@"FLOW DIRECTION" tag:122];
+        self.pdfDirectionControl = [[UISegmentedControl alloc] initWithItems:@[@"Left to Right", @"Right to Left"]];
+        self.pdfDirectionControl.selectedSegmentIndex = (self.settings.readingDirection == K93ReadingDirectionRTL) ? 1 : 0;
+        [self.pdfDirectionControl addTarget:self action:@selector(directionChanged:) forControlEvents:UIControlEventValueChanged];
+        [c addSubview:self.pdfDirectionControl];
+
+        /* Zoom Lock */
+        K93TouchTargetSwitch *zoomLockSw = nil;
+        self.zoomLockRowButton = [self makeSwitchRowInView:c
+                                                     title:@"Zoom Lock (Disable Swipe)"
+                                                  labelTag:221
+                                                 rowAction:@selector(toggleZoomLockRow)
+                                             outSwitchView:&zoomLockSw
+                                              switchAction:@selector(zoomLockChanged:)
+                                                 initialOn:self.settings.zoomLock];
+        self.zoomLockSwitch = zoomLockSw;
     } else if (self.mode == K93SettingsPanelModeCBZ) {
         [self sectionLabelInView:c text:@"READING DIRECTION" tag:122];
         self.directionControl = [[UISegmentedControl alloc] initWithItems:@[@"Left to Right", @"Manga (RTL)"]];
@@ -527,6 +675,28 @@ static UIImage *k93_settingsSunIcon(CGFloat size) {
 
 #pragma mark - Layout (All interactive controls >= 44 x 44pt)
 
+- (CGFloat)layoutFontGridRange:(NSRange)range
+                        startY:(CGFloat)y
+                           pad:(CGFloat)pad
+                        innerW:(CGFloat)innerW {
+    if (range.length == 0) return y;
+    CGFloat fGap = 8.0;
+    NSInteger cols = 2;
+    CGFloat fBtnW = floor((innerW - fGap * (CGFloat)(cols - 1)) / (CGFloat)cols);
+    for (NSUInteger local = 0; local < range.length; local++) {
+        NSUInteger idx = range.location + local;
+        if (idx >= self.fontButtons.count) break;
+        NSInteger row = (NSInteger)local / cols;
+        NSInteger col = (NSInteger)local % cols;
+        self.fontButtons[idx].frame = CGRectMake(pad + (CGFloat)col * (fBtnW + fGap),
+                                                 y + (CGFloat)row * (kK93MinTouchSize + 8.0),
+                                                 fBtnW,
+                                                 kK93MinTouchSize);
+    }
+    NSInteger fontRows = ((NSInteger)range.length + cols - 1) / cols;
+    return y + (CGFloat)fontRows * (kK93MinTouchSize + 8.0);
+}
+
 - (CGFloat)layoutTypeControlsForWidth:(CGFloat)w {
     CGFloat pad = 16.0;
     CGFloat innerW = MAX(200.0, w - pad * 2.0);
@@ -558,23 +728,38 @@ static UIImage *k93_settingsSunIcon(CGFloat size) {
     }
 
     if (self.mode == K93SettingsPanelModeText) {
-        /* Font Picker (2 columns, each >= 140 x 44pt) */
+        /* Font Picker (Bundled + Custom + System) */
         [c viewWithTag:103].frame = CGRectMake(pad, y, innerW, 16.0);
         y += 20.0;
 
-        CGFloat fGap = 8.0;
-        NSInteger cols = 2;
-        CGFloat fBtnW = floor((innerW - fGap * (CGFloat)(cols - 1)) / (CGFloat)cols);
-        for (NSUInteger i = 0; i < self.fontButtons.count; i++) {
-            NSInteger row = (NSInteger)i / cols;
-            NSInteger col = (NSInteger)i % cols;
-            self.fontButtons[i].frame = CGRectMake(pad + (CGFloat)col * (fBtnW + fGap),
-                                                   y + (CGFloat)row * (kK93MinTouchSize + 8.0),
-                                                   fBtnW,
-                                                   kK93MinTouchSize);
+        if (self.customFontCount > 0) {
+            NSRange bundledRange = NSMakeRange(0, MIN(self.bundledFontCount, self.fontButtons.count));
+            y = [self layoutFontGridRange:bundledRange startY:y pad:pad innerW:innerW];
+            y += 4.0;
+
+            [c viewWithTag:105].frame = CGRectMake(pad, y, innerW, 16.0);
+            y += 20.0;
+            NSUInteger customStart = bundledRange.location + bundledRange.length;
+            NSRange customRange = NSMakeRange(customStart, MIN(self.customFontCount, self.fontButtons.count - customStart));
+            y = [self layoutFontGridRange:customRange startY:y pad:pad innerW:innerW];
+            y += 4.0;
+
+            NSUInteger sysStart = customRange.location + customRange.length;
+            UIView *sysHdr = [c viewWithTag:106];
+            if (sysStart < self.fontButtons.count) {
+                sysHdr.hidden = NO;
+                sysHdr.frame = CGRectMake(pad, y, innerW, 16.0);
+                y += 20.0;
+                NSRange sysRange = NSMakeRange(sysStart, self.fontButtons.count - sysStart);
+                y = [self layoutFontGridRange:sysRange startY:y pad:pad innerW:innerW];
+            } else {
+                sysHdr.hidden = YES;
+            }
+            y += 6.0;
+        } else {
+            y = [self layoutFontGridRange:NSMakeRange(0, self.fontButtons.count) startY:y pad:pad innerW:innerW];
+            y += 6.0;
         }
-        NSInteger fontRows = ((NSInteger)self.fontButtons.count + cols - 1) / cols;
-        y += (CGFloat)fontRows * (kK93MinTouchSize + 8.0) + 6.0;
 
         /* Text Size: A- / 19pt / A+ (>= 96 x 44pt per button) + Slider (44pt height) */
         [c viewWithTag:102].frame = CGRectMake(pad, y, innerW, 16.0);
@@ -595,6 +780,30 @@ static UIImage *k93_settingsSunIcon(CGFloat size) {
         self.lineHeightValueLabel.frame = CGRectMake(pad + innerW * 0.55, y, innerW * 0.45, 16.0);
         y += 18.0;
         self.lineHeightSlider.frame = CGRectMake(pad, y, innerW, kK93MinTouchSize);
+        y += kK93MinTouchSize + 12.0;
+    } else if (self.mode == K93SettingsPanelModePDF) {
+        /* Scan Contrast */
+        [c viewWithTag:110].frame = CGRectMake(pad, y, innerW * 0.65, 16.0);
+        self.scanContrastValueLabel.frame = CGRectMake(pad + innerW * 0.65, y, innerW * 0.35, 16.0);
+        y += 18.0;
+        self.scanContrastSlider.frame = CGRectMake(pad, y, innerW, kK93MinTouchSize);
+        y += kK93MinTouchSize + 6.0;
+
+        /* White-Clip Dewatermark */
+        [c viewWithTag:111].frame = CGRectMake(pad, y, innerW * 0.70, 16.0);
+        self.scanWhiteClipValueLabel.frame = CGRectMake(pad + innerW * 0.70, y, innerW * 0.30, 16.0);
+        y += 18.0;
+        self.scanWhiteClipSlider.frame = CGRectMake(pad, y, innerW, kK93MinTouchSize);
+        y += kK93MinTouchSize + 8.0;
+
+        /* Ink Boldness */
+        [c viewWithTag:112].frame = CGRectMake(pad, y, innerW, 16.0);
+        y += 20.0;
+        self.inkBoldnessControl.frame = CGRectMake(pad, y, innerW, kK93MinTouchSize);
+        y += kK93MinTouchSize + 14.0;
+
+        /* Reset Scan Enhancements */
+        self.resetStudyButton.frame = CGRectMake(pad, y, innerW, kK93MinTouchSize);
         y += kK93MinTouchSize + 12.0;
     }
 
@@ -668,12 +877,25 @@ static UIImage *k93_settingsSunIcon(CGFloat size) {
                                                       halfW,
                                                       kK93MinTouchSize);
         }
-        y += 2.0 * (kK93MinTouchSize + 8.0) + 6.0;
+        y += 2.0 * (kK93MinTouchSize + 8.0);
+
+        self.manualCropButton.frame = CGRectMake(pad, y, innerW, kK93MinTouchSize);
+        y += kK93MinTouchSize + 14.0;
+
+        [c viewWithTag:121].frame = CGRectMake(pad, y, innerW, 16.0);
+        y += 20.0;
+        self.articleFlowControl.frame = CGRectMake(pad, y, innerW, kK93MinTouchSize);
+        y += kK93MinTouchSize + 12.0;
+
+        [c viewWithTag:122].frame = CGRectMake(pad, y, innerW, 16.0);
+        y += 20.0;
+        self.pdfDirectionControl.frame = CGRectMake(pad, y, innerW, kK93MinTouchSize);
+        y += kK93MinTouchSize + 10.0;
 
         y = [self layoutSwitchRowAtY:y pad:pad innerW:innerW container:c
-                           rowButton:self.pdfTwoColumnRowButton
+                           rowButton:self.zoomLockRowButton
                             labelTag:221
-                          switchView:self.pdfTwoColumnSwitch];
+                          switchView:self.zoomLockSwitch];
         y += 8.0;
     } else if (self.mode == K93SettingsPanelModeCBZ) {
         [c viewWithTag:122].frame = CGRectMake(pad, y, innerW, 16.0);
@@ -729,7 +951,7 @@ static UIImage *k93_settingsSunIcon(CGFloat size) {
     self.scrollView.contentSize = CGSizeMake(bw, activeH);
 }
 
-#pragma mark - Theme Styling (ZERO blur / matched iOS 8 popover arrow)
+#pragma mark - Theme Styling (ZERO blur / ZERO shadows / matched iOS 8 popover arrow)
 
 - (void)applyLabelColorsInContainer:(UIView *)container theme:(K93Theme *)theme {
     for (UIView *sub in container.subviews) {
@@ -753,7 +975,6 @@ static UIImage *k93_settingsSunIcon(CGFloat size) {
     UIColor *selText = theme.libraryChipSelectedTextColor;
     CGFloat px = k93_settingsOnePixel();
 
-    /* Explicitly color popoverPresentationController.backgroundColor so iOS 8 arrow matches theme */
     self.popoverPresentationController.backgroundColor = elevated;
 
     self.view.backgroundColor = elevated;
@@ -809,16 +1030,34 @@ static UIImage *k93_settingsSunIcon(CGFloat size) {
         btn.layer.borderColor = sel ? theme.accentColor.CGColor : theme.hairlineColor.CGColor;
     }
 
+    BOOL isManual = (self.settings.pdfCropMode == K93PDFCropModeManual ||
+                     self.settings.pdfCropMode == K93PDFCropModeManualOddEven);
+    self.manualCropButton.backgroundColor = isManual ? theme.accentColor : theme.canvasColor;
+    [self.manualCropButton setTitleColor:(isManual ? selText : theme.inkColor) forState:UIControlStateNormal];
+    self.manualCropButton.layer.borderColor = isManual ? theme.accentColor.CGColor : theme.hairlineColor.CGColor;
+
+    self.resetStudyButton.backgroundColor = theme.canvasColor;
+    [self.resetStudyButton setTitleColor:theme.accentColor forState:UIControlStateNormal];
+    self.resetStudyButton.layer.borderColor = theme.hairlineColor.CGColor;
+
     self.fontSizeSlider.minimumTrackTintColor = theme.accentColor;
     self.fontSizeSlider.maximumTrackTintColor = theme.hairlineColor;
     self.lineHeightSlider.minimumTrackTintColor = theme.accentColor;
     self.lineHeightSlider.maximumTrackTintColor = theme.hairlineColor;
+    self.scanContrastSlider.minimumTrackTintColor = theme.accentColor;
+    self.scanContrastSlider.maximumTrackTintColor = theme.hairlineColor;
+    self.scanWhiteClipSlider.minimumTrackTintColor = theme.accentColor;
+    self.scanWhiteClipSlider.maximumTrackTintColor = theme.hairlineColor;
+
+    self.inkBoldnessControl.tintColor = theme.accentColor;
+    self.articleFlowControl.tintColor = theme.accentColor;
+    self.pdfDirectionControl.tintColor = theme.accentColor;
     self.columnsControl.tintColor = theme.accentColor;
     self.alignmentControl.tintColor = theme.accentColor;
     self.directionControl.tintColor = theme.accentColor;
 
     self.rememberPerBookSwitch.onTintColor = theme.accentColor;
-    self.pdfTwoColumnSwitch.onTintColor = theme.accentColor;
+    self.zoomLockSwitch.onTintColor = theme.accentColor;
     self.spreadSwitch.onTintColor = theme.accentColor;
     self.cbzAutoCropSwitch.onTintColor = theme.accentColor;
     self.footerSwitch.onTintColor = theme.accentColor;
@@ -831,6 +1070,17 @@ static UIImage *k93_settingsSunIcon(CGFloat size) {
     CGFloat snappedPx = K93SnappedLineHeight(self.settings.fontSize, self.settings.lineHeight);
     self.lineHeightValueLabel.text = [NSString stringWithFormat:@"%.2fx (%.0fpx)", self.settings.lineHeight, snappedPx];
     self.marginValueLabel.text = [NSString stringWithFormat:@"%.0fpt", self.settings.marginHorizontal];
+
+    if (self.scanContrastValueLabel) {
+        self.scanContrastValueLabel.text = [NSString stringWithFormat:@"%.2fx", (double)self.settings.scanContrast];
+    }
+    if (self.scanWhiteClipValueLabel) {
+        if (self.settings.scanWhiteClip >= 255) {
+            self.scanWhiteClipValueLabel.text = @"Off";
+        } else {
+            self.scanWhiteClipValueLabel.text = [NSString stringWithFormat:@"%ld", (long)self.settings.scanWhiteClip];
+        }
+    }
 }
 
 - (void)notifyChanged {
@@ -864,7 +1114,9 @@ static UIImage *k93_settingsSunIcon(CGFloat size) {
 - (void)fontTapped:(UIButton *)sender {
     NSUInteger idx = (NSUInteger)sender.tag;
     if (idx < self.fontFamilies.count) {
-        self.settings.fontFamily = self.fontFamilies[idx];
+        NSString *chosen = self.fontFamilies[idx];
+        [K93FontManager activateCustomFontFamily:chosen error:NULL];
+        self.settings.fontFamily = chosen;
         [self applyCurrentThemeColors];
         [self notifyChanged];
     }
@@ -897,6 +1149,45 @@ static UIImage *k93_settingsSunIcon(CGFloat size) {
     CGFloat lh = roundf(sender.value * 20.0f) / 20.0f;
     self.settings.lineHeight = lh;
     [self refreshValueLabels];
+    [self notifyChanged];
+}
+
+- (void)scanContrastChanged:(UISlider *)sender {
+    CGFloat c = roundf(sender.value * 20.0f) / 20.0f;
+    if (c < 1.0) c = 1.0;
+    if (c > 2.0) c = 2.0;
+    self.settings.scanContrast = c;
+    [self refreshValueLabels];
+    [self notifyChanged];
+}
+
+- (void)scanWhiteClipChanged:(UISlider *)sender {
+    NSInteger wc = (NSInteger)llroundf(sender.value);
+    if (wc < 200) wc = 200;
+    if (wc > 255) wc = 255;
+    self.settings.scanWhiteClip = wc;
+    [self refreshValueLabels];
+    [self notifyChanged];
+}
+
+- (void)inkBoldnessChanged:(UISegmentedControl *)sender {
+    NSInteger idx = sender.selectedSegmentIndex;
+    if (idx < 0 || idx > 2) idx = 0;
+    self.settings.inkBoldness = (K93InkBoldnessMode)idx;
+    [self notifyChanged];
+}
+
+- (void)resetStudyTapped {
+    self.settings.scanContrast = 1.0;
+    self.settings.scanWhiteClip = 255;
+    self.settings.inkBoldness = K93InkBoldnessOff;
+    self.scanContrastSlider.value = 1.0f;
+    self.scanWhiteClipSlider.value = 255.0f;
+    self.inkBoldnessControl.selectedSegmentIndex = 0;
+    [self refreshValueLabels];
+    if (self.onResetStudySettings) {
+        self.onResetStudySettings();
+    }
     [self notifyChanged];
 }
 
@@ -935,13 +1226,37 @@ static UIImage *k93_settingsSunIcon(CGFloat size) {
 
 - (void)pdfCropButtonTapped:(UIButton *)sender {
     self.settings.pdfCropMode = (K93PDFCropMode)sender.tag;
+    self.settings.cropMode = sender.tag;
+    [self.manualCropButton setTitle:@"Edit Manual Crop..." forState:UIControlStateNormal];
     [self applyCurrentThemeColors];
     [self notifyChanged];
 }
 
-- (void)togglePDFTwoColumnRow {
-    [self.pdfTwoColumnSwitch setOn:!self.pdfTwoColumnSwitch.isOn animated:YES];
-    [self spreadChanged:self.pdfTwoColumnSwitch];
+- (void)manualCropTapped {
+    void (^cb)(void) = [self.onRequestManualCrop copy];
+    [self dismissViewControllerAnimated:YES completion:^{
+        if (cb) {
+            cb();
+        }
+    }];
+}
+
+- (void)articleFlowChanged:(UISegmentedControl *)sender {
+    NSInteger idx = sender.selectedSegmentIndex;
+    if (idx < 0 || idx > 2) idx = 0;
+    self.settings.articleFlow = (K93ArticleFlowMode)idx;
+    self.settings.twoPageSpread = (idx == K93ArticleFlowModeTwoColumn);
+    [self notifyChanged];
+}
+
+- (void)toggleZoomLockRow {
+    [self.zoomLockSwitch setOn:!self.zoomLockSwitch.isOn animated:YES];
+    [self zoomLockChanged:self.zoomLockSwitch];
+}
+
+- (void)zoomLockChanged:(UISwitch *)sender {
+    self.settings.zoomLock = sender.isOn;
+    [self notifyChanged];
 }
 
 - (void)directionChanged:(UISegmentedControl *)sender {

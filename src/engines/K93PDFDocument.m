@@ -1,7 +1,19 @@
 #import "K93PDFDocument.h"
+#import "K93ArticleFlow.h"
 #import <math.h>
 #import <stdlib.h>
 #import <string.h>
+
+@implementation K93PDFLink
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _targetPageIndex = -1;
+        _destinationName = @"";
+    }
+    return self;
+}
+@end
 
 static const NSUInteger kK93PDFMaxCachePages   = 2;
 static const NSUInteger kK93PDFMaxPreheatPages = 2;
@@ -34,7 +46,7 @@ static NSUInteger K93PDFImageByteCost(UIImage *image) {
 @property (nonatomic, assign) NSInteger viewportW;
 @property (nonatomic, assign) NSInteger viewportH;
 @property (nonatomic, assign) K93PDFCropMode cropMode;
-@property (nonatomic, assign) K93ThemeMode theme;
+@property (nonatomic, assign) K93ScanEnhanceConfig enhanceConfig;
 @property (nonatomic, assign) CGRect cropRect;
 @property (nonatomic, strong) UIImage *image;
 @property (nonatomic, assign) NSUInteger byteCost;
@@ -56,6 +68,8 @@ static NSUInteger K93PDFImageByteCost(UIImage *image) {
     NSUInteger _preheatBytes;
     NSMutableDictionary<NSNumber *, NSValue *> *_uprightRectCache;
     NSMutableDictionary<NSNumber *, NSValue *> *_perPageCropCache;
+    NSMutableDictionary<NSNumber *, NSArray<K93PDFLink *> *> *_linkCache;
+    CFMutableDictionaryRef _pageDictMap;
     BOOL _hasOddEvenCrop;
     CGRect _oddCropRect;
     CGRect _evenCropRect;
@@ -92,6 +106,8 @@ static NSUInteger K93PDFImageByteCost(UIImage *image) {
     _preheatCache = [NSMutableArray arrayWithCapacity:kK93PDFMaxPreheatPages + 1];
     _uprightRectCache = [NSMutableDictionary dictionary];
     _perPageCropCache = [NSMutableDictionary dictionary];
+    _linkCache = [NSMutableDictionary dictionary];
+    _pageDictMap = NULL;
 
     [self extractMetadataAndOutlines];
 
@@ -109,6 +125,10 @@ static NSUInteger K93PDFImageByteCost(UIImage *image) {
     _preheatBytes = 0;
     [_lruCache removeAllObjects];
     _cachedBytes = 0;
+    if (_pageDictMap != NULL) {
+        CFRelease(_pageDictMap);
+        _pageDictMap = NULL;
+    }
     if (_document != NULL) {
         CGPDFDocumentRelease(_document);
         _document = NULL;
@@ -129,6 +149,7 @@ static NSUInteger K93PDFImageByteCost(UIImage *image) {
         self->_cachedBytes = 0;
         [self->_perPageCropCache removeAllObjects];
         [self->_uprightRectCache removeAllObjects];
+        [self->_linkCache removeAllObjects];
         self->_hasOddEvenCrop = NO;
         self->_oddCropRect = CGRectZero;
         self->_evenCropRect = CGRectZero;
@@ -229,6 +250,25 @@ static NSString *K93PDFStringFromDict(CGPDFDictionaryRef dict, const char *key) 
     return items;
 }
 
+- (CFDictionaryRef)ensurePageDictMapLocked {
+    if (_pageDictMap != NULL) {
+        return _pageDictMap;
+    }
+    _pageDictMap = CFDictionaryCreateMutable(kCFAllocatorDefault,
+                                             (CFIndex)MAX(1, self.pageCount),
+                                             NULL, NULL);
+    for (NSInteger i = 0; i < self.pageCount; i++) {
+        CGPDFPageRef page = CGPDFDocumentGetPage(_document, (size_t)(i + 1));
+        if (page != NULL) {
+            CGPDFDictionaryRef dict = CGPDFPageGetDictionary(page);
+            if (dict != NULL) {
+                CFDictionarySetValue(_pageDictMap, dict, (const void *)(uintptr_t)i);
+            }
+        }
+    }
+    return _pageDictMap;
+}
+
 - (void)extractMetadataAndOutlines {
     CGPDFDictionaryRef info = CGPDFDocumentGetInfo(_document);
     self.title = K93PDFStringFromDict(info, "Title");
@@ -252,23 +292,392 @@ static NSString *K93PDFStringFromDict(CGPDFDictionaryRef dict, const char *key) 
         return;
     }
 
-    /* Map page dictionary pointer -> 0-based page index */
-    CFMutableDictionaryRef pageDictMap = CFDictionaryCreateMutable(kCFAllocatorDefault,
-                                                                   (CFIndex)self.pageCount,
-                                                                   NULL, NULL);
-    for (NSInteger i = 0; i < self.pageCount; i++) {
-        CGPDFPageRef page = CGPDFDocumentGetPage(_document, (size_t)(i + 1));
-        if (page != NULL) {
-            CGPDFDictionaryRef dict = CGPDFPageGetDictionary(page);
-            if (dict != NULL) {
-                CFDictionarySetValue(pageDictMap, dict, (const void *)(uintptr_t)i);
+    CFDictionaryRef pageDictMap = [self ensurePageDictMapLocked];
+    NSInteger budget = 1024;
+    self.tableOfContents = [self parseOutlineNode:first level:0 pageDictMap:pageDictMap itemBudget:&budget];
+}
+
+#pragma mark - Lazy Internal Hyperlink & Footnote Parsing (/Annots, /Names -> /Dests)
+
+static int k93_pdf_compare_bytes(const unsigned char *a, size_t aLen,
+                                 const unsigned char *b, size_t bLen) {
+    size_t minLen = (aLen < bLen) ? aLen : bLen;
+    if (minLen > 0) {
+        int cmp = memcmp(a, b, minLen);
+        if (cmp != 0) return cmp;
+    }
+    if (aLen < bLen) return -1;
+    if (aLen > bLen) return 1;
+    return 0;
+}
+
+static CGPDFArrayRef k93_pdf_dest_array_from_object(CGPDFObjectRef obj) {
+    if (obj == NULL) return NULL;
+    CGPDFObjectType type = CGPDFObjectGetType(obj);
+    if (type == kCGPDFObjectTypeArray) {
+        CGPDFArrayRef arr = NULL;
+        if (CGPDFObjectGetValue(obj, kCGPDFObjectTypeArray, &arr)) {
+            return arr;
+        }
+    } else if (type == kCGPDFObjectTypeDictionary) {
+        CGPDFDictionaryRef dict = NULL;
+        if (CGPDFObjectGetValue(obj, kCGPDFObjectTypeDictionary, &dict) && dict != NULL) {
+            CGPDFArrayRef dArr = NULL;
+            if (CGPDFDictionaryGetArray(dict, "D", &dArr)) {
+                return dArr;
+            }
+        }
+    }
+    return NULL;
+}
+
+static CGPDFArrayRef k93_pdf_lookup_name_tree(CGPDFDictionaryRef node,
+                                              const unsigned char *keyBytes,
+                                              size_t keyLen,
+                                              int depth) {
+    if (node == NULL || keyBytes == NULL || depth > 16) {
+        return NULL;
+    }
+
+    /* Prune subtree via /Limits [minKey, maxKey] when present */
+    CGPDFArrayRef limits = NULL;
+    if (CGPDFDictionaryGetArray(node, "Limits", &limits) && limits != NULL && CGPDFArrayGetCount(limits) >= 2) {
+        CGPDFStringRef minStr = NULL, maxStr = NULL;
+        if (CGPDFArrayGetString(limits, 0, &minStr) && CGPDFArrayGetString(limits, 1, &maxStr) &&
+            minStr != NULL && maxStr != NULL) {
+            const unsigned char *minB = CGPDFStringGetBytePtr(minStr);
+            size_t minL = CGPDFStringGetLength(minStr);
+            const unsigned char *maxB = CGPDFStringGetBytePtr(maxStr);
+            size_t maxL = CGPDFStringGetLength(maxStr);
+            if (minB != NULL && k93_pdf_compare_bytes(keyBytes, keyLen, minB, minL) < 0) {
+                return NULL;
+            }
+            if (maxB != NULL && k93_pdf_compare_bytes(keyBytes, keyLen, maxB, maxL) > 0) {
+                return NULL;
             }
         }
     }
 
-    NSInteger budget = 1024;
-    self.tableOfContents = [self parseOutlineNode:first level:0 pageDictMap:pageDictMap itemBudget:&budget];
-    CFRelease(pageDictMap);
+    /* Leaf node: /Names [k0, v0, k1, v1, ...] */
+    CGPDFArrayRef names = NULL;
+    if (CGPDFDictionaryGetArray(node, "Names", &names) && names != NULL) {
+        size_t count = CGPDFArrayGetCount(names);
+        size_t pairs = count / 2;
+        size_t lo = 0, hi = pairs;
+        while (lo < hi) {
+            size_t mid = lo + ((hi - lo) / 2);
+            CGPDFStringRef kStr = NULL;
+            if (!CGPDFArrayGetString(names, mid * 2, &kStr) || kStr == NULL) {
+                break;
+            }
+            const unsigned char *kb = CGPDFStringGetBytePtr(kStr);
+            size_t kl = CGPDFStringGetLength(kStr);
+            int cmp = (kb != NULL) ? k93_pdf_compare_bytes(keyBytes, keyLen, kb, kl) : 1;
+            if (cmp == 0) {
+                CGPDFObjectRef valObj = NULL;
+                if (CGPDFArrayGetObject(names, mid * 2 + 1, &valObj)) {
+                    return k93_pdf_dest_array_from_object(valObj);
+                }
+                return NULL;
+            } else if (cmp < 0) {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        /* Linear fallback in case a malformed PDF has unsorted /Names */
+        for (size_t i = 0; i + 1 < count; i += 2) {
+            CGPDFStringRef kStr = NULL;
+            if (CGPDFArrayGetString(names, i, &kStr) && kStr != NULL) {
+                const unsigned char *kb = CGPDFStringGetBytePtr(kStr);
+                size_t kl = CGPDFStringGetLength(kStr);
+                if (kb != NULL && k93_pdf_compare_bytes(keyBytes, keyLen, kb, kl) == 0) {
+                    CGPDFObjectRef valObj = NULL;
+                    if (CGPDFArrayGetObject(names, i + 1, &valObj)) {
+                        return k93_pdf_dest_array_from_object(valObj);
+                    }
+                }
+            }
+        }
+    }
+
+    /* Intermediate node: /Kids */
+    CGPDFArrayRef kids = NULL;
+    if (CGPDFDictionaryGetArray(node, "Kids", &kids) && kids != NULL) {
+        size_t kidCount = CGPDFArrayGetCount(kids);
+        for (size_t i = 0; i < kidCount; i++) {
+            CGPDFDictionaryRef kid = NULL;
+            if (CGPDFArrayGetDictionary(kids, i, &kid) && kid != NULL) {
+                CGPDFArrayRef found = k93_pdf_lookup_name_tree(kid, keyBytes, keyLen, depth + 1);
+                if (found != NULL) {
+                    return found;
+                }
+            }
+        }
+    }
+    return NULL;
+}
+
+- (CGPDFArrayRef)resolveNamedDestLocked:(const unsigned char *)keyBytes
+                                 keyLen:(size_t)keyLen
+                             cNameOrNil:(nullable const char *)cName {
+    if (_document == NULL) return NULL;
+    CGPDFDictionaryRef catalog = CGPDFDocumentGetCatalog(_document);
+    if (catalog == NULL) return NULL;
+
+    /* 1. PDF 1.2+ /Names -> /Dests name tree */
+    if (keyBytes != NULL && keyLen > 0) {
+        CGPDFDictionaryRef namesDict = NULL;
+        if (CGPDFDictionaryGetDictionary(catalog, "Names", &namesDict) && namesDict != NULL) {
+            CGPDFDictionaryRef destsTree = NULL;
+            if (CGPDFDictionaryGetDictionary(namesDict, "Dests", &destsTree) && destsTree != NULL) {
+                CGPDFArrayRef found = k93_pdf_lookup_name_tree(destsTree, keyBytes, keyLen, 0);
+                if (found != NULL) {
+                    return found;
+                }
+            }
+        }
+    }
+
+    /* 2. Legacy PDF 1.1 Catalog -> /Dests dictionary */
+    CGPDFDictionaryRef legacyDests = NULL;
+    if (CGPDFDictionaryGetDictionary(catalog, "Dests", &legacyDests) && legacyDests != NULL) {
+        if (cName != NULL && cName[0] != '\0') {
+            CGPDFObjectRef obj = NULL;
+            if (CGPDFDictionaryGetObject(legacyDests, cName, &obj)) {
+                return k93_pdf_dest_array_from_object(obj);
+            }
+        } else if (keyBytes != NULL && keyLen > 0 && keyLen < 256) {
+            char buf[256];
+            memcpy(buf, keyBytes, keyLen);
+            buf[keyLen] = '\0';
+            CGPDFObjectRef obj = NULL;
+            if (CGPDFDictionaryGetObject(legacyDests, buf, &obj)) {
+                return k93_pdf_dest_array_from_object(obj);
+            }
+        }
+    }
+    return NULL;
+}
+
+- (CGPDFArrayRef)resolveDestObjectLocked:(CGPDFObjectRef)destObj
+                         outDestName:(NSString * _Nullable * _Nullable)outName {
+    if (destObj == NULL) return NULL;
+    CGPDFObjectType type = CGPDFObjectGetType(destObj);
+    if (type == kCGPDFObjectTypeArray) {
+        CGPDFArrayRef arr = NULL;
+        if (CGPDFObjectGetValue(destObj, kCGPDFObjectTypeArray, &arr)) {
+            return arr;
+        }
+        return NULL;
+    }
+    if (type == kCGPDFObjectTypeString) {
+        CGPDFStringRef pdfStr = NULL;
+        if (CGPDFObjectGetValue(destObj, kCGPDFObjectTypeString, &pdfStr) && pdfStr != NULL) {
+            if (outName) {
+                CFStringRef cf = CGPDFStringCopyTextString(pdfStr);
+                if (cf != NULL) {
+                    *outName = (__bridge_transfer NSString *)cf;
+                }
+            }
+            const unsigned char *bytes = CGPDFStringGetBytePtr(pdfStr);
+            size_t len = CGPDFStringGetLength(pdfStr);
+            return [self resolveNamedDestLocked:bytes keyLen:len cNameOrNil:NULL];
+        }
+        return NULL;
+    }
+    if (type == kCGPDFObjectTypeName) {
+        const char *name = NULL;
+        if (CGPDFObjectGetValue(destObj, kCGPDFObjectTypeName, &name) && name != NULL) {
+            if (outName) {
+                *outName = [NSString stringWithUTF8String:name] ?: @"";
+            }
+            return [self resolveNamedDestLocked:(const unsigned char *)name keyLen:strlen(name) cNameOrNil:name];
+        }
+        return NULL;
+    }
+    return NULL;
+}
+
+- (void)extractDestinationAnchorLocked:(CGPDFArrayRef)destArray
+                            targetPage:(NSInteger)targetPageIndex
+                          outNormPoint:(CGPoint *)outNormPoint
+                           outHasPoint:(BOOL *)outHasPoint {
+    if (outNormPoint) *outNormPoint = CGPointZero;
+    if (outHasPoint) *outHasPoint = NO;
+    if (destArray == NULL || targetPageIndex < 0 || targetPageIndex >= _pageCount) {
+        return;
+    }
+    size_t count = CGPDFArrayGetCount(destArray);
+    if (count < 2) return;
+
+    const char *fitType = NULL;
+    if (!CGPDFArrayGetName(destArray, 1, &fitType) || fitType == NULL) {
+        return;
+    }
+
+    CGPDFReal rawX = 0.0, rawY = 0.0;
+    BOOL hasX = NO, hasY = NO;
+
+    if (strcmp(fitType, "XYZ") == 0 && count >= 4) {
+        if (CGPDFArrayGetNumber(destArray, 2, &rawX)) hasX = YES;
+        if (CGPDFArrayGetNumber(destArray, 3, &rawY)) hasY = YES;
+    } else if ((strcmp(fitType, "FitH") == 0 || strcmp(fitType, "FitBH") == 0) && count >= 3) {
+        if (CGPDFArrayGetNumber(destArray, 2, &rawY)) hasY = YES;
+    } else if (strcmp(fitType, "FitR") == 0 && count >= 6) {
+        if (CGPDFArrayGetNumber(destArray, 2, &rawX)) hasX = YES;
+        if (CGPDFArrayGetNumber(destArray, 5, &rawY)) hasY = YES;
+    }
+
+    if (!hasX && !hasY) {
+        return;
+    }
+
+    CGPDFPageRef page = CGPDFDocumentGetPage(_document, (size_t)(targetPageIndex + 1));
+    if (page == NULL) return;
+    CGRect upright = [self uprightRectForPageLocked:targetPageIndex];
+    if (upright.size.width <= 1.0 || upright.size.height <= 1.0) return;
+
+    CGRect rawBox = CGPDFPageGetBoxRect(page, kCGPDFMediaBox);
+    if (!hasX) rawX = rawBox.origin.x;
+    if (!hasY) rawY = CGRectGetMaxY(rawBox);
+
+    CGAffineTransform xform = CGPDFPageGetDrawingTransform(page, kCGPDFMediaBox, upright, 0, true);
+    CGPoint upPt = CGPointApplyAffineTransform(CGPointMake((CGFloat)rawX, (CGFloat)rawY), xform);
+
+    CGFloat nx = fmax(0.0, fmin(1.0, upPt.x / upright.size.width));
+    CGFloat ny = fmax(0.0, fmin(1.0, 1.0 - (upPt.y / upright.size.height)));
+    if (outNormPoint) *outNormPoint = CGPointMake(nx, ny);
+    if (outHasPoint) *outHasPoint = YES;
+}
+
+- (NSArray<K93PDFLink *> *)linksForPage:(NSInteger)pageIndex {
+    if (_document == NULL || pageIndex < 0 || pageIndex >= _pageCount) {
+        return @[];
+    }
+    NSNumber *key = @(pageIndex);
+    __block NSArray<K93PDFLink *> *cached = nil;
+    dispatch_sync(_cacheQueue, ^{
+        cached = self->_linkCache[key];
+    });
+    if (cached != nil) {
+        return cached;
+    }
+
+    __block NSMutableArray<K93PDFLink *> *links = [NSMutableArray array];
+    dispatch_sync(_pdfQueue, ^{
+        if (self->_document == NULL) return;
+        CGPDFPageRef page = CGPDFDocumentGetPage(self->_document, (size_t)(pageIndex + 1));
+        if (page == NULL) return;
+        CGPDFDictionaryRef pageDict = CGPDFPageGetDictionary(page);
+        if (pageDict == NULL) return;
+
+        CGPDFArrayRef annots = NULL;
+        if (!CGPDFDictionaryGetArray(pageDict, "Annots", &annots) || annots == NULL) {
+            return;
+        }
+
+        CGRect upright = [self uprightRectForPageLocked:pageIndex];
+        if (upright.size.width <= 1.0 || upright.size.height <= 1.0) {
+            return;
+        }
+        CGAffineTransform xform = CGPDFPageGetDrawingTransform(page, kCGPDFMediaBox, upright, 0, true);
+        CFDictionaryRef pageDictMap = [self ensurePageDictMapLocked];
+
+        size_t count = CGPDFArrayGetCount(annots);
+        if (count > 512) count = 512;
+
+        for (size_t i = 0; i < count; i++) {
+            CGPDFDictionaryRef annot = NULL;
+            if (!CGPDFArrayGetDictionary(annots, i, &annot) || annot == NULL) {
+                continue;
+            }
+            const char *subtype = NULL;
+            if (!CGPDFDictionaryGetName(annot, "Subtype", &subtype) || subtype == NULL || strcmp(subtype, "Link") != 0) {
+                continue;
+            }
+
+            CGPDFArrayRef rectArr = NULL;
+            if (!CGPDFDictionaryGetArray(annot, "Rect", &rectArr) || rectArr == NULL || CGPDFArrayGetCount(rectArr) < 4) {
+                continue;
+            }
+            CGPDFReal rx0 = 0, ry0 = 0, rx1 = 0, ry1 = 0;
+            if (!CGPDFArrayGetNumber(rectArr, 0, &rx0) ||
+                !CGPDFArrayGetNumber(rectArr, 1, &ry0) ||
+                !CGPDFArrayGetNumber(rectArr, 2, &rx1) ||
+                !CGPDFArrayGetNumber(rectArr, 3, &ry1)) {
+                continue;
+            }
+            CGRect rawRect = CGRectStandardize(CGRectMake((CGFloat)rx0, (CGFloat)ry0,
+                                                          (CGFloat)(rx1 - rx0), (CGFloat)(ry1 - ry0)));
+            if (rawRect.size.width <= 0.5 || rawRect.size.height <= 0.5) {
+                continue;
+            }
+
+            CGPDFArrayRef destArray = NULL;
+            NSString *destName = nil;
+
+            CGPDFObjectRef destObj = NULL;
+            if (CGPDFDictionaryGetObject(annot, "Dest", &destObj) && destObj != NULL) {
+                destArray = [self resolveDestObjectLocked:destObj outDestName:&destName];
+            } else {
+                CGPDFDictionaryRef action = NULL;
+                if (CGPDFDictionaryGetDictionary(annot, "A", &action) && action != NULL) {
+                    const char *actionType = NULL;
+                    if (CGPDFDictionaryGetName(action, "S", &actionType) && actionType != NULL &&
+                        strcmp(actionType, "GoTo") == 0) {
+                        CGPDFObjectRef dObj = NULL;
+                        if (CGPDFDictionaryGetObject(action, "D", &dObj) && dObj != NULL) {
+                            destArray = [self resolveDestObjectLocked:dObj outDestName:&destName];
+                        }
+                    }
+                }
+            }
+
+            if (destArray == NULL) {
+                continue;
+            }
+
+            NSInteger targetPage = [self resolvePageIndexForDestArray:destArray pageDictMap:pageDictMap];
+            if (targetPage < 0 || targetPage >= self->_pageCount) {
+                continue;
+            }
+
+            CGRect upRect = CGRectStandardize(CGRectApplyAffineTransform(rawRect, xform));
+            CGFloat nx = fmax(0.0, fmin(1.0, upRect.origin.x / upright.size.width));
+            CGFloat ny = fmax(0.0, fmin(1.0, 1.0 - (CGRectGetMaxY(upRect) / upright.size.height)));
+            CGFloat nw = fmax(0.0, fmin(1.0 - nx, upRect.size.width / upright.size.width));
+            CGFloat nh = fmax(0.0, fmin(1.0 - ny, upRect.size.height / upright.size.height));
+            if (nw <= 0.001 || nh <= 0.001) {
+                continue;
+            }
+
+            CGPoint targetPt = CGPointZero;
+            BOOL hasTargetPt = NO;
+            [self extractDestinationAnchorLocked:destArray
+                                      targetPage:targetPage
+                                    outNormPoint:&targetPt
+                                     outHasPoint:&hasTargetPt];
+
+            K93PDFLink *link = [[K93PDFLink alloc] init];
+            link.uprightRect = upRect;
+            link.normalizedRect = CGRectMake(nx, ny, nw, nh);
+            link.targetPageIndex = targetPage;
+            link.targetNormalizedPoint = targetPt;
+            link.hasTargetPoint = hasTargetPt;
+            link.destinationName = destName ?: @"";
+            [links addObject:link];
+        }
+    });
+
+    NSArray<K93PDFLink *> *immutable = [links copy];
+    dispatch_sync(_cacheQueue, ^{
+        if (self->_linkCache.count > 32) {
+            [self->_linkCache removeAllObjects];
+        }
+        self->_linkCache[key] = immutable;
+    });
+    return immutable;
 }
 
 #pragma mark - Upright Geometry & Smart Auto-Margin-Crop
@@ -548,105 +957,39 @@ static NSString *K93PDFStringFromDict(CGPDFDictionaryRef dict, const char *key) 
     return result;
 }
 
-#pragma mark - Fast Theme Pixel Filters (Night / Sepia / E-Ink)
-
-static void K93ApplyThemeLUT(uint8_t *rgba, size_t pixelCount, K93ThemeMode theme) {
-    if (theme == K93ThemeModeDay) {
-        return;
+- (CGRect)cropRectForPage:(NSInteger)pageIndex
+                     mode:(K93PDFCropMode)cropMode
+              oddNormCrop:(CGRect)oddNormCrop
+             evenNormCrop:(CGRect)evenNormCrop {
+    if (pageIndex < 0 || pageIndex >= _pageCount) {
+        return CGRectZero;
     }
-    if (theme == K93ThemeModeNight) {
-        /* Warm dark-mode invert LUT: white(255)->#1A1A1E, black(0)->#DCDCD8 */
-        uint8_t lutR[256], lutG[256], lutB[256];
-        for (int i = 0; i < 256; i++) {
-            int inv = 255 - i;
-            lutR[i] = (uint8_t)(26 + ((inv * 194) >> 8));
-            lutG[i] = (uint8_t)(26 + ((inv * 194) >> 8));
-            lutB[i] = (uint8_t)(30 + ((inv * 188) >> 8));
+    if (cropMode == K93PDFCropModeManual || cropMode == K93PDFCropModeManualOddEven) {
+        CGRect fullRect = [self mediaBoxForPage:pageIndex];
+        if (CGRectIsEmpty(fullRect)) return CGRectZero;
+
+        CGRect norm = CGRectZero;
+        if (cropMode == K93PDFCropModeManual) {
+            norm = !CGRectIsEmpty(oddNormCrop) ? oddNormCrop : evenNormCrop;
+        } else {
+            /* 1-based page parity: pageIndex 0,2,4 = Odd pages (1,3,5); pageIndex 1,3,5 = Even pages (2,4,6) */
+            BOOL isOddPage = ((pageIndex % 2) == 0);
+            norm = isOddPage ? oddNormCrop : evenNormCrop;
         }
-        uint8_t *p = rgba;
-        for (size_t i = 0; i < pixelCount; i++, p += 4) {
-            p[0] = lutR[p[0]];
-            p[1] = lutG[p[1]];
-            p[2] = lutB[p[2]];
+        if (CGRectIsEmpty(norm) || norm.size.width <= 0.01 || norm.size.height <= 0.01) {
+            return fullRect;
         }
-    } else if (theme == K93ThemeModeSepia) {
-        /* Warm paper tint LUT */
-        uint8_t lutR[256], lutG[256], lutB[256];
-        for (int i = 0; i < 256; i++) {
-            lutR[i] = (uint8_t)((i * 246) >> 8);
-            lutG[i] = (uint8_t)((i * 234) >> 8);
-            lutB[i] = (uint8_t)((i * 206) >> 8);
-        }
-        uint8_t *p = rgba;
-        for (size_t i = 0; i < pixelCount; i++, p += 4) {
-            p[0] = lutR[p[0]];
-            p[1] = lutG[p[1]];
-            p[2] = lutB[p[2]];
-        }
-    } else if (theme == K93ThemeModeEInk) {
-        /* High-contrast E-Ink curve */
-        uint8_t lut[256];
-        for (int i = 0; i < 256; i++) {
-            int v = (i - 20) * 255 / 215;
-            if (v < 0) v = 0;
-            if (v > 255) v = 255;
-            lut[i] = (uint8_t)v;
-        }
-        uint8_t *p = rgba;
-        for (size_t i = 0; i < pixelCount; i++, p += 4) {
-            uint8_t g = (uint8_t)((p[0] * 77 + p[1] * 150 + p[2] * 29) >> 8);
-            uint8_t c = lut[g];
-            p[0] = c;
-            p[1] = c;
-            p[2] = c;
-        }
+        K93NormRect raw = { (double)norm.origin.x, (double)norm.origin.y, (double)norm.size.width, (double)norm.size.height };
+        K93NormRect c = k93_norm_rect_clamp(raw);
+        /* Convert top-left normalized [0..1] to bottom-left upright PDF coordinates */
+        CGFloat x = (CGFloat)c.x * fullRect.size.width;
+        CGFloat y = (CGFloat)(1.0 - (c.y + c.h)) * fullRect.size.height;
+        CGFloat w = (CGFloat)c.w * fullRect.size.width;
+        CGFloat h = (CGFloat)c.h * fullRect.size.height;
+        CGRect res = CGRectIntersection(CGRectMake(x, y, w, h), fullRect);
+        return CGRectIsEmpty(res) ? fullRect : res;
     }
-}
-
-static void K93ApplyThemeToCGContext(CGContextRef ctx, CGRect rect, K93ThemeMode theme) {
-    if (theme == K93ThemeModeDay || CGRectIsEmpty(rect)) {
-        return;
-    }
-    CGContextSaveGState(ctx);
-    if (theme == K93ThemeModeNight) {
-        /*
-         * Pixel-format-independent Night theme matching K93ApplyThemeLUT:
-         * 1) Difference with white (1,1,1) -> inv = 1 - C
-         * 2) Multiply by (194/255, 194/255, 188/255)
-         * 3) PlusLighter with (26/255, 26/255, 30/255)
-         * Maps white paper -> #1A1A1E, black ink -> #DCDCD8 with zero blur!
-         */
-        CGContextSetBlendMode(ctx, kCGBlendModeDifference);
-        CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0);
-        CGContextFillRect(ctx, rect);
-
-        CGContextSetBlendMode(ctx, kCGBlendModeMultiply);
-        CGContextSetRGBFillColor(ctx, 194.0 / 255.0, 194.0 / 255.0, 188.0 / 255.0, 1.0);
-        CGContextFillRect(ctx, rect);
-
-        CGContextSetBlendMode(ctx, kCGBlendModePlusLighter);
-        CGContextSetRGBFillColor(ctx, 26.0 / 255.0, 26.0 / 255.0, 30.0 / 255.0, 1.0);
-        CGContextFillRect(ctx, rect);
-    } else if (theme == K93ThemeModeSepia) {
-        /* Warm paper tint matching K93ApplyThemeLUT: multiply RGB(246, 234, 206) */
-        CGContextSetBlendMode(ctx, kCGBlendModeMultiply);
-        CGContextSetRGBFillColor(ctx, 246.0 / 255.0, 234.0 / 255.0, 206.0 / 255.0, 1.0);
-        CGContextFillRect(ctx, rect);
-    } else if (theme == K93ThemeModeEInk) {
-        /* Luminance grayscale + high-contrast curve matching (i - 20) * 255 / 215 */
-        CGContextSetBlendMode(ctx, kCGBlendModeColor);
-        CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0);
-        CGContextFillRect(ctx, rect);
-
-        CGContextSetBlendMode(ctx, kCGBlendModeColorBurn);
-        CGContextSetRGBFillColor(ctx, 235.0 / 255.0, 235.0 / 255.0, 235.0 / 255.0, 1.0);
-        CGContextFillRect(ctx, rect);
-
-        CGContextSetBlendMode(ctx, kCGBlendModeColorDodge);
-        CGContextSetRGBFillColor(ctx, 20.0 / 235.0, 20.0 / 235.0, 20.0 / 235.0, 1.0);
-        CGContextFillRect(ctx, rect);
-    }
-    CGContextRestoreGState(ctx);
+    return [self autoCropBoxForPage:pageIndex mode:cropMode];
 }
 
 #pragma mark - LRU Cache Helpers
@@ -713,7 +1056,7 @@ static void K93ApplyThemeToCGContext(CGContextRef ctx, CGRect rect, K93ThemeMode
                      cropRect:(CGRect)cropRect
                    targetSize:(CGSize)targetSize
                         scale:(CGFloat)scale
-                        theme:(K93ThemeMode)theme
+                enhanceConfig:(K93ScanEnhanceConfig)enhanceConfig
                   outByteCost:(NSUInteger *)outByteCost {
     if (_document == NULL || pageIndex < 0 || pageIndex >= _pageCount) {
         return nil;
@@ -782,7 +1125,12 @@ static void K93ApplyThemeToCGContext(CGContextRef ctx, CGRect rect, K93ThemeMode
     CGContextDrawPDFPage(ctx, page);
     CGContextRestoreGState(ctx);
 
-    K93ApplyThemeLUT(rgba, (size_t)w * (size_t)h, theme);
+    [K93ScanEnhancer enhancePixels:rgba
+                             width:(size_t)w
+                            height:(size_t)h
+                       bytesPerRow:bytesPerRow
+                            layout:K93PixelLayoutRGBA
+                            config:enhanceConfig];
 
     CGImageRef cgImg = CGBitmapContextCreateImage(ctx);
     CGContextRelease(ctx);
@@ -797,6 +1145,20 @@ static void K93ApplyThemeToCGContext(CGContextRef ctx, CGRect rect, K93ThemeMode
         *outByteCost = (NSUInteger)totalBytes;
     }
     return image;
+}
+
+- (UIImage *)renderPageLocked:(NSInteger)pageIndex
+                     cropRect:(CGRect)cropRect
+                   targetSize:(CGSize)targetSize
+                        scale:(CGFloat)scale
+                        theme:(K93ThemeMode)theme
+                  outByteCost:(NSUInteger *)outByteCost {
+    return [self renderPageLocked:pageIndex
+                         cropRect:cropRect
+                       targetSize:targetSize
+                            scale:scale
+                    enhanceConfig:K93ScanEnhanceConfigDefault(theme)
+                      outByteCost:outByteCost];
 }
 
 - (UIImage *)renderPage:(NSInteger)pageIndex
@@ -838,6 +1200,16 @@ static void K93ApplyThemeToCGContext(CGContextRef ctx, CGRect rect, K93ThemeMode
                                    cropRect:(CGRect)cropRect
                                  targetSize:(CGSize)targetSize
                                       theme:(K93ThemeMode)theme {
+    return [self renderUnderlayForPage:pageIndex
+                              cropRect:cropRect
+                            targetSize:targetSize
+                         enhanceConfig:K93ScanEnhanceConfigDefault(theme)];
+}
+
+- (nullable UIImage *)renderUnderlayForPage:(NSInteger)pageIndex
+                                   cropRect:(CGRect)cropRect
+                                 targetSize:(CGSize)targetSize
+                              enhanceConfig:(K93ScanEnhanceConfig)enhanceConfig {
     if (pageIndex < 0 || pageIndex >= _pageCount) return nil;
     __block UIImage *img = nil;
     dispatch_sync(_pdfQueue, ^{
@@ -845,7 +1217,7 @@ static void K93ApplyThemeToCGContext(CGContextRef ctx, CGRect rect, K93ThemeMode
                             cropRect:cropRect
                           targetSize:targetSize
                                scale:1.0
-                               theme:theme
+                       enhanceConfig:enhanceConfig
                          outByteCost:NULL];
     });
     return img;
@@ -856,6 +1228,20 @@ static void K93ApplyThemeToCGContext(CGContextRef ctx, CGRect rect, K93ThemeMode
         inBounds:(CGRect)viewBounds
        inContext:(CGContextRef)ctx
            theme:(K93ThemeMode)theme
+     cancelCheck:(BOOL (^)(void))cancelCheck {
+    return [self drawPage:pageIndex
+                 cropRect:cropRect
+                 inBounds:viewBounds
+                inContext:ctx
+            enhanceConfig:K93ScanEnhanceConfigDefault(theme)
+              cancelCheck:cancelCheck];
+}
+
+- (BOOL)drawPage:(NSInteger)pageIndex
+        cropRect:(CGRect)cropRect
+        inBounds:(CGRect)viewBounds
+       inContext:(CGContextRef)ctx
+   enhanceConfig:(K93ScanEnhanceConfig)enhanceConfig
      cancelCheck:(BOOL (^)(void))cancelCheck {
     if (ctx == NULL || pageIndex < 0 || pageIndex >= _pageCount) {
         return NO;
@@ -892,10 +1278,82 @@ static void K93ApplyThemeToCGContext(CGContextRef ctx, CGRect rect, K93ThemeMode
             effectiveCrop = fullUpright;
         }
 
+        BOOL needsScan = K93ScanEnhanceConfigHasScanAdjustments(enhanceConfig);
+        BOOL hasDirectBitmap = (CGBitmapContextGetData(ctx) != NULL &&
+                                CGBitmapContextGetBitsPerComponent(ctx) == 8 &&
+                                CGBitmapContextGetBitsPerPixel(ctx) == 32);
+
+        if (needsScan && !hasDirectBitmap) {
+            /* Non-bitmap CGContext with scan enhancement: rasterize clipped tile <= 512x512, apply vImage, draw */
+            CGRect clipBox = CGContextGetClipBoundingBox(ctx);
+            CGRect drawRect = CGRectIntersection(clipBox, viewBounds);
+            if (!CGRectIsEmpty(drawRect) && drawRect.size.width >= 0.5 && drawRect.size.height >= 0.5) {
+                CGAffineTransform ctm = CGContextGetCTM(ctx);
+                CGFloat scaleX = hypot(ctm.a, ctm.b);
+                CGFloat scaleY = hypot(ctm.c, ctm.d);
+                if (scaleX < 0.1) scaleX = 1.0;
+                if (scaleY < 0.1) scaleY = 1.0;
+
+                size_t tw = (size_t)MAX(1, MIN(512, (NSInteger)llround(drawRect.size.width * scaleX)));
+                size_t th = (size_t)MAX(1, MIN(512, (NSInteger)llround(drawRect.size.height * scaleY)));
+                size_t bpr = tw * 4U;
+                uint8_t *tileRGBA = (uint8_t *)malloc(bpr * th);
+                if (tileRGBA != NULL) {
+                    memset(tileRGBA, 255, bpr * th);
+                    CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
+                    CGBitmapInfo binfo = (CGBitmapInfo)(kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+                    CGContextRef tctx = CGBitmapContextCreate(tileRGBA, tw, th, 8, bpr, rgb, binfo);
+                    CGColorSpaceRelease(rgb);
+                    if (tctx != NULL) {
+                        CGContextSetInterpolationQuality(tctx, kCGInterpolationHigh);
+                        CGFloat tileSX = (CGFloat)tw / drawRect.size.width;
+                        CGFloat tileSY = (CGFloat)th / drawRect.size.height;
+                        CGContextTranslateCTM(tctx, 0.0, (CGFloat)th);
+                        CGContextScaleCTM(tctx, tileSX, -tileSY);
+                        CGContextTranslateCTM(tctx, -drawRect.origin.x, -drawRect.origin.y);
+
+                        CGFloat sx = viewBounds.size.width / effectiveCrop.size.width;
+                        CGFloat sy = viewBounds.size.height / effectiveCrop.size.height;
+                        CGContextTranslateCTM(tctx, viewBounds.origin.x, viewBounds.origin.y + viewBounds.size.height);
+                        CGContextScaleCTM(tctx, 1.0, -1.0);
+                        CGContextTranslateCTM(tctx, -effectiveCrop.origin.x * sx, -effectiveCrop.origin.y * sy);
+                        CGRect scaledFull = CGRectMake(0.0, 0.0, fullUpright.size.width * sx, fullUpright.size.height * sy);
+                        CGAffineTransform xform = CGPDFPageGetDrawingTransform(page, kCGPDFMediaBox, scaledFull, 0, true);
+                        CGContextConcatCTM(tctx, xform);
+                        CGContextDrawPDFPage(tctx, page);
+
+                        [K93ScanEnhancer enhancePixels:tileRGBA
+                                                 width:tw
+                                                height:th
+                                           bytesPerRow:bpr
+                                                layout:K93PixelLayoutRGBA
+                                                config:enhanceConfig];
+
+                        CGImageRef tileImg = CGBitmapContextCreateImage(tctx);
+                        CGContextRelease(tctx);
+                        if (tileImg != NULL) {
+                            CGContextSaveGState(ctx);
+                            CGContextClipToRect(ctx, viewBounds);
+                            CGContextTranslateCTM(ctx, drawRect.origin.x, drawRect.origin.y + drawRect.size.height);
+                            CGContextScaleCTM(ctx, 1.0, -1.0);
+                            CGContextDrawImage(ctx, CGRectMake(0.0, 0.0, drawRect.size.width, drawRect.size.height), tileImg);
+                            CGContextRestoreGState(ctx);
+                            CGImageRelease(tileImg);
+                            free(tileRGBA);
+                            CGPDFPageRelease(page);
+                            didDraw = YES;
+                            return;
+                        }
+                    }
+                    free(tileRGBA);
+                }
+            }
+        }
+
         CGContextSaveGState(ctx);
         CGContextClipToRect(ctx, viewBounds);
 
-        /* 1. Fill opaque white paper across clipped tile so PDF + blend modes operate on alpha=1.0 */
+        /* 1. Fill opaque white paper across clipped tile so PDF + LUT/blend operate on alpha=1.0 */
         CGContextSetBlendMode(ctx, kCGBlendModeNormal);
         CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0);
         CGContextFillRect(ctx, viewBounds);
@@ -914,7 +1372,7 @@ static void K93ApplyThemeToCGContext(CGContextRef ctx, CGRect rect, K93ThemeMode
         CGContextTranslateCTM(ctx, viewBounds.origin.x, viewBounds.origin.y + viewBounds.size.height);
         CGContextScaleCTM(ctx, 1.0, -1.0);
 
-        /* Apply Smart Auto-Crop / Odd-Even crop origin offset and page rotation transform */
+        /* Apply Smart Auto-Crop / Odd-Even / Manual crop origin offset and page rotation transform */
         CGContextTranslateCTM(ctx, -effectiveCrop.origin.x * sx, -effectiveCrop.origin.y * sy);
         CGRect scaledFull = CGRectMake(0.0, 0.0, fullUpright.size.width * sx, fullUpright.size.height * sy);
         CGAffineTransform xform = CGPDFPageGetDrawingTransform(page, kCGPDFMediaBox, scaledFull, 0, true);
@@ -923,8 +1381,12 @@ static void K93ApplyThemeToCGContext(CGContextRef ctx, CGRect rect, K93ThemeMode
         CGContextDrawPDFPage(ctx, page);
         CGContextRestoreGState(ctx);
 
-        /* 3. Apply Night / Sepia / E-Ink theme directly in tile context with zero vector blur */
-        K93ApplyThemeToCGContext(ctx, viewBounds, theme);
+        /* 3. Apply combined vImage scan enhancement + Theme LUT directly in-place (or CG blend fallback) */
+        if (!K93ScanEnhanceConfigIsNoOp(enhanceConfig)) {
+            if (!hasDirectBitmap || ![K93ScanEnhancer enhanceBitmapContext:ctx config:enhanceConfig]) {
+                [K93ScanEnhancer applyThemeFallbackToContext:ctx rect:viewBounds theme:enhanceConfig.themeMode];
+            }
+        }
 
         CGContextRestoreGState(ctx);
 
@@ -985,6 +1447,18 @@ static void K93ApplyThemeToCGContext(CGContextRef ctx, CGRect rect, K93ThemeMode
                                       cropMode:(K93PDFCropMode)cropMode
                                          theme:(K93ThemeMode)theme
                                    outCropRect:(nullable CGRect *)outCropRect {
+    return [self preheatedUnderlayForPage:pageIndex
+                             viewportSize:viewportSize
+                                 cropMode:cropMode
+                            enhanceConfig:K93ScanEnhanceConfigDefault(theme)
+                              outCropRect:outCropRect];
+}
+
+- (nullable UIImage *)preheatedUnderlayForPage:(NSInteger)pageIndex
+                                  viewportSize:(CGSize)viewportSize
+                                      cropMode:(K93PDFCropMode)cropMode
+                                 enhanceConfig:(K93ScanEnhanceConfig)enhanceConfig
+                                   outCropRect:(nullable CGRect *)outCropRect {
     if (pageIndex < 0 || pageIndex >= _pageCount ||
         viewportSize.width < 1.0 || viewportSize.height < 1.0) {
         return nil;
@@ -1001,7 +1475,7 @@ static void K93ApplyThemeToCGContext(CGContextRef ctx, CGRect rect, K93ThemeMode
                 labs(e.viewportW - vw) <= 1 &&
                 labs(e.viewportH - vh) <= 1 &&
                 e.cropMode == cropMode &&
-                e.theme == theme) {
+                K93ScanEnhanceConfigEqual(e.enhanceConfig, enhanceConfig)) {
                 foundImg = e.image;
                 foundCrop = e.cropRect;
                 if (i != self->_preheatCache.count - 1) {
@@ -1024,6 +1498,20 @@ static void K93ApplyThemeToCGContext(CGContextRef ctx, CGRect rect, K93ThemeMode
                viewportSize:(CGSize)viewportSize
                    cropMode:(K93PDFCropMode)cropMode
                       theme:(K93ThemeMode)theme {
+    [self seedPreheatUnderlay:image
+                     cropRect:cropRect
+                      forPage:pageIndex
+                 viewportSize:viewportSize
+                     cropMode:cropMode
+                enhanceConfig:K93ScanEnhanceConfigDefault(theme)];
+}
+
+- (void)seedPreheatUnderlay:(UIImage *)image
+                   cropRect:(CGRect)cropRect
+                    forPage:(NSInteger)pageIndex
+               viewportSize:(CGSize)viewportSize
+                   cropMode:(K93PDFCropMode)cropMode
+              enhanceConfig:(K93ScanEnhanceConfig)enhanceConfig {
     if (!image || pageIndex < 0 || pageIndex >= _pageCount ||
         viewportSize.width < 1.0 || viewportSize.height < 1.0) {
         return;
@@ -1033,7 +1521,7 @@ static void K93ApplyThemeToCGContext(CGContextRef ctx, CGRect rect, K93ThemeMode
     entry.viewportW = (NSInteger)llround(viewportSize.width);
     entry.viewportH = (NSInteger)llround(viewportSize.height);
     entry.cropMode = cropMode;
-    entry.theme = theme;
+    entry.enhanceConfig = enhanceConfig;
     entry.cropRect = cropRect;
     entry.image = image;
     entry.byteCost = K93PDFImageByteCost(image);
@@ -1047,6 +1535,20 @@ static void K93ApplyThemeToCGContext(CGContextRef ctx, CGRect rect, K93ThemeMode
                    viewportSize:(CGSize)viewportSize
                        cropMode:(K93PDFCropMode)cropMode
                           theme:(K93ThemeMode)theme {
+    [self preheatNeighborsForPage:pageIndex
+                     viewportSize:viewportSize
+                         cropMode:cropMode
+                      oddNormCrop:CGRectZero
+                     evenNormCrop:CGRectZero
+                    enhanceConfig:K93ScanEnhanceConfigDefault(theme)];
+}
+
+- (void)preheatNeighborsForPage:(NSInteger)pageIndex
+                   viewportSize:(CGSize)viewportSize
+                       cropMode:(K93PDFCropMode)cropMode
+                    oddNormCrop:(CGRect)oddNormCrop
+                   evenNormCrop:(CGRect)evenNormCrop
+                  enhanceConfig:(K93ScanEnhanceConfig)enhanceConfig {
     if (_pageCount <= 1 || pageIndex < 0 || pageIndex >= _pageCount ||
         viewportSize.width < 10.0 || viewportSize.height < 10.0) {
         return;
@@ -1065,7 +1567,7 @@ static void K93ApplyThemeToCGContext(CGContextRef ctx, CGRect rect, K93ThemeMode
         self->_preheatGeneration++;
         gen = self->_preheatGeneration;
 
-        /* Evict anything outside {page-1, page+1} or mismatched viewport/cropMode/theme */
+        /* Evict anything outside {page-1, page+1} or mismatched viewport/cropMode/enhanceConfig */
         for (NSInteger i = (NSInteger)self->_preheatCache.count - 1; i >= 0; i--) {
             K93PDFPreheatEntry *e = self->_preheatCache[(NSUInteger)i];
             BOOL isNeighbor = ((nextPage >= 0 && e.pageIndex == nextPage) ||
@@ -1073,7 +1575,7 @@ static void K93ApplyThemeToCGContext(CGContextRef ctx, CGRect rect, K93ThemeMode
             BOOL matchesParams = (labs(e.viewportW - vw) <= 1 &&
                                   labs(e.viewportH - vh) <= 1 &&
                                   e.cropMode == cropMode &&
-                                  e.theme == theme);
+                                  K93ScanEnhanceConfigEqual(e.enhanceConfig, enhanceConfig));
             if (!isNeighbor || !matchesParams) {
                 self->_preheatBytes = (self->_preheatBytes >= e.byteCost)
                     ? (self->_preheatBytes - e.byteCost) : 0;
@@ -1106,13 +1608,20 @@ static void K93ApplyThemeToCGContext(CGContextRef ctx, CGRect rect, K93ThemeMode
 
                 __block CGRect cropRect = CGRectZero;
                 __block BOOL cancelled = NO;
-                dispatch_sync(strongSelf->_pdfQueue, ^{
-                    if (![strongSelf isGenerationCurrent:gen]) {
-                        cancelled = YES;
-                        return;
-                    }
-                    cropRect = [strongSelf autoCropBoxForPageLocked:targetPage mode:cropMode];
-                });
+                if (cropMode == K93PDFCropModeManual || cropMode == K93PDFCropModeManualOddEven) {
+                    cropRect = [strongSelf cropRectForPage:targetPage
+                                                      mode:cropMode
+                                               oddNormCrop:oddNormCrop
+                                              evenNormCrop:evenNormCrop];
+                } else {
+                    dispatch_sync(strongSelf->_pdfQueue, ^{
+                        if (![strongSelf isGenerationCurrent:gen]) {
+                            cancelled = YES;
+                            return;
+                        }
+                        cropRect = [strongSelf autoCropBoxForPageLocked:targetPage mode:cropMode];
+                    });
+                }
                 if (cancelled || CGRectIsEmpty(cropRect) || ![strongSelf isGenerationCurrent:gen]) {
                     if (cancelled || ![strongSelf isGenerationCurrent:gen]) return;
                     continue;
@@ -1136,7 +1645,7 @@ static void K93ApplyThemeToCGContext(CGContextRef ctx, CGRect rect, K93ThemeMode
                                               cropRect:cropRect
                                             targetSize:targetSize
                                                  scale:1.0
-                                                 theme:theme
+                                         enhanceConfig:enhanceConfig
                                            outByteCost:&cost];
                 });
                 if (cancelled || img == nil) {
@@ -1149,7 +1658,7 @@ static void K93ApplyThemeToCGContext(CGContextRef ctx, CGRect rect, K93ThemeMode
                 entry.viewportW = vw;
                 entry.viewportH = vh;
                 entry.cropMode = cropMode;
-                entry.theme = theme;
+                entry.enhanceConfig = enhanceConfig;
                 entry.cropRect = cropRect;
                 entry.image = img;
                 entry.byteCost = (cost > 0) ? cost : K93PDFImageByteCost(img);

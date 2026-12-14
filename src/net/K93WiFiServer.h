@@ -108,6 +108,15 @@ typedef void (^K93WiFiServerChangeBlock)(NSString * _Nullable affectedFilePath);
 /* Detects the iPad's active Wi-Fi IPv4 address (en0), or nil if unavailable. */
 + (nullable NSString *)deviceWiFiIPAddress;
 
+/*
+ * Strictly sanitizes X-K93-Relative-Path against path traversal (..), absolute paths,
+ * hidden dot-folders (.fonts/.covers), and control characters.
+ * Returns normalized relative directory path (@"" for root), or nil if rejected as unsafe.
+ * When non-empty, populates outSeriesName with the leaf folder name.
+ */
++ (nullable NSString *)sanitizeRelativeUploadPath:(nullable NSString *)rawPath
+                                    derivedSeries:(NSString * _Nullable * _Nullable)outSeriesName;
+
 @end
 
 NS_ASSUME_NONNULL_END

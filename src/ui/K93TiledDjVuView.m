@@ -8,7 +8,7 @@
     NSInteger _pageIndex;
     CGRect _cropRect;
     CGRect _renderBounds;
-    K93ThemeMode _themeMode;
+    K93ScanEnhanceConfig _enhanceConfig;
     uint64_t _generation;
     BOOL _invalidated;
 }
@@ -25,7 +25,7 @@
     _pageIndex = -1;
     _cropRect = CGRectZero;
     _renderBounds = self.bounds;
-    _themeMode = K93ThemeModeDay;
+    _enhanceConfig = K93ScanEnhanceConfigDefault(K93ThemeModeDay);
     _generation = 1;
     _invalidated = NO;
 
@@ -60,10 +60,22 @@
                     pageIndex:(NSInteger)pageIndex
                      cropRect:(CGRect)cropRect
                         theme:(K93ThemeMode)theme {
+    return [self initWithFrame:frame
+                      document:document
+                     pageIndex:pageIndex
+                      cropRect:cropRect
+                 enhanceConfig:K93ScanEnhanceConfigDefault(theme)];
+}
+
+- (instancetype)initWithFrame:(CGRect)frame
+                     document:(K93DjVuDocument *)document
+                    pageIndex:(NSInteger)pageIndex
+                     cropRect:(CGRect)cropRect
+                enhanceConfig:(K93ScanEnhanceConfig)enhanceConfig {
     self = [super initWithFrame:frame];
     if (self) {
         [self commonInit];
-        [self configureWithDocument:document pageIndex:pageIndex cropRect:cropRect theme:theme];
+        [self configureWithDocument:document pageIndex:pageIndex cropRect:cropRect enhanceConfig:enhanceConfig];
     }
     return self;
 }
@@ -105,9 +117,16 @@
 
 - (K93ThemeMode)themeMode {
     [_stateLock lock];
-    K93ThemeMode m = _themeMode;
+    K93ThemeMode m = _enhanceConfig.themeMode;
     [_stateLock unlock];
     return m;
+}
+
+- (K93ScanEnhanceConfig)enhanceConfig {
+    [_stateLock lock];
+    K93ScanEnhanceConfig cfg = _enhanceConfig;
+    [_stateLock unlock];
+    return cfg;
 }
 
 - (void)setFrame:(CGRect)frame {
@@ -150,13 +169,23 @@
                     pageIndex:(NSInteger)pageIndex
                      cropRect:(CGRect)cropRect
                         theme:(K93ThemeMode)theme {
+    [self configureWithDocument:document
+                      pageIndex:pageIndex
+                       cropRect:cropRect
+                  enhanceConfig:K93ScanEnhanceConfigDefault(theme)];
+}
+
+- (void)configureWithDocument:(nullable K93DjVuDocument *)document
+                    pageIndex:(NSInteger)pageIndex
+                     cropRect:(CGRect)cropRect
+                enhanceConfig:(K93ScanEnhanceConfig)enhanceConfig {
     [_stateLock lock];
     _generation++;
     _document = document;
     _pageIndex = pageIndex;
     _cropRect = cropRect;
     _renderBounds = self.bounds;
-    _themeMode = theme;
+    _enhanceConfig = enhanceConfig;
     _invalidated = NO;
     [_stateLock unlock];
 
@@ -222,7 +251,7 @@
     NSInteger pageIdx = -1;
     CGRect crop = CGRectZero;
     CGRect viewBounds = CGRectZero;
-    K93ThemeMode theme = K93ThemeModeDay;
+    K93ScanEnhanceConfig cfg = K93ScanEnhanceConfigDefault(K93ThemeModeDay);
     uint64_t gen = 0;
     BOOL isInvalid = YES;
 
@@ -232,7 +261,7 @@
     pageIdx = _pageIndex;
     crop = _cropRect;
     viewBounds = _renderBounds;
-    theme = _themeMode;
+    cfg = _enhanceConfig;
     gen = _generation;
     [_stateLock unlock];
 
@@ -286,7 +315,7 @@
                                             cropRect:crop
                                       normalizedTile:normalizedTile
                                            pixelSize:pixelSize
-                                               theme:theme
+                                       enhanceConfig:cfg
                                          cancelCheck:cancelBlock];
     if (!tileImg) {
         return;

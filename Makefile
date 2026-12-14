@@ -41,6 +41,7 @@ COMMON_CFLAGS := $(TARGET_FLAGS) -Os -Wall -Wextra -fvisibility=hidden
 
 FRAMEWORKS    := -framework Foundation \
                  -framework UIKit \
+                 -framework Accelerate \
                  -framework CoreGraphics \
                  -framework CoreText \
                  -framework ImageIO \
@@ -84,7 +85,7 @@ APP_BUNDLE    := $(BUILD_DIR)/$(APP_NAME).app
 APP_BIN       := $(APP_BUNDLE)/$(APP_NAME)
 DEB_STAGE     := $(BUILD_DIR)/deb-stage
 DEB_OUT_DIR   ?= build/out
-DEB_VERSION   := 0.5.0
+DEB_VERSION   := 0.6.0
 DEB_PKG       := org.olekkut.k93reader
 DEB_OUT       := $(DEB_OUT_DIR)/$(DEB_PKG)_$(DEB_VERSION)_iphoneos-arm.deb
 

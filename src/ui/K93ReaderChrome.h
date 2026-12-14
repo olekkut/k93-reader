@@ -9,6 +9,19 @@ typedef NS_ENUM(NSInteger, K93FooterDisplayMode) {
     K93FooterDisplayModeHidden  = 2  /* hidden (tap bottom 24pt band to restore Full) */
 };
 
+typedef NS_ENUM(NSInteger, K93SelectionAction) {
+    K93SelectionActionHighlightColor0 = 0,
+    K93SelectionActionHighlightColor1 = 1,
+    K93SelectionActionHighlightColor2 = 2,
+    K93SelectionActionHighlightColor3 = 3,
+    K93SelectionActionNote            = 4,
+    K93SelectionActionSentence        = 5,
+    K93SelectionActionRange           = 6,
+    K93SelectionActionDefine          = 7,
+    K93SelectionActionCopy            = 8,
+    K93SelectionActionDelete          = 9
+};
+
 @class K93ReaderChrome;
 
 @protocol K93ReaderChromeDelegate <NSObject>
@@ -36,6 +49,12 @@ typedef NS_ENUM(NSInteger, K93FooterDisplayMode) {
 
 /* v0.5.0 optional callbacks */
 - (void)readerChrome:(K93ReaderChrome *)chrome didChangeFooterDisplayMode:(K93FooterDisplayMode)mode;
+
+/* v0.6.0 optional callbacks (Jump-Back Pill + Selection Action Bar) */
+- (void)readerChromeDidTapJumpBack:(K93ReaderChrome *)chrome;
+- (void)readerChromeDidDismissJumpBack:(K93ReaderChrome *)chrome;
+- (void)readerChrome:(K93ReaderChrome *)chrome didSelectTextAction:(K93SelectionAction)action;
+- (void)readerChromeDidCancelRangeSelection:(K93ReaderChrome *)chrome;
 @end
 
 @interface K93ReaderChrome : NSObject <UIGestureRecognizerDelegate>
@@ -114,6 +133,29 @@ typedef NS_ENUM(NSInteger, K93FooterDisplayMode) {
 
 /* Expose tap gesture so scrollView double-tap zoom can require it to fail cleanly. */
 @property (nonatomic, strong, readonly, nullable) UITapGestureRecognizer *tapRecognizer;
+
+/* v0.6.0 Jump-Back Pill ("< Return to p. X") reusable by Text, PDF, and DjVu readers */
+@property (nonatomic, assign, readonly, getter=isJumpBackPillVisible) BOOL jumpBackPillVisible;
+@property (nonatomic, assign, readonly) NSInteger jumpBackTargetPageIndex;
+
+- (void)showJumpBackPillForPageIndex:(NSInteger)pageIndex;
+- (void)showJumpBackPillForPageIndex:(NSInteger)pageIndex
+                         customTitle:(nullable NSString *)customTitle
+                       actionHandler:(nullable void (^)(void))actionHandler;
+- (void)hideJumpBackPillAnimated:(BOOL)animated;
+
+/* v0.6.0 Calm Selection Action Bar & Two-Tap Range Selection Banner */
+@property (nonatomic, assign, readonly, getter=isSelectionBarVisible) BOOL selectionBarVisible;
+@property (nonatomic, assign, readonly, getter=isRangeBannerVisible) BOOL rangeBannerVisible;
+
+- (void)showSelectionBarAnchoredToRect:(CGRect)anchorRectInHostView
+                            showDefine:(BOOL)showDefine
+                     existingHighlight:(BOOL)isExistingHighlight
+                    selectedColorIndex:(NSInteger)selectedColorIndex;
+- (void)hideSelectionBarAnimated:(BOOL)animated;
+
+- (void)showRangeSelectionBannerWithMessage:(nullable NSString *)message;
+- (void)hideRangeSelectionBannerAnimated:(BOOL)animated;
 
 @end
 

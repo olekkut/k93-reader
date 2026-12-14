@@ -12,6 +12,8 @@
 #import "K93Theme.h"
 #import "K93CoreTextPaginator.h"
 #import "K93BookCoverGenerator.h"
+#import "K93FontManager.h"
+#import "K93SFNTValidator.h"
 
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
@@ -39,6 +41,8 @@
 #define K93_HTTP_MAX_HEADER_SIZE   16384
 #define K93_HTTP_MAX_JSON_BODY     262144
 #define K93_HTTP_MAX_RESTORE_BYTES (64LL * 1024LL * 1024LL)
+#define K93_HTTP_MAX_FONT_BYTES    (32LL * 1024LL * 1024LL)
+#define K93_HTTP_MAX_COVER_BYTES   (2LL * 1024LL * 1024LL)
 #define K93_HTTP_IO_CHUNK_SIZE     65536
 #define K93_MAX_RECENT_UPLOADS     50
 #define K93_MAX_SESSION_TOKENS     16
@@ -263,7 +267,7 @@ static NSString *k93_app_version(void) {
     if ([ver isKindOfClass:[NSString class]] && ver.length > 0) {
         return ver;
     }
-    return @"0.5.0";
+    return @"0.6.0";
 }
 
 static BOOL k93_is_supported_book_filename(NSString *name) {
@@ -273,25 +277,62 @@ static BOOL k93_is_supported_book_filename(NSString *name) {
 
 static NSString * _Nullable k93_validate_book_url_name(NSString *encodedName) {
     NSString *decoded = [encodedName stringByRemovingPercentEncoding];
-    if (!decoded || decoded.length == 0) return nil;
+    if (!decoded || decoded.length == 0 || decoded.length > 512) return nil;
 
-    if ([decoded rangeOfString:@"/"].location != NSNotFound ||
+    if ([decoded hasPrefix:@"/"] ||
         [decoded rangeOfString:@"\\"].location != NSNotFound ||
-        [decoded rangeOfString:@".."].location != NSNotFound ||
-        [decoded hasPrefix:@"."]) {
+        [decoded rangeOfString:@"\0"].location != NSNotFound) {
         return nil;
     }
 
-    char sanitized[K93_MULTIPART_MAX_FILENAME];
-    if (k93_multipart_sanitize_filename(decoded.UTF8String, sanitized, sizeof(sanitized)) != K93_MP_OK) {
+    NSArray<NSString *> *parts = [decoded componentsSeparatedByString:@"/"];
+    if (parts.count == 0 || parts.count > 9) {
         return nil;
     }
 
-    NSString *safeName = [NSString stringWithUTF8String:sanitized];
-    if (![safeName isEqualToString:decoded] || !k93_is_supported_book_filename(safeName)) {
+    NSMutableArray<NSString *> *cleanParts = [NSMutableArray arrayWithCapacity:parts.count];
+    for (NSString *part in parts) {
+        if (part.length == 0 || [part isEqualToString:@"."] || [part isEqualToString:@".."] || [part hasPrefix:@"."]) {
+            return nil;
+        }
+        char sanitized[K93_MULTIPART_MAX_FILENAME];
+        if (k93_multipart_sanitize_filename(part.UTF8String, sanitized, sizeof(sanitized)) != K93_MP_OK) {
+            return nil;
+        }
+        NSString *safePart = [NSString stringWithUTF8String:sanitized];
+        if (![safePart isEqualToString:part]) {
+            return nil;
+        }
+        [cleanParts addObject:safePart];
+    }
+
+    NSString *leaf = cleanParts.lastObject;
+    if (!k93_is_supported_book_filename(leaf)) {
         return nil;
     }
-    return safeName;
+    return [cleanParts componentsJoinedByString:@"/"];
+}
+
+static NSArray<NSString *> *k93_enumerate_book_relpaths(NSString *rootDir) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSDirectoryEnumerator<NSString *> *en = [fm enumeratorAtPath:rootDir];
+    NSMutableArray<NSString *> *found = [NSMutableArray array];
+    NSString *rel = nil;
+    while ((rel = [en nextObject]) != nil) {
+        NSString *last = rel.lastPathComponent;
+        if (last.length == 0 || [last hasPrefix:@"."]) {
+            if ([en.fileAttributes[NSFileType] isEqualToString:NSFileTypeDirectory]) {
+                [en skipDescendants];
+            }
+            continue;
+        }
+        if ([en.fileAttributes[NSFileType] isEqualToString:NSFileTypeRegular] &&
+            k93_is_supported_book_filename(last)) {
+            [found addObject:rel];
+        }
+    }
+    [found sortUsingSelector:@selector(localizedCaseInsensitiveCompare:)];
+    return found;
 }
 
 typedef struct {
@@ -1233,6 +1274,9 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
     } else if ([method isEqualToString:@"POST"] && [path hasPrefix:@"/api/books/"] && [path hasSuffix:@"/reset-progress"]) {
         NSString *mid = [path substringWithRange:NSMakeRange(11, path.length - 11 - 15)];
         [self handleResetProgressFD:fd encodedName:mid];
+    } else if ([method isEqualToString:@"PUT"] && [path hasPrefix:@"/api/books/"] && [path hasSuffix:@"/cover"]) {
+        NSString *mid = [path substringWithRange:NSMakeRange(11, path.length - 11 - 6)];
+        [self handleUpdateBookCoverFD:fd bookIdentifier:mid headers:headers initialBody:initialBody initialBodyLen:initialBodyLen];
     } else if (([method isEqualToString:@"PUT"] && [path hasPrefix:@"/api/books/"]) ||
                ([method isEqualToString:@"POST"] && [path hasPrefix:@"/api/books/"] && [path hasSuffix:@"/metadata"])) {
         NSString *mid = [path hasSuffix:@"/metadata"]
@@ -1243,6 +1287,13 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
         [self handleDeleteBookFD:fd encodedName:[path substringFromIndex:7]];
     } else if ([method isEqualToString:@"DELETE"] && [path hasPrefix:@"/api/books/"]) {
         [self handleDeleteBookFD:fd encodedName:[path substringFromIndex:11]];
+    } else if ([method isEqualToString:@"GET"] && [path isEqualToString:@"/api/fonts"]) {
+        [self handleGetFontsFD:fd];
+    } else if ([method isEqualToString:@"POST"] && [path isEqualToString:@"/api/fonts"]) {
+        [self handleUploadFontFD:fd headers:headers initialBody:initialBody initialBodyLen:initialBodyLen];
+    } else if ([method isEqualToString:@"DELETE"] && ([path isEqualToString:@"/api/fonts"] || [path hasPrefix:@"/api/fonts/"])) {
+        NSString *ident = (path.length > 11) ? [path substringFromIndex:11] : nil;
+        [self handleDeleteFontFD:fd identifier:ident queryParams:queryParams];
     } else if ([method isEqualToString:@"GET"] && [path isEqualToString:@"/api/bookmarks"]) {
         [self handleGetBookmarksFD:fd query:queryParams[@"q"]];
     } else if ([method isEqualToString:@"GET"] && [path isEqualToString:@"/api/bookmarks/export"]) {
@@ -1360,18 +1411,17 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
     k93_query_rss(&curRSS, &peakRSS);
 
     NSFileManager *fm = [NSFileManager defaultManager];
-    NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:self.rootDirectory error:nil] ?: @[];
+    NSArray<NSString *> *items = k93_enumerate_book_relpaths(self.rootDirectory);
     NSMutableDictionary<NSString *, NSNumber *> *countsByFmt = [NSMutableDictionary dictionary];
     NSUInteger totalBooks = 0;
     uint64_t totalBytes = 0;
-    for (NSString *name in items) {
-        if (!k93_is_supported_book_filename(name)) continue;
-        NSString *fullPath = [self.rootDirectory stringByAppendingPathComponent:name];
+    for (NSString *relPath in items) {
+        NSString *fullPath = [self.rootDirectory stringByAppendingPathComponent:relPath];
         NSDictionary *attrs = [fm attributesOfItemAtPath:fullPath error:nil];
         if (!attrs || ![attrs[NSFileType] isEqualToString:NSFileTypeRegular]) continue;
         totalBooks++;
         totalBytes += [attrs[NSFileSize] unsignedLongLongValue];
-        NSString *badge = K93BookFormatCategoryBadgeTitle(K93BookFormatFromPath(name));
+        NSString *badge = K93BookFormatCategoryBadgeTitle(K93BookFormatFromPath(relPath));
         countsByFmt[badge] = @([countsByFmt[badge] unsignedIntegerValue] + 1);
     }
 
@@ -1767,34 +1817,40 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
 
 - (void)handleGetBooksFD:(int)fd {
     NSFileManager *fm = [NSFileManager defaultManager];
-    NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:self.rootDirectory error:nil] ?: @[];
-    NSArray<NSString *> *sorted = [items sortedArrayUsingSelector:@selector(localizedCaseInsensitiveCompare:)];
+    NSArray<NSString *> *sorted = k93_enumerate_book_relpaths(self.rootDirectory);
 
+    NSMutableDictionary<NSString *, K93Book *> *dbByPath = [NSMutableDictionary dictionary];
     NSMutableDictionary<NSString *, K93Book *> *dbByName = [NSMutableDictionary dictionary];
     NSArray<K93Book *> *dbBooks = [[K93Database sharedDatabase] allBooksSortedBy:K93SortOrderTitle searchQuery:nil];
     for (K93Book *b in dbBooks) {
+        if (b.filePath.length > 0) dbByPath[b.filePath] = b;
         NSString *fn = b.fileName.length > 0 ? b.fileName : b.filePath.lastPathComponent;
-        if (fn.length > 0) dbByName[fn] = b;
+        if (fn.length > 0 && !dbByName[fn]) dbByName[fn] = b;
     }
 
     NSMutableArray<NSDictionary *> *result = [NSMutableArray array];
-    for (NSString *name in sorted) {
-        if (!k93_is_supported_book_filename(name)) continue;
-        NSString *fullPath = [self.rootDirectory stringByAppendingPathComponent:name];
+    for (NSString *relPath in sorted) {
+        NSString *fullPath = [self.rootDirectory stringByAppendingPathComponent:relPath];
         NSDictionary *attrs = [fm attributesOfItemAtPath:fullPath error:nil];
         if (!attrs || ![attrs[NSFileType] isEqualToString:NSFileTypeRegular]) continue;
 
         unsigned long long sz = [attrs[NSFileSize] unsignedLongLongValue];
         NSDate *modDate = attrs[NSFileModificationDate];
         long long mtime = modDate ? (long long)[modDate timeIntervalSince1970] : 0;
-        K93BookFormat fmt = K93BookFormatFromPath(name);
+        NSString *leafName = relPath.lastPathComponent;
+        NSString *dirRel = [relPath stringByDeletingLastPathComponent];
+        if ([dirRel isEqualToString:@"."]) dirRel = @"";
+        K93BookFormat fmt = K93BookFormatFromPath(leafName);
         NSString *fmtBadge = K93BookFormatBadgeTitle(fmt);
-        K93Book *meta = dbByName[name];
+        K93Book *meta = dbByPath[fullPath] ?: dbByName[leafName];
 
         [result addObject:@{
             @"id": @(meta ? meta.bookId : 0),
-            @"name": name,
-            @"title": (meta && meta.title.length > 0) ? meta.title : [name stringByDeletingPathExtension],
+            @"name": relPath,
+            @"fileName": leafName,
+            @"folderRelPath": (meta && meta.folderRelPath.length > 0) ? meta.folderRelPath : (dirRel ?: @""),
+            @"seriesName": (meta && meta.seriesName.length > 0) ? meta.seriesName : @"",
+            @"title": (meta && meta.title.length > 0) ? meta.title : [leafName stringByDeletingPathExtension],
             @"author": (meta && meta.author.length > 0) ? meta.author : @"",
             @"format": fmtBadge,
             @"size": @(sz),
@@ -1817,7 +1873,7 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
         return;
     }
     NSString *fullPath = [self.rootDirectory stringByAppendingPathComponent:safeName];
-    if (!k93_stream_file_fd(fd, fullPath, "application/octet-stream", safeName)) {
+    if (!k93_stream_file_fd(fd, fullPath, "application/octet-stream", safeName.lastPathComponent)) {
         k93_send_error(fd, 404, "Not Found", @"book not found");
     }
 }
@@ -1910,6 +1966,19 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
         k93_send_all(fd, cont, strlen(cont));
     }
 
+    NSString *rawRelPath = headers[@"x-k93-relative-path"];
+    NSString *derivedSeries = @"";
+    NSString *relDir = @"";
+    if (rawRelPath.length > 0) {
+        NSString *sanitizedRel = [K93WiFiServer sanitizeRelativeUploadPath:rawRelPath
+                                                             derivedSeries:&derivedSeries];
+        if (!sanitizedRel) {
+            k93_send_error(fd, 400, "Bad Request", @"Invalid X-K93-Relative-Path header (path traversal rejected)");
+            return;
+        }
+        relDir = sanitizedRel;
+    }
+
     NSString *contentType = headers[@"content-type"];
     if (!contentType) {
         k93_send_error(fd, 400, "Bad Request", @"missing Content-Type");
@@ -1933,6 +2002,26 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
         return;
     }
 
+    NSString *destDir = self.rootDirectory;
+    if (relDir.length > 0) {
+        NSString *stdRoot = [self.rootDirectory stringByStandardizingPath];
+        NSString *candidateDir = [[self.rootDirectory stringByAppendingPathComponent:relDir] stringByStandardizingPath];
+        NSString *rootPrefix = [stdRoot hasSuffix:@"/"] ? stdRoot : [stdRoot stringByAppendingString:@"/"];
+        if (![candidateDir hasPrefix:rootPrefix]) {
+            k93_send_error(fd, 400, "Bad Request", @"Invalid relative destination directory");
+            return;
+        }
+        NSError *mkdirErr = nil;
+        if (![[NSFileManager defaultManager] createDirectoryAtPath:candidateDir
+                                       withIntermediateDirectories:YES
+                                                        attributes:nil
+                                                             error:&mkdirErr]) {
+            k93_send_error(fd, 500, "Internal Server Error", @"Failed to create relative upload directory");
+            return;
+        }
+        destDir = candidateDir;
+    }
+
     NSMutableArray<NSDictionary *> *completedFiles = [NSMutableArray array];
     k93_upload_ctx_t uploadCtx = { .files = completedFiles };
     k93_mp_callbacks_t cbs;
@@ -1940,7 +2029,7 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
     cbs.on_file_end = k93_on_upload_file_end;
     cbs.user_data = &uploadCtx;
 
-    k93_multipart_parser_t *parser = k93_multipart_create(boundary, self.rootDirectory.UTF8String, &cbs);
+    k93_multipart_parser_t *parser = k93_multipart_create(boundary, destDir.UTF8String, &cbs);
     if (!parser) {
         k93_send_error(fd, 500, "Internal Server Error", @"parser init failed");
         return;
@@ -1998,6 +2087,29 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
         [completedFiles addObject:@{@"filename": lastName, @"path": lastPath, @"bytes": @(lastBytes)}];
     }
 
+    /* Populate folder_relpath and derived series_name in SQLite for uploaded books. */
+    K93Database *db = [K93Database sharedDatabase];
+    BOOL isSharedLibraryRoot = [[self.rootDirectory stringByStandardizingPath]
+                                isEqualToString:[[K93LibraryManager sharedManager].rootDirectory stringByStandardizingPath]];
+    for (NSDictionary *entry in completedFiles) {
+        NSString *fp = entry[@"path"];
+        if (fp.length == 0 || !k93_is_supported_book_filename(fp.lastPathComponent)) continue;
+        K93Book *bk = nil;
+        if (isSharedLibraryRoot) {
+            bk = [[K93LibraryManager sharedManager] refreshBookAtPath:fp];
+        } else {
+            bk = [db bookForPath:fp];
+        }
+        if (bk && bk.bookId > 0) {
+            if (relDir.length > 0) {
+                [db updateFolderRelPath:relDir forBookId:bk.bookId];
+            }
+            if (derivedSeries.length > 0 && bk.seriesName.length == 0) {
+                [db updateSeriesName:derivedSeries seriesIndex:bk.seriesIndex forBookId:bk.bookId];
+            }
+        }
+    }
+
     __block NSUInteger newCount = 0;
     dispatch_sync(_statsQueue, ^{
         for (NSDictionary *entry in completedFiles) {
@@ -2019,7 +2131,9 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
         @"ok": @YES,
         @"filename": lastName,
         @"bytes": @(lastBytes),
-        @"filesCount": @(completedFiles.count)
+        @"filesCount": @(completedFiles.count),
+        @"folderRelPath": relDir ?: @"",
+        @"seriesName": derivedSeries ?: @""
     });
 
     NSArray<NSDictionary *> *uploadedSnapshot = [completedFiles copy];
@@ -2047,6 +2161,282 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
                                                               }];
         }
     });
+}
+
+#pragma mark - Client-Side Cover Replacement (PUT /api/books/{id}/cover)
+
+- (void)handleUpdateBookCoverFD:(int)fd
+                 bookIdentifier:(NSString *)bookIdentifier
+                        headers:(NSDictionary<NSString *, NSString *> *)headers
+                    initialBody:(const uint8_t *)initialBody
+                 initialBodyLen:(size_t)initialBodyLen {
+    if (bookIdentifier.length == 0) {
+        k93_send_error(fd, 400, "Bad Request", @"Missing book identifier");
+        return;
+    }
+
+    K93Database *db = [K93Database sharedDatabase];
+    K93Book *book = nil;
+    NSCharacterSet *nonDigits = [[NSCharacterSet decimalDigitCharacterSet] invertedSet];
+    if ([bookIdentifier rangeOfCharacterFromSet:nonDigits].location == NSNotFound) {
+        int64_t bid = [bookIdentifier longLongValue];
+        if (bid > 0) {
+            book = [db bookForId:bid];
+        }
+    }
+    if (!book) {
+        NSString *safeRel = k93_validate_book_url_name(bookIdentifier);
+        if (safeRel) {
+            NSString *fullPath = [self.rootDirectory stringByAppendingPathComponent:safeRel];
+            book = [db bookForPath:fullPath];
+        }
+    }
+    if (!book || book.bookId <= 0) {
+        k93_send_error(fd, 404, "Not Found", @"Book not found");
+        return;
+    }
+
+    int errCode = 0;
+    NSData *jpegData = [self readSmallBodyFromFD:fd
+                                         headers:headers
+                                     initialBody:initialBody
+                                  initialBodyLen:initialBodyLen
+                                        maxBytes:(size_t)K93_HTTP_MAX_COVER_BYTES
+                                      statusCode:&errCode];
+    if (!jpegData) {
+        if (errCode == 413) {
+            k93_send_error(fd, 413, "Payload Too Large", @"Cover JPEG exceeds 2 MB limit");
+        } else {
+            k93_send_error(fd, 400, "Bad Request", @"Failed to read cover image body");
+        }
+        return;
+    }
+
+    /* Validate JPEG SOI header (0xFF 0xD8 0xFF) without decoding pixels on iPad. */
+    if (jpegData.length < 16) {
+        k93_send_error(fd, 400, "Bad Request", @"Cover payload too small");
+        return;
+    }
+    const uint8_t *bytes = (const uint8_t *)jpegData.bytes;
+    if (!(bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF)) {
+        k93_send_error(fd, 400, "Bad Request", @"Cover payload must be a downscaled JPEG image");
+        return;
+    }
+
+    NSString *coversDir = [self.rootDirectory stringByAppendingPathComponent:@".covers"];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSError *dirErr = nil;
+    if (![fm createDirectoryAtPath:coversDir withIntermediateDirectories:YES attributes:nil error:&dirErr]) {
+        k93_send_error(fd, 500, "Internal Server Error", @"Failed to create .covers directory");
+        return;
+    }
+
+    NSString *stem = (book.partialMD5.length == 32)
+        ? book.partialMD5
+        : [NSString stringWithFormat:@"book_%lld", book.bookId];
+    NSString *coverPath = [coversDir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@.jpg", stem]];
+
+    NSError *writeErr = nil;
+    if (![jpegData writeToFile:coverPath options:NSDataWritingAtomic error:&writeErr]) {
+        k93_send_error(fd, 500, "Internal Server Error", @"Failed to write cover JPEG");
+        return;
+    }
+
+    [db updateCoverCachePath:coverPath forBookId:book.bookId];
+    [[K93LibraryManager sharedManager] clearMemoryCache];
+
+    k93_send_json_obj(fd, 200, "OK", @{
+        @"ok": @YES,
+        @"bookId": @(book.bookId),
+        @"coverPath": coverPath,
+        @"bytes": @(jpegData.length)
+    });
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[NSNotificationCenter defaultCenter] postNotificationName:K93LibraryDidChangeNotification object:nil];
+    });
+}
+
+#pragma mark - Custom Fonts Endpoints (/api/fonts)
+
+- (void)handleGetFontsFD:(int)fd {
+    NSArray<K93CustomFontRecord *> *records = [K93FontManager installedCustomFontRecords];
+    NSSet<NSURL *> *regSet = [NSSet setWithArray:[K93FontManager registeredCustomFontURLs]];
+    NSMutableArray<NSDictionary *> *arr = [NSMutableArray arrayWithCapacity:records.count];
+    for (K93CustomFontRecord *r in records) {
+        NSURL *u = r.filePath.length > 0 ? [[NSURL fileURLWithPath:r.filePath] URLByStandardizingPath] : nil;
+        [arr addObject:@{
+            @"id": @(r.fontId),
+            @"familyName": r.familyName ?: @"",
+            @"styleName": r.styleName ?: @"Regular",
+            @"postscriptName": r.postscriptName ?: @"",
+            @"fileName": r.filePath.lastPathComponent ?: @"",
+            @"fileSize": @(r.fileSize),
+            @"addedAt": @(r.addedAt),
+            @"registered": @(u != nil && [regSet containsObject:u])
+        }];
+    }
+    k93_send_json_obj(fd, 200, "OK", @{
+        @"ok": @YES,
+        @"activeCustomFamily": [K93FontManager activeCustomFontFamily] ?: @"",
+        @"bundled": [K93FontManager bundledFontFamilies] ?: @[],
+        @"customFamilies": [K93FontManager customFontFamilies] ?: @[],
+        @"fonts": arr
+    });
+}
+
+- (void)handleUploadFontFD:(int)fd
+                   headers:(NSDictionary<NSString *, NSString *> *)headers
+               initialBody:(const uint8_t *)initialBody
+            initialBodyLen:(size_t)initialBodyLen {
+    NSString *expect = headers[@"expect"];
+    if (expect && [expect.lowercaseString rangeOfString:@"100-continue"].location != NSNotFound) {
+        const char *cont = "HTTP/1.1 100 Continue\r\n\r\n";
+        k93_send_all(fd, cont, strlen(cont));
+    }
+
+    NSString *clStr = headers[@"content-length"];
+    if (!clStr) {
+        k93_send_error(fd, 411, "Length Required", @"Content-Length required");
+        return;
+    }
+    long long contentLength = [clStr longLongValue];
+    if (contentLength <= 0 || contentLength > K93_HTTP_MAX_FONT_BYTES) {
+        k93_send_error(fd, 400, "Bad Request", @"Invalid font upload size (max 32 MB)");
+        return;
+    }
+
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *tmpDir = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                        [NSString stringWithFormat:@"k93_font_%d_%u", getpid(), arc4random()]];
+    if (![fm createDirectoryAtPath:tmpDir withIntermediateDirectories:YES attributes:nil error:nil]) {
+        k93_send_error(fd, 500, "Internal Server Error", @"Failed to create font staging directory");
+        return;
+    }
+
+    NSString *stagedPath = nil;
+    NSString *origFilename = nil;
+    NSString *ct = headers[@"content-type"] ?: @"";
+    char boundary[K93_MULTIPART_MAX_BOUNDARY];
+
+    if (k93_multipart_extract_boundary(ct.UTF8String, boundary, sizeof(boundary)) == K93_MP_OK) {
+        k93_multipart_parser_t *parser = k93_multipart_create(boundary, tmpDir.UTF8String, NULL);
+        if (!parser) {
+            [fm removeItemAtPath:tmpDir error:nil];
+            k93_send_error(fd, 500, "Internal Server Error", @"Font multipart parser init failed");
+            return;
+        }
+        k93_mp_status_t status = K93_MP_OK;
+        long long remaining = contentLength;
+        if (initialBodyLen > 0) {
+            size_t take = (size_t)MIN((long long)initialBodyLen, remaining);
+            status = k93_multipart_feed(parser, initialBody, take);
+            remaining -= (long long)take;
+        }
+        uint8_t *ioBuf = (uint8_t *)malloc(K93_HTTP_IO_CHUNK_SIZE);
+        while (ioBuf && remaining > 0 && status == K93_MP_OK) {
+            size_t want = (size_t)MIN((long long)K93_HTTP_IO_CHUNK_SIZE, remaining);
+            ssize_t n = recv(fd, ioBuf, want, 0);
+            if (n < 0) { if (errno == EINTR) continue; status = K93_MP_ERR_IO; break; }
+            if (n == 0) break;
+            remaining -= n;
+            status = k93_multipart_feed(parser, ioBuf, (size_t)n);
+        }
+        free(ioBuf);
+        if (status == K93_MP_OK) status = k93_multipart_finish(parser);
+        if (status == K93_MP_DONE && k93_multipart_files_completed(parser) > 0) {
+            const char *saved = k93_multipart_last_saved_path(parser);
+            const char *fname = k93_multipart_last_filename(parser);
+            if (saved && saved[0]) stagedPath = [NSString stringWithUTF8String:saved];
+            if (fname && fname[0]) origFilename = [NSString stringWithUTF8String:fname];
+        }
+        k93_multipart_destroy(parser);
+    } else {
+        origFilename = headers[@"x-k93-filename"] ?: @"upload.ttf";
+        stagedPath = [tmpDir stringByAppendingPathComponent:@"upload.font"];
+        int outFD = open(stagedPath.UTF8String, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (outFD < 0) {
+            [fm removeItemAtPath:tmpDir error:nil];
+            k93_send_error(fd, 500, "Internal Server Error", @"Could not write staged font file");
+            return;
+        }
+        long long remaining = contentLength;
+        BOOL writeOK = YES;
+        if (initialBodyLen > 0) {
+            size_t take = (size_t)MIN((long long)initialBodyLen, remaining);
+            if (write(outFD, initialBody, take) != (ssize_t)take) writeOK = NO;
+            remaining -= (long long)take;
+        }
+        uint8_t *ioBuf = (uint8_t *)malloc(K93_HTTP_IO_CHUNK_SIZE);
+        while (ioBuf && writeOK && remaining > 0) {
+            size_t want = (size_t)MIN((long long)K93_HTTP_IO_CHUNK_SIZE, remaining);
+            ssize_t n = recv(fd, ioBuf, want, 0);
+            if (n < 0) { if (errno == EINTR) continue; writeOK = NO; break; }
+            if (n == 0) break;
+            if (write(outFD, ioBuf, (size_t)n) != n) { writeOK = NO; break; }
+            remaining -= n;
+        }
+        free(ioBuf);
+        close(outFD);
+        if (!writeOK || remaining != 0) stagedPath = nil;
+    }
+
+    if (!stagedPath || ![fm fileExistsAtPath:stagedPath]) {
+        [fm removeItemAtPath:tmpDir error:nil];
+        k93_send_error(fd, 400, "Bad Request", @"Font upload incomplete");
+        return;
+    }
+
+    NSError *installErr = nil;
+    K93CustomFontRecord *saved = [K93FontManager installCustomFontFromPath:stagedPath
+                                                          originalFilename:origFilename
+                                                                     error:&installErr];
+    [fm removeItemAtPath:tmpDir error:nil];
+
+    if (!saved) {
+        NSString *msg = installErr.localizedDescription ?: @"Invalid font file (static .ttf or .otf required)";
+        k93_send_error(fd, 400, "Bad Request", msg);
+        return;
+    }
+
+    k93_send_json_obj(fd, 200, "OK", @{
+        @"ok": @YES,
+        @"font": @{
+            @"id": @(saved.fontId),
+            @"familyName": saved.familyName ?: @"",
+            @"styleName": saved.styleName ?: @"Regular",
+            @"postscriptName": saved.postscriptName ?: @"",
+            @"fileName": saved.filePath.lastPathComponent ?: @"",
+            @"fileSize": @(saved.fileSize),
+            @"addedAt": @(saved.addedAt)
+        }
+    });
+}
+
+- (void)handleDeleteFontFD:(int)fd
+                identifier:(nullable NSString *)identifier
+               queryParams:(NSDictionary<NSString *, NSString *> *)queryParams {
+    NSString *target = identifier.length > 0 ? identifier : (queryParams[@"id"] ?: queryParams[@"postscript"]);
+    target = [target stringByRemovingPercentEncoding] ?: target;
+    if (target.length == 0) {
+        k93_send_error(fd, 400, "Bad Request", @"Missing font id or postscript name");
+        return;
+    }
+
+    NSError *err = nil;
+    BOOL deleted = NO;
+    NSCharacterSet *nonDigits = [[NSCharacterSet decimalDigitCharacterSet] invertedSet];
+    if ([target rangeOfCharacterFromSet:nonDigits].location == NSNotFound && [target longLongValue] > 0) {
+        deleted = [K93FontManager deleteCustomFontWithId:[target longLongValue] error:&err];
+    } else {
+        deleted = [K93FontManager deleteCustomFontWithPostScriptName:target error:&err];
+    }
+
+    if (!deleted) {
+        k93_send_error(fd, 404, "Not Found", err.localizedDescription ?: @"Custom font not found");
+        return;
+    }
+    k93_send_json_obj(fd, 200, "OK", @{@"ok": @YES, @"deleted": target});
 }
 
 - (void)handleDeleteBookFD:(int)fd encodedName:(NSString *)encodedName {
@@ -2589,7 +2979,7 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
 - (void)handleGetSettingsFD:(int)fd {
     NSMutableDictionary *d = [[self currentPreferencesDictionary] mutableCopy];
     d[@"ok"] = @YES;
-    d[@"availableFonts"] = [K93TextLayoutConfig availableFontFamilies] ?: @[@"Georgia", @"Palatino", @"Baskerville", @"HelveticaNeue", @"Avenir", @"Courier"];
+    d[@"availableFonts"] = [K93FontManager availableFontFamilies] ?: @[@"Literata", @"Atkinson Hyperlegible Next", @"Georgia", @"Palatino", @"Verdana"];
     k93_send_json_obj(fd, 200, "OK", d);
 }
 
@@ -2651,6 +3041,86 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
 
     freeifaddrs(interfaces);
     return en0Addr ?: fallbackAddr;
+}
+
++ (nullable NSString *)sanitizeRelativeUploadPath:(nullable NSString *)rawPath
+                                    derivedSeries:(NSString * _Nullable * _Nullable)outSeriesName {
+    if (outSeriesName) *outSeriesName = @"";
+    if (!rawPath || rawPath.length == 0) {
+        return @"";
+    }
+
+    NSString *trimmed = [rawPath stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (trimmed.length == 0) {
+        return @"";
+    }
+    if (trimmed.length > 512) {
+        return nil;
+    }
+
+    /* Decode percent-encoding once; reject invalid percent sequences. */
+    NSString *decoded = [trimmed stringByRemovingPercentEncoding];
+    if (!decoded || decoded.length == 0 || decoded.length > 512) {
+        return nil;
+    }
+
+    /* Reject absolute paths, home-relative paths, drive prefixes, and control characters. */
+    if ([trimmed hasPrefix:@"/"] || [trimmed hasPrefix:@"\\"] || [trimmed hasPrefix:@"~"] ||
+        [decoded hasPrefix:@"/"] || [decoded hasPrefix:@"\\"] || [decoded hasPrefix:@"~"] ||
+        [decoded rangeOfString:@":"].location != NSNotFound) {
+        return nil;
+    }
+    for (NSUInteger i = 0; i < decoded.length; i++) {
+        unichar c = [decoded characterAtIndex:i];
+        if (c < 0x20 || c == 0x7F) {
+            return nil;
+        }
+    }
+
+    NSString *normalized = [decoded stringByReplacingOccurrencesOfString:@"\\" withString:@"/"];
+    NSArray<NSString *> *rawParts = [normalized componentsSeparatedByString:@"/"];
+    NSMutableArray<NSString *> *parts = [NSMutableArray arrayWithCapacity:rawParts.count];
+    for (NSString *p in rawParts) {
+        if (p.length == 0) continue;
+        if ([p isEqualToString:@"."] || [p isEqualToString:@".."] || [p hasPrefix:@"."]) {
+            return nil;
+        }
+        [parts addObject:p];
+    }
+
+    if (parts.count == 0) {
+        return @"";
+    }
+    if (parts.count > 9) {
+        return nil;
+    }
+
+    /* If the trailing component is a supported book filename (e.g. webkitRelativePath), strip it to keep directory path. */
+    NSString *lastComp = parts.lastObject;
+    if (K93BookFormatFromPath(lastComp) != K93BookFormatUnknown) {
+        [parts removeLastObject];
+    }
+    if (parts.count == 0) {
+        return @"";
+    }
+
+    NSMutableArray<NSString *> *cleanDirs = [NSMutableArray arrayWithCapacity:parts.count];
+    for (NSString *dir in parts) {
+        char san[K93_MULTIPART_MAX_FILENAME];
+        if (k93_multipart_sanitize_filename(dir.UTF8String, san, sizeof(san)) != K93_MP_OK) {
+            return nil;
+        }
+        NSString *safeDir = [NSString stringWithUTF8String:san];
+        if (safeDir.length == 0 || [safeDir isEqualToString:@"."] || [safeDir isEqualToString:@".."] || [safeDir hasPrefix:@"."]) {
+            return nil;
+        }
+        [cleanDirs addObject:safeDir];
+    }
+
+    if (outSeriesName) {
+        *outSeriesName = cleanDirs.lastObject ?: @"";
+    }
+    return [cleanDirs componentsJoinedByString:@"/"];
 }
 
 @end

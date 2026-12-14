@@ -300,6 +300,8 @@ static void K93ScanXML(const char *buf, size_t len, K93XMLTagBlock onTag, K93XML
 @property (nonatomic, copy) NSString *title;
 @property (nonatomic, copy) NSString *author;
 @property (nonatomic, copy) NSString *language;
+@property (nonatomic, copy) NSString *seriesName;
+@property (nonatomic, assign) double seriesIndex;
 @property (nonatomic, copy) NSString *coverHref;
 @property (nonatomic, copy) NSString *guideCoverHref;
 @property (nonatomic, copy) NSString *ncxHref;
@@ -315,6 +317,8 @@ static void K93ScanXML(const char *buf, size_t len, K93XMLTagBlock onTag, K93XML
         _title = @"";
         _author = @"";
         _language = @"";
+        _seriesName = @"";
+        _seriesIndex = 0.0;
         _manifest = [NSMutableDictionary dictionary];
         _spineHrefs = [NSMutableArray array];
     }
@@ -424,6 +428,13 @@ static K93OPFPackage *K93ParseOPF(mz_zip_archive *zip, NSString *opfPath) {
     __block BOOL activeCreatorIsAuthor = NO;
     __block BOOL hasExplicitAuthor = NO;
     __block NSMutableString *metaBuf = [NSMutableString string];
+    __block NSString *activeMetaProp = nil;
+    __block NSString *activeMetaId = nil;
+    __block NSString *activeMetaRefines = nil;
+    __block NSString *epub3SeriesId = nil;
+    __block NSString *epub3SeriesName = nil;
+    __block double epub3SeriesIndex = 0.0;
+    NSMutableDictionary<NSString *, NSNumber *> *groupPositionsById = [NSMutableDictionary dictionary];
     __block NSString *metaCoverId = nil;
     __block NSString *spineTocId = nil;
     NSMutableArray<NSString *> *spineIds = [NSMutableArray array];
@@ -463,9 +474,50 @@ static K93OPFPackage *K93ParseOPF(mz_zip_archive *zip, NSString *opfPath) {
             } else if (!isClosing && strcmp(tagName, "meta") == 0) {
                 NSString *name = K93AttrFromTag(rawTag, rawLen, "name");
                 NSString *content = K93AttrFromTag(rawTag, rawLen, "content");
-                if ([name.lowercaseString isEqualToString:@"cover"] && content.length > 0) {
+                NSString *lowerName = name.lowercaseString;
+                if ([lowerName isEqualToString:@"cover"] && content.length > 0) {
                     metaCoverId = content;
+                } else if ([lowerName isEqualToString:@"calibre:series"] && content.length > 0 && pkg.seriesName.length == 0) {
+                    pkg.seriesName = K93CleanSingleLineTitle(content);
+                } else if ([lowerName isEqualToString:@"calibre:series_index"] && content.length > 0 && pkg.seriesIndex <= 0.0) {
+                    double idxVal = [content doubleValue];
+                    if (idxVal > 0.0) pkg.seriesIndex = idxVal;
                 }
+                if (!isSelfClosing) {
+                    NSString *prop = K93AttrFromTag(rawTag, rawLen, "property");
+                    if (prop.length > 0) {
+                        NSString *lp = prop.lowercaseString;
+                        if ([lp isEqualToString:@"belongs-to-collection"] ||
+                            [lp isEqualToString:@"group-position"]) {
+                            activeMetaTag = @"meta";
+                            activeMetaProp = lp;
+                            activeMetaId = K93AttrFromTag(rawTag, rawLen, "id");
+                            activeMetaRefines = K93AttrFromTag(rawTag, rawLen, "refines");
+                            [metaBuf setString:@""];
+                        }
+                    }
+                }
+            } else if (isClosing && activeMetaTag != nil && [activeMetaTag isEqualToString:@"meta"] && strcmp(tagName, "meta") == 0) {
+                NSString *val = K93CleanSingleLineTitle(metaBuf);
+                if ([activeMetaProp isEqualToString:@"belongs-to-collection"] && val.length > 0 && epub3SeriesName.length == 0) {
+                    epub3SeriesName = val;
+                    epub3SeriesId = activeMetaId;
+                } else if ([activeMetaProp isEqualToString:@"group-position"] && val.length > 0) {
+                    double pos = [val doubleValue];
+                    if (pos > 0.0) {
+                        NSString *refKey = activeMetaRefines ?: @"";
+                        while ([refKey hasPrefix:@"#"]) refKey = [refKey substringFromIndex:1];
+                        if (refKey.length > 0) {
+                            groupPositionsById[refKey] = @(pos);
+                        } else if (epub3SeriesIndex <= 0.0) {
+                            epub3SeriesIndex = pos;
+                        }
+                    }
+                }
+                activeMetaTag = nil;
+                activeMetaProp = nil;
+                activeMetaId = nil;
+                activeMetaRefines = nil;
             }
             return;
         }
@@ -520,6 +572,17 @@ static K93OPFPackage *K93ParseOPF(mz_zip_archive *zip, NSString *opfPath) {
             [metaBuf appendString:K93DecodeEntitiesString(text, len)];
         }
     });
+
+    if (pkg.seriesName.length == 0 && epub3SeriesName.length > 0) {
+        pkg.seriesName = epub3SeriesName;
+    }
+    if (pkg.seriesIndex <= 0.0) {
+        if (epub3SeriesId.length > 0 && groupPositionsById[epub3SeriesId] != nil) {
+            pkg.seriesIndex = [groupPositionsById[epub3SeriesId] doubleValue];
+        } else if (epub3SeriesIndex > 0.0) {
+            pkg.seriesIndex = epub3SeriesIndex;
+        }
+    }
 
     /* Resolve EPUB2 cover id (exact id, case-insensitive id, or href match) */
     if (pkg.coverHref.length == 0 && metaCoverId.length > 0) {
@@ -1181,6 +1244,8 @@ static NSArray<K93TextChapter *> *K93ParseXHTMLChapter(NSData *rawXhtmlData,
         if (pkg.title.length > 0) meta[@"title"] = pkg.title;
         if (pkg.author.length > 0) meta[@"author"] = pkg.author;
         if (pkg.language.length > 0) meta[@"language"] = pkg.language;
+        if (pkg.seriesName.length > 0) meta[@"seriesName"] = pkg.seriesName;
+        if (pkg.seriesIndex > 0.0) meta[@"seriesIndex"] = @(pkg.seriesIndex);
         if (outCoverData && pkg.coverHref.length > 0) {
             *outCoverData = K93ZipReadEntry(&zip, pkg.coverHref);
         }
@@ -1234,6 +1299,8 @@ static NSArray<K93TextChapter *> *K93ParseXHTMLChapter(NSData *rawXhtmlData,
     doc.title = pkg.title.length > 0 ? pkg.title : filePath.lastPathComponent.stringByDeletingPathExtension;
     doc.author = pkg.author ?: @"";
     doc.language = pkg.language ?: @"";
+    doc.seriesName = pkg.seriesName ?: @"";
+    doc.seriesIndex = pkg.seriesIndex;
     doc.coverImageHref = pkg.coverHref;
     if (pkg.coverHref.length > 0) {
         doc.coverImageData = K93ZipReadEntry(&zip, pkg.coverHref);
@@ -1363,6 +1430,8 @@ static NSArray<K93TextChapter *> *K93ParseXHTMLChapter(NSData *rawXhtmlData,
     doc.title = pkg.title.length > 0 ? pkg.title : filePath.lastPathComponent.stringByDeletingPathExtension;
     doc.author = pkg.author ?: @"";
     doc.language = pkg.language ?: @"";
+    doc.seriesName = pkg.seriesName ?: @"";
+    doc.seriesIndex = pkg.seriesIndex;
     doc.coverImageHref = pkg.coverHref;
     /* Skip decompressing cover image bytes during lazy reader open (K93LibraryManager handles thumbnails). */
 

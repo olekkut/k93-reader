@@ -437,6 +437,39 @@ static UIImage *k93_iconSun(CGFloat size) {
 @property (nonatomic, strong) UILabel *pillHUD;
 @property (nonatomic, strong) K93BrightnessOSDView *brightnessOSD;
 
+/* v0.6.0 Jump-Back Pill */
+@property (nonatomic, strong) UIView *jumpBackPill;
+@property (nonatomic, strong) UIButton *jumpBackActionButton;
+@property (nonatomic, strong) UIView *jumpBackDivider;
+@property (nonatomic, strong) UIButton *jumpBackDismissButton;
+@property (nonatomic, assign, readwrite, getter=isJumpBackPillVisible) BOOL jumpBackPillVisible;
+@property (nonatomic, assign, readwrite) NSInteger jumpBackTargetPageIndex;
+@property (nonatomic, copy, nullable) void (^jumpBackActionHandler)(void);
+
+/* v0.6.0 Calm Selection Action Bar */
+@property (nonatomic, strong) UIView *selectionBar;
+@property (nonatomic, strong) NSMutableArray<UIButton *> *selectionSwatchButtons;
+@property (nonatomic, strong) NSMutableArray<UIView *> *selectionSwatchDots;
+@property (nonatomic, strong) UIView *selectionSwatchDivider;
+@property (nonatomic, strong) UIButton *selectionNoteButton;
+@property (nonatomic, strong) UIButton *selectionSentenceButton;
+@property (nonatomic, strong) UIButton *selectionRangeButton;
+@property (nonatomic, strong) UIButton *selectionDefineButton;
+@property (nonatomic, strong) UIButton *selectionCopyButton;
+@property (nonatomic, strong) UIButton *selectionDeleteButton;
+@property (nonatomic, assign, readwrite, getter=isSelectionBarVisible) BOOL selectionBarVisible;
+@property (nonatomic, assign) CGRect selectionAnchorRect;
+@property (nonatomic, assign) BOOL selectionShowDefine;
+@property (nonatomic, assign) BOOL selectionExistingHighlight;
+@property (nonatomic, assign) NSInteger selectionActiveColorIndex;
+
+/* v0.6.0 Two-Tap Range Selection Banner */
+@property (nonatomic, strong) UIView *rangeBanner;
+@property (nonatomic, strong) UILabel *rangeBannerLabel;
+@property (nonatomic, strong) UIView *rangeBannerDivider;
+@property (nonatomic, strong) UIButton *rangeBannerCancelButton;
+@property (nonatomic, assign, readwrite, getter=isRangeBannerVisible) BOOL rangeBannerVisible;
+
 @property (nonatomic, strong, readwrite, nullable) UITapGestureRecognizer *tapRecognizer;
 @property (nonatomic, strong) UISwipeGestureRecognizer *swipeLeftRecognizer;
 @property (nonatomic, strong) UISwipeGestureRecognizer *swipeRightRecognizer;
@@ -469,6 +502,10 @@ static UIImage *k93_iconSun(CGFloat size) {
         _currentChapterTitle = @"";
         _chapterTickPositions = @[];
         _themeQuickButtons = [NSMutableArray array];
+        _selectionSwatchButtons = [NSMutableArray array];
+        _selectionSwatchDots = [NSMutableArray array];
+        _jumpBackTargetPageIndex = -1;
+        _selectionActiveColorIndex = -1;
     }
     return self;
 }
@@ -486,12 +523,25 @@ static UIImage *k93_iconSun(CGFloat size) {
     return btn;
 }
 
+- (UIButton *)makeSelectionTextButtonWithTitle:(NSString *)title actionTag:(K93SelectionAction)actionTag {
+    UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
+    btn.tag = (NSInteger)actionTag;
+    [btn setTitle:title forState:UIControlStateNormal];
+    btn.titleLabel.font = [UIFont systemFontOfSize:13.5];
+    btn.contentEdgeInsets = UIEdgeInsetsMake(0.0, 8.0, 0.0, 8.0);
+    [btn addTarget:self action:@selector(handleSelectionActionButton:) forControlEvents:UIControlEventTouchUpInside];
+    return btn;
+}
+
 - (void)applySurfacePaletteForTheme:(K93Theme *)theme {
     UIColor *barSurface = UIAccessibilityIsReduceTransparencyEnabled()
         ? theme.elevatedColor
         : theme.elevatedSurface95Color;
     self.topBar.backgroundColor = barSurface;
     self.bottomScrubBar.backgroundColor = barSurface;
+    self.jumpBackPill.backgroundColor = barSurface;
+    self.selectionBar.backgroundColor = barSurface;
+    self.rangeBanner.backgroundColor = barSurface;
 }
 
 - (void)attachToView:(UIView *)hostView {
@@ -667,10 +717,101 @@ static UIImage *k93_iconSun(CGFloat size) {
     self.brightnessOSD = [[K93BrightnessOSDView alloc] initWithFrame:CGRectZero];
     self.brightnessOSD.alpha = 0.0;
 
+    /* v0.6.0 Jump-Back Pill ("< Return to p. X", flat 1px border, zero blur) */
+    self.jumpBackPill = [[UIView alloc] initWithFrame:CGRectZero];
+    self.jumpBackPill.layer.cornerRadius = 18.0;
+    self.jumpBackPill.layer.borderWidth = k93_onePixel();
+    self.jumpBackPill.alpha = 0.0;
+    self.jumpBackPill.hidden = YES;
+
+    self.jumpBackActionButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.jumpBackActionButton.titleLabel.font = [UIFont boldSystemFontOfSize:13.0];
+    self.jumpBackActionButton.contentEdgeInsets = UIEdgeInsetsMake(0.0, 12.0, 0.0, 10.0);
+    [self.jumpBackActionButton addTarget:self action:@selector(handleJumpBackTapped) forControlEvents:UIControlEventTouchUpInside];
+    [self.jumpBackPill addSubview:self.jumpBackActionButton];
+
+    self.jumpBackDivider = [[UIView alloc] initWithFrame:CGRectZero];
+    [self.jumpBackPill addSubview:self.jumpBackDivider];
+
+    self.jumpBackDismissButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.jumpBackDismissButton setTitle:@"x" forState:UIControlStateNormal];
+    self.jumpBackDismissButton.titleLabel.font = [UIFont boldSystemFontOfSize:13.0];
+    self.jumpBackDismissButton.accessibilityLabel = @"Dismiss return button";
+    [self.jumpBackDismissButton addTarget:self action:@selector(handleJumpBackDismissed) forControlEvents:UIControlEventTouchUpInside];
+    [self.jumpBackPill addSubview:self.jumpBackDismissButton];
+
+    /* v0.6.0 Calm Floating Selection Action Bar (flat 1px hairline, 95%-alpha surface) */
+    self.selectionBar = [[UIView alloc] initWithFrame:CGRectZero];
+    self.selectionBar.layer.cornerRadius = 6.0;
+    self.selectionBar.layer.borderWidth = k93_onePixel();
+    self.selectionBar.alpha = 0.0;
+    self.selectionBar.hidden = YES;
+
+    [self.selectionSwatchButtons removeAllObjects];
+    [self.selectionSwatchDots removeAllObjects];
+    for (NSInteger i = 0; i < 4; i++) {
+        UIButton *swBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+        swBtn.tag = i;
+        swBtn.accessibilityLabel = [NSString stringWithFormat:@"Highlight color %ld", (long)(i + 1)];
+        [swBtn addTarget:self action:@selector(handleSelectionActionButton:) forControlEvents:UIControlEventTouchUpInside];
+
+        UIView *dot = [[UIView alloc] initWithFrame:CGRectMake(6.0, 11.0, 22.0, 22.0)];
+        dot.layer.cornerRadius = 11.0;
+        dot.layer.borderWidth = k93_onePixel();
+        dot.userInteractionEnabled = NO;
+        [swBtn addSubview:dot];
+
+        [self.selectionBar addSubview:swBtn];
+        [self.selectionSwatchButtons addObject:swBtn];
+        [self.selectionSwatchDots addObject:dot];
+    }
+
+    self.selectionSwatchDivider = [[UIView alloc] initWithFrame:CGRectZero];
+    [self.selectionBar addSubview:self.selectionSwatchDivider];
+
+    self.selectionNoteButton = [self makeSelectionTextButtonWithTitle:@"Note" actionTag:K93SelectionActionNote];
+    self.selectionSentenceButton = [self makeSelectionTextButtonWithTitle:@"Sentence" actionTag:K93SelectionActionSentence];
+    self.selectionRangeButton = [self makeSelectionTextButtonWithTitle:@"Range" actionTag:K93SelectionActionRange];
+    self.selectionDefineButton = [self makeSelectionTextButtonWithTitle:@"Define" actionTag:K93SelectionActionDefine];
+    self.selectionCopyButton = [self makeSelectionTextButtonWithTitle:@"Copy" actionTag:K93SelectionActionCopy];
+    self.selectionDeleteButton = [self makeSelectionTextButtonWithTitle:@"Remove" actionTag:K93SelectionActionDelete];
+
+    [self.selectionBar addSubview:self.selectionNoteButton];
+    [self.selectionBar addSubview:self.selectionSentenceButton];
+    [self.selectionBar addSubview:self.selectionRangeButton];
+    [self.selectionBar addSubview:self.selectionDefineButton];
+    [self.selectionBar addSubview:self.selectionCopyButton];
+    [self.selectionBar addSubview:self.selectionDeleteButton];
+
+    /* v0.6.0 Two-Tap Range Selection Banner ("Tap ending word") */
+    self.rangeBanner = [[UIView alloc] initWithFrame:CGRectZero];
+    self.rangeBanner.layer.cornerRadius = 6.0;
+    self.rangeBanner.layer.borderWidth = k93_onePixel();
+    self.rangeBanner.alpha = 0.0;
+    self.rangeBanner.hidden = YES;
+
+    self.rangeBannerLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.rangeBannerLabel.font = [UIFont boldSystemFontOfSize:13.5];
+    self.rangeBannerLabel.textAlignment = NSTextAlignmentCenter;
+    self.rangeBannerLabel.text = @"Tap ending word";
+    [self.rangeBanner addSubview:self.rangeBannerLabel];
+
+    self.rangeBannerDivider = [[UIView alloc] initWithFrame:CGRectZero];
+    [self.rangeBanner addSubview:self.rangeBannerDivider];
+
+    self.rangeBannerCancelButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.rangeBannerCancelButton setTitle:@"Cancel" forState:UIControlStateNormal];
+    self.rangeBannerCancelButton.titleLabel.font = [UIFont systemFontOfSize:13.5];
+    [self.rangeBannerCancelButton addTarget:self action:@selector(handleRangeCancelTapped) forControlEvents:UIControlEventTouchUpInside];
+    [self.rangeBanner addSubview:self.rangeBannerCancelButton];
+
     [hostView addSubview:self.footerBar];
     [hostView addSubview:self.bottomScrubBar];
     [hostView addSubview:self.topBar];
     [hostView addSubview:self.scrubPreviewPill];
+    [hostView addSubview:self.jumpBackPill];
+    [hostView addSubview:self.selectionBar];
+    [hostView addSubview:self.rangeBanner];
     [hostView addSubview:self.pillHUD];
     [hostView addSubview:self.brightnessOSD];
 
@@ -722,8 +863,15 @@ static UIImage *k93_iconSun(CGFloat size) {
     [self.bottomScrubBar removeFromSuperview];
     [self.scrubPreviewPill removeFromSuperview];
     [self.footerBar removeFromSuperview];
+    [self.jumpBackPill removeFromSuperview];
+    [self.selectionBar removeFromSuperview];
+    [self.rangeBanner removeFromSuperview];
     [self.pillHUD removeFromSuperview];
     [self.brightnessOSD removeFromSuperview];
+    self.jumpBackActionHandler = nil;
+    self.jumpBackPillVisible = NO;
+    self.selectionBarVisible = NO;
+    self.rangeBannerVisible = NO;
     self.hostView = nil;
 }
 
@@ -1010,6 +1158,119 @@ static UIImage *k93_iconSun(CGFloat size) {
     CGFloat osdW = 224.0;
     CGFloat osdH = 44.0;
     self.brightnessOSD.frame = CGRectMake((w - osdW) * 0.5, kK93TopBarHeight + 16.0, osdW, osdH);
+
+    [self layoutJumpBackPillInBounds:bounds];
+    [self layoutSelectionBarInBounds:bounds];
+    [self layoutRangeBannerInBounds:bounds];
+}
+
+- (void)layoutJumpBackPillInBounds:(CGRect)bounds {
+    CGFloat w = CGRectGetWidth(bounds);
+    CGFloat h = CGRectGetHeight(bounds);
+    CGFloat px = k93_onePixel();
+    CGFloat pillH = 38.0;
+    CGFloat dismissW = 36.0;
+    NSString *title = [self.jumpBackActionButton titleForState:UIControlStateNormal] ?: @"< Return";
+    CGSize titleSz = [title sizeWithAttributes:@{NSFontAttributeName: self.jumpBackActionButton.titleLabel.font}];
+    CGFloat actionW = ceil(titleSz.width) + 24.0;
+    CGFloat pillW = MIN(MAX(140.0, actionW + px + dismissW), MAX(140.0, w - 32.0));
+    actionW = MAX(80.0, pillW - px - dismissW);
+
+    CGFloat bottomAnchor = self.hudVisible
+        ? CGRectGetMinY(self.bottomScrubBar.frame)
+        : (self.footerVisible ? (h - kK93FooterHeight) : h);
+    CGFloat pillX = MAX(16.0, self.footerColumnInset);
+    if (pillX + pillW > w - 16.0) {
+        pillX = MAX(16.0, w - pillW - 16.0);
+    }
+    CGFloat pillY = MAX(kK93TopBarHeight + 12.0, bottomAnchor - pillH - 12.0);
+    self.jumpBackPill.frame = CGRectMake(floor(pillX), floor(pillY), pillW, pillH);
+    self.jumpBackActionButton.frame = CGRectMake(0.0, 0.0, actionW, pillH);
+    self.jumpBackDivider.frame = CGRectMake(actionW, 7.0, px, pillH - 14.0);
+    self.jumpBackDismissButton.frame = CGRectMake(actionW + px, 0.0, dismissW, pillH);
+}
+
+- (void)layoutSelectionBarInBounds:(CGRect)bounds {
+    CGFloat w = CGRectGetWidth(bounds);
+    CGFloat h = CGRectGetHeight(bounds);
+    CGFloat px = k93_onePixel();
+    CGFloat barH = 44.0;
+    CGFloat x = 8.0;
+
+    for (NSUInteger i = 0; i < self.selectionSwatchButtons.count; i++) {
+        UIButton *sw = self.selectionSwatchButtons[i];
+        sw.frame = CGRectMake(x, 0.0, 34.0, barH);
+        if (i < self.selectionSwatchDots.count) {
+            self.selectionSwatchDots[i].frame = CGRectMake(6.0, floor((barH - 22.0) * 0.5), 22.0, 22.0);
+        }
+        x += 34.0;
+    }
+
+    x += 4.0;
+    self.selectionSwatchDivider.frame = CGRectMake(x, 9.0, px, barH - 18.0);
+    x += px + 4.0;
+
+    self.selectionDefineButton.hidden = !self.selectionShowDefine;
+    self.selectionDeleteButton.hidden = !self.selectionExistingHighlight;
+
+    NSArray<UIButton *> *textButtons = @[
+        self.selectionNoteButton,
+        self.selectionSentenceButton,
+        self.selectionRangeButton,
+        self.selectionDefineButton,
+        self.selectionCopyButton,
+        self.selectionDeleteButton
+    ];
+    for (UIButton *btn in textButtons) {
+        if (btn.hidden) {
+            btn.frame = CGRectZero;
+            continue;
+        }
+        CGSize fit = [btn sizeThatFits:CGSizeMake(140.0, barH)];
+        CGFloat bw = MAX(46.0, ceil(fit.width));
+        btn.frame = CGRectMake(x, 0.0, bw, barH);
+        x += bw;
+    }
+
+    CGFloat barW = MIN(x + 8.0, MAX(200.0, w - 24.0));
+    CGFloat anchorMidX = CGRectIsEmpty(self.selectionAnchorRect)
+        ? (w * 0.5)
+        : CGRectGetMidX(self.selectionAnchorRect);
+    CGFloat barX = floor(anchorMidX - barW * 0.5);
+    barX = MAX(12.0, MIN(barX, w - barW - 12.0));
+
+    CGFloat topLimit = self.hudVisible ? (kK93TopBarHeight + 10.0) : 28.0;
+    CGFloat footerSpace = self.footerVisible ? kK93FooterHeight : 0.0;
+    CGFloat bottomLimit = h - footerSpace - barH - 12.0;
+
+    CGFloat barY;
+    if (CGRectIsEmpty(self.selectionAnchorRect)) {
+        barY = topLimit + 16.0;
+    } else if (CGRectGetMinY(self.selectionAnchorRect) - barH - 10.0 >= topLimit) {
+        barY = CGRectGetMinY(self.selectionAnchorRect) - barH - 10.0;
+    } else {
+        barY = CGRectGetMaxY(self.selectionAnchorRect) + 10.0;
+    }
+    barY = MAX(topLimit, MIN(barY, bottomLimit));
+    self.selectionBar.frame = CGRectMake(barX, floor(barY), barW, barH);
+}
+
+- (void)layoutRangeBannerInBounds:(CGRect)bounds {
+    CGFloat w = CGRectGetWidth(bounds);
+    CGFloat px = k93_onePixel();
+    CGFloat bannerH = 44.0;
+    CGFloat cancelW = 74.0;
+    NSString *msg = self.rangeBannerLabel.text ?: @"Tap ending word";
+    CGSize msgSz = [msg sizeWithAttributes:@{NSFontAttributeName: self.rangeBannerLabel.font}];
+    CGFloat labelW = MAX(140.0, ceil(msgSz.width) + 28.0);
+    CGFloat bannerW = MIN(labelW + px + cancelW, MAX(220.0, w - 32.0));
+    labelW = MAX(100.0, bannerW - px - cancelW);
+
+    CGFloat bannerY = self.hudVisible ? (kK93TopBarHeight + 12.0) : 28.0;
+    self.rangeBanner.frame = CGRectMake(floor((w - bannerW) * 0.5), bannerY, bannerW, bannerH);
+    self.rangeBannerLabel.frame = CGRectMake(0.0, 0.0, labelW, bannerH);
+    self.rangeBannerDivider.frame = CGRectMake(labelW, 8.0, px, bannerH - 16.0);
+    self.rangeBannerCancelButton.frame = CGRectMake(labelW + px, 0.0, cancelW, bannerH);
 }
 
 - (void)updateProgressBarFill {
@@ -1101,6 +1362,48 @@ static UIImage *k93_iconSun(CGFloat size) {
     self.scrubPreviewPill.layer.borderColor = theme.hairlineColor.CGColor;
     self.scrubPreviewPageLabel.textColor = theme.inkColor;
     self.scrubPreviewChapterLabel.textColor = theme.mutedColor;
+
+    /* v0.6.0 Jump-Back Pill */
+    self.jumpBackPill.layer.borderColor = theme.hairlineColor.CGColor;
+    self.jumpBackDivider.backgroundColor = theme.hairlineColor;
+    [self.jumpBackActionButton setTitleColor:theme.accentColor forState:UIControlStateNormal];
+    [self.jumpBackDismissButton setTitleColor:theme.mutedColor forState:UIControlStateNormal];
+
+    /* v0.6.0 Selection Action Bar */
+    self.selectionBar.layer.borderColor = theme.hairlineColor.CGColor;
+    self.selectionSwatchDivider.backgroundColor = theme.hairlineColor;
+    [self updateSelectionSwatchStylesForTheme:theme];
+    NSArray<UIButton *> *selBtns = @[
+        self.selectionNoteButton,
+        self.selectionSentenceButton,
+        self.selectionRangeButton,
+        self.selectionDefineButton,
+        self.selectionCopyButton
+    ];
+    for (UIButton *b in selBtns) {
+        [b setTitleColor:theme.inkColor forState:UIControlStateNormal];
+    }
+    UIColor *deleteCol = theme.isDark
+        ? [UIColor colorWithRed:0.86 green:0.46 blue:0.46 alpha:1.0]
+        : [UIColor colorWithRed:0.68 green:0.22 blue:0.22 alpha:1.0];
+    [self.selectionDeleteButton setTitleColor:deleteCol forState:UIControlStateNormal];
+
+    /* v0.6.0 Range Selection Banner */
+    self.rangeBanner.layer.borderColor = theme.hairlineColor.CGColor;
+    self.rangeBannerLabel.textColor = theme.inkColor;
+    self.rangeBannerDivider.backgroundColor = theme.hairlineColor;
+    [self.rangeBannerCancelButton setTitleColor:theme.accentColor forState:UIControlStateNormal];
+}
+
+- (void)updateSelectionSwatchStylesForTheme:(K93Theme *)theme {
+    NSArray<UIColor *> *colors = theme.highlightColors;
+    for (NSUInteger i = 0; i < self.selectionSwatchDots.count; i++) {
+        UIView *dot = self.selectionSwatchDots[i];
+        dot.backgroundColor = (i < colors.count) ? colors[i] : theme.highlightColor;
+        BOOL selected = ((NSInteger)i == self.selectionActiveColorIndex);
+        dot.layer.borderWidth = selected ? 2.0 : k93_onePixel();
+        dot.layer.borderColor = selected ? theme.inkColor.CGColor : theme.hairlineColor.CGColor;
+    }
 }
 
 - (void)setBookTitle:(NSString *)title {
@@ -1194,6 +1497,9 @@ static UIImage *k93_iconSun(CGFloat size) {
         [self.hostView bringSubviewToFront:self.bottomScrubBar];
         [self.hostView bringSubviewToFront:self.topBar];
         [self.hostView bringSubviewToFront:self.scrubPreviewPill];
+        [self.hostView bringSubviewToFront:self.jumpBackPill];
+        [self.hostView bringSubviewToFront:self.selectionBar];
+        [self.hostView bringSubviewToFront:self.rangeBanner];
         [self.hostView bringSubviewToFront:self.pillHUD];
         [self.hostView bringSubviewToFront:self.brightnessOSD];
     } else {
@@ -1203,6 +1509,11 @@ static UIImage *k93_iconSun(CGFloat size) {
     void (^changes)(void) = ^{
         self.topBar.alpha = visible ? 1.0 : 0.0;
         self.bottomScrubBar.alpha = visible ? 1.0 : 0.0;
+        if (self.hostView) {
+            [self layoutJumpBackPillInBounds:self.hostView.bounds];
+            [self layoutSelectionBarInBounds:self.hostView.bounds];
+            [self layoutRangeBannerInBounds:self.hostView.bounds];
+        }
     };
     void (^done)(BOOL) = ^(BOOL finished) {
         (void)finished;
@@ -1268,6 +1579,157 @@ static UIImage *k93_iconSun(CGFloat size) {
     }];
 }
 
+#pragma mark - v0.6.0 Jump-Back Pill, Selection Bar & Range Banner
+
+- (void)showJumpBackPillForPageIndex:(NSInteger)pageIndex {
+    [self showJumpBackPillForPageIndex:pageIndex customTitle:nil actionHandler:nil];
+}
+
+- (void)showJumpBackPillForPageIndex:(NSInteger)pageIndex
+                         customTitle:(nullable NSString *)customTitle
+                       actionHandler:(nullable void (^)(void))actionHandler {
+    if (pageIndex < 0) {
+        [self hideJumpBackPillAnimated:YES];
+        return;
+    }
+    self.jumpBackTargetPageIndex = pageIndex;
+    self.jumpBackActionHandler = actionHandler;
+    NSString *title = (customTitle.length > 0)
+        ? customTitle
+        : [NSString stringWithFormat:@"< Return to p. %ld", (long)(pageIndex + 1)];
+    [self.jumpBackActionButton setTitle:title forState:UIControlStateNormal];
+
+    self.jumpBackPillVisible = YES;
+    self.jumpBackPill.hidden = NO;
+    if (self.hostView) {
+        [self layoutJumpBackPillInBounds:self.hostView.bounds];
+        [self.hostView bringSubviewToFront:self.jumpBackPill];
+    }
+    [UIView animateWithDuration:0.16 animations:^{
+        self.jumpBackPill.alpha = 1.0;
+    }];
+}
+
+- (void)hideJumpBackPillAnimated:(BOOL)animated {
+    self.jumpBackPillVisible = NO;
+    self.jumpBackTargetPageIndex = -1;
+    self.jumpBackActionHandler = nil;
+    if (animated) {
+        [UIView animateWithDuration:0.16 animations:^{
+            self.jumpBackPill.alpha = 0.0;
+        } completion:^(BOOL finished) {
+            (void)finished;
+            if (!self.jumpBackPillVisible) {
+                self.jumpBackPill.hidden = YES;
+            }
+        }];
+    } else {
+        self.jumpBackPill.alpha = 0.0;
+        self.jumpBackPill.hidden = YES;
+    }
+}
+
+- (void)showSelectionBarAnchoredToRect:(CGRect)anchorRectInHostView
+                            showDefine:(BOOL)showDefine
+                     existingHighlight:(BOOL)isExistingHighlight
+                    selectedColorIndex:(NSInteger)selectedColorIndex {
+    self.selectionAnchorRect = anchorRectInHostView;
+    self.selectionShowDefine = showDefine;
+    self.selectionExistingHighlight = isExistingHighlight;
+    self.selectionActiveColorIndex = selectedColorIndex;
+    [self updateSelectionSwatchStylesForTheme:self.theme];
+
+    self.selectionBarVisible = YES;
+    self.selectionBar.hidden = NO;
+    if (self.hostView) {
+        [self layoutSelectionBarInBounds:self.hostView.bounds];
+        [self.hostView bringSubviewToFront:self.selectionBar];
+    }
+    [UIView animateWithDuration:0.14 animations:^{
+        self.selectionBar.alpha = 1.0;
+    }];
+}
+
+- (void)hideSelectionBarAnimated:(BOOL)animated {
+    self.selectionBarVisible = NO;
+    self.selectionActiveColorIndex = -1;
+    if (animated) {
+        [UIView animateWithDuration:0.14 animations:^{
+            self.selectionBar.alpha = 0.0;
+        } completion:^(BOOL finished) {
+            (void)finished;
+            if (!self.selectionBarVisible) {
+                self.selectionBar.hidden = YES;
+            }
+        }];
+    } else {
+        self.selectionBar.alpha = 0.0;
+        self.selectionBar.hidden = YES;
+    }
+}
+
+- (void)showRangeSelectionBannerWithMessage:(nullable NSString *)message {
+    self.rangeBannerLabel.text = (message.length > 0) ? message : @"Tap ending word";
+    self.rangeBannerVisible = YES;
+    self.rangeBanner.hidden = NO;
+    if (self.hostView) {
+        [self layoutRangeBannerInBounds:self.hostView.bounds];
+        [self.hostView bringSubviewToFront:self.rangeBanner];
+    }
+    [UIView animateWithDuration:0.14 animations:^{
+        self.rangeBanner.alpha = 1.0;
+    }];
+}
+
+- (void)hideRangeSelectionBannerAnimated:(BOOL)animated {
+    self.rangeBannerVisible = NO;
+    if (animated) {
+        [UIView animateWithDuration:0.14 animations:^{
+            self.rangeBanner.alpha = 0.0;
+        } completion:^(BOOL finished) {
+            (void)finished;
+            if (!self.rangeBannerVisible) {
+                self.rangeBanner.hidden = YES;
+            }
+        }];
+    } else {
+        self.rangeBanner.alpha = 0.0;
+        self.rangeBanner.hidden = YES;
+    }
+}
+
+- (void)handleJumpBackTapped {
+    void (^handler)(void) = self.jumpBackActionHandler;
+    [self hideJumpBackPillAnimated:YES];
+    if (handler) {
+        handler();
+    }
+    if ([self.delegate respondsToSelector:@selector(readerChromeDidTapJumpBack:)]) {
+        [self.delegate readerChromeDidTapJumpBack:self];
+    }
+}
+
+- (void)handleJumpBackDismissed {
+    [self hideJumpBackPillAnimated:YES];
+    if ([self.delegate respondsToSelector:@selector(readerChromeDidDismissJumpBack:)]) {
+        [self.delegate readerChromeDidDismissJumpBack:self];
+    }
+}
+
+- (void)handleSelectionActionButton:(UIButton *)sender {
+    K93SelectionAction action = (K93SelectionAction)sender.tag;
+    if ([self.delegate respondsToSelector:@selector(readerChrome:didSelectTextAction:)]) {
+        [self.delegate readerChrome:self didSelectTextAction:action];
+    }
+}
+
+- (void)handleRangeCancelTapped {
+    [self hideRangeSelectionBannerAnimated:YES];
+    if ([self.delegate respondsToSelector:@selector(readerChromeDidCancelRangeSelection:)]) {
+        [self.delegate readerChromeDidCancelRangeSelection:self];
+    }
+}
+
 + (UIAlertController *)goToPageAlertWithCurrentPage:(NSInteger)currentPage
                                          totalPages:(NSInteger)totalPages
                                           onConfirm:(void (^)(NSInteger pageIndex))onConfirm {
@@ -1299,6 +1761,18 @@ static UIImage *k93_iconSun(CGFloat size) {
 
 #pragma mark - Gestures
 
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch {
+    (void)gestureRecognizer;
+    UIView *v = touch.view;
+    while (v != nil && v != self.hostView) {
+        if ([v isKindOfClass:[UIControl class]]) {
+            return NO;
+        }
+        v = v.superview;
+    }
+    return YES;
+}
+
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer {
     if ([self.delegate respondsToSelector:@selector(readerChromeShouldHandleGestures:)]) {
         if (![self.delegate readerChromeShouldHandleGestures:self]) {
@@ -1310,6 +1784,20 @@ static UIImage *k93_iconSun(CGFloat size) {
     if (self.hudVisible) {
         if (CGRectContainsPoint(self.topBar.frame, pt) ||
             CGRectContainsPoint(self.bottomScrubBar.frame, pt)) {
+            return NO;
+        }
+    }
+    if (self.jumpBackPillVisible && CGRectContainsPoint(self.jumpBackPill.frame, pt)) {
+        return NO;
+    }
+    if (self.selectionBarVisible && CGRectContainsPoint(self.selectionBar.frame, pt)) {
+        return NO;
+    }
+    if (self.rangeBannerVisible && CGRectContainsPoint(self.rangeBanner.frame, pt)) {
+        return NO;
+    }
+    if (self.selectionBarVisible || self.rangeBannerVisible) {
+        if (gestureRecognizer != self.tapRecognizer) {
             return NO;
         }
     }

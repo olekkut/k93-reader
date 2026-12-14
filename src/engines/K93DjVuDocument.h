@@ -2,6 +2,7 @@
 #import <UIKit/UIKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import "K93BookModel.h"
+#import "K93ScanEnhancer.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -41,6 +42,12 @@ NS_ASSUME_NONNULL_BEGIN
  */
 - (CGRect)autoCropBoxForPage:(NSInteger)pageIndex mode:(K93PDFCropMode)cropMode;
 
+/* Resolves effective top-left DjVu crop rect for all modes including Manual & ManualOddEven. */
+- (CGRect)cropRectForPage:(NSInteger)pageIndex
+                     mode:(K93PDFCropMode)cropMode
+              oddNormCrop:(CGRect)oddNormCrop
+             evenNormCrop:(CGRect)evenNormCrop;
+
 /* Computes aspect-fitted 1x underlay target size for cropRect inside viewportSize. */
 + (CGSize)targetSizeForCropRect:(CGRect)cropRect
                      inViewport:(CGSize)viewportSize
@@ -66,10 +73,15 @@ NS_ASSUME_NONNULL_BEGIN
                                  targetSize:(CGSize)targetSize
                                       theme:(K93ThemeMode)theme;
 
+- (nullable UIImage *)renderUnderlayForPage:(NSInteger)pageIndex
+                                   cropRect:(CGRect)cropRect
+                                 targetSize:(CGSize)targetSize
+                              enhanceConfig:(K93ScanEnhanceConfig)enhanceConfig;
+
 /*
  * Direct on-demand tile renderer for CATiledLayer:
  * Renders normalizedTile (in [0..1] x [0..1] relative to cropRect, top-left origin)
- * at pixelSize directly via ddjvu_page_render() + theme LUT.
+ * at pixelSize directly via ddjvu_page_render() + Accelerate/vImage K93ScanEnhancer.
  * Caller owns returned CGImageRef and must call CGImageRelease().
  */
 - (nullable CGImageRef)createTileImageForPage:(NSInteger)pageIndex
@@ -85,6 +97,13 @@ NS_ASSUME_NONNULL_BEGIN
                                         theme:(K93ThemeMode)theme
                                   cancelCheck:(nullable BOOL (^)(void))cancelCheck CF_RETURNS_RETAINED;
 
+- (nullable CGImageRef)createTileImageForPage:(NSInteger)pageIndex
+                                     cropRect:(CGRect)cropRect
+                               normalizedTile:(CGRect)normalizedTile
+                                    pixelSize:(CGSize)pixelSize
+                                enhanceConfig:(K93ScanEnhanceConfig)enhanceConfig
+                                  cancelCheck:(nullable BOOL (^)(void))cancelCheck CF_RETURNS_RETAINED;
+
 /*
  * Asynchronously pre-heats (pageIndex + 1) and (pageIndex - 1) on a low-priority serial GCD queue:
  * - Computes Smart Auto-Crop rect and renders 1x underlay UIImage without disturbing _activePage.
@@ -96,6 +115,13 @@ NS_ASSUME_NONNULL_BEGIN
                        cropMode:(K93PDFCropMode)cropMode
                           theme:(K93ThemeMode)theme;
 
+- (void)preheatNeighborsForPage:(NSInteger)pageIndex
+                   viewportSize:(CGSize)viewportSize
+                       cropMode:(K93PDFCropMode)cropMode
+                    oddNormCrop:(CGRect)oddNormCrop
+                   evenNormCrop:(CGRect)evenNormCrop
+                  enhanceConfig:(K93ScanEnhanceConfig)enhanceConfig;
+
 /*
  * Synchronous lookup of a pre-heated 1x underlay + Auto-Crop rect (never blocks on decode queue).
  * Returns nil on cache miss; on hit, populates outCropRect (if non-NULL) and returns cached UIImage.
@@ -104,6 +130,12 @@ NS_ASSUME_NONNULL_BEGIN
                                   viewportSize:(CGSize)viewportSize
                                       cropMode:(K93PDFCropMode)cropMode
                                          theme:(K93ThemeMode)theme
+                                   outCropRect:(nullable CGRect *)outCropRect;
+
+- (nullable UIImage *)preheatedUnderlayForPage:(NSInteger)pageIndex
+                                  viewportSize:(CGSize)viewportSize
+                                      cropMode:(K93PDFCropMode)cropMode
+                                 enhanceConfig:(K93ScanEnhanceConfig)enhanceConfig
                                    outCropRect:(nullable CGRect *)outCropRect;
 
 /*
@@ -116,6 +148,13 @@ NS_ASSUME_NONNULL_BEGIN
                viewportSize:(CGSize)viewportSize
                    cropMode:(K93PDFCropMode)cropMode
                       theme:(K93ThemeMode)theme;
+
+- (void)seedPreheatUnderlay:(UIImage *)image
+                   cropRect:(CGRect)cropRect
+                    forPage:(NSInteger)pageIndex
+               viewportSize:(CGSize)viewportSize
+                   cropMode:(K93PDFCropMode)cropMode
+              enhanceConfig:(K93ScanEnhanceConfig)enhanceConfig;
 
 /* Cancels any pending/in-flight background pre-heat work via generation token bump. */
 - (void)cancelPendingPreheat;

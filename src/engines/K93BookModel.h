@@ -42,7 +42,35 @@ typedef NS_ENUM(NSInteger, K93PDFCropMode) {
     K93PDFCropModeFitWidth        = 1,
     K93PDFCropModeFitPage         = 2,
     K93PDFCropModeAutoCrop        = 3,
-    K93PDFCropModeAutoCropOddEven = 4
+    K93PDFCropModeAutoCropOddEven = 4,
+    K93PDFCropModeManual          = 5,
+    K93PDFCropModeManualOddEven   = 6
+};
+
+typedef NS_ENUM(NSInteger, K93ReadingStatus) {
+    K93ReadingStatusUnread   = 0,
+    K93ReadingStatusReading  = 1,
+    K93ReadingStatusFinished = 2
+};
+
+typedef NS_ENUM(NSInteger, K93MediaScope) {
+    K93MediaScopeAll       = 0,
+    K93MediaScopeBooks     = 1,
+    K93MediaScopeDocuments = 2,
+    K93MediaScopeComics    = 3,
+    K93MediaScopeAudio     = 4
+};
+
+typedef NS_ENUM(NSInteger, K93ArticleFlowMode) {
+    K93ArticleFlowModeOff       = 0,
+    K93ArticleFlowModeTwoColumn = 1,
+    K93ArticleFlowModeQuadrant  = 2
+};
+
+typedef NS_ENUM(NSInteger, K93InkBoldnessMode) {
+    K93InkBoldnessOff    = 0,
+    K93InkBoldnessLight  = 1,
+    K93InkBoldnessStrong = 2
 };
 
 typedef NS_ENUM(NSInteger, K93SortOrder) {
@@ -64,6 +92,9 @@ FOUNDATION_EXPORT NSString *K93BookFormatCategoryBadgeTitle(K93BookFormat format
 FOUNDATION_EXPORT NSString *K93BookFormatString(K93BookFormat format);
 FOUNDATION_EXPORT K93BookFormat K93BookFormatFromString(NSString *str);
 FOUNDATION_EXPORT BOOL K93BookFormatIsAudiobook(K93BookFormat format);
+FOUNDATION_EXPORT K93MediaScope K93MediaScopeForBookFormat(K93BookFormat format);
+FOUNDATION_EXPORT NSString *K93CropRectToString(CGRect rect);
+FOUNDATION_EXPORT CGRect K93CropRectFromString(NSString *str);
 FOUNDATION_EXPORT NSString *K93FormatDurationSeconds(double seconds);
 FOUNDATION_EXPORT NSString *K93FormatISODate(double epochSeconds);
 FOUNDATION_EXPORT NSString *K93FormatISOTimestamp(double epochSeconds);
@@ -92,7 +123,40 @@ FOUNDATION_EXPORT NSString *K93FormatISOTimestamp(double epochSeconds);
 @property (nonatomic, assign) double playbackRate;        /* Audiobook per-book playback rate (0.75..2.0, default 1.0) */
 @property (nonatomic, assign) double lastOpened;
 @property (nonatomic, assign) double addedAt;
+@property (nonatomic, copy) NSString *seriesName;             /* empty if standalone */
+@property (nonatomic, assign) double seriesIndex;             /* 0.0 if unset, else e.g. 1.0, 2.5 */
+@property (nonatomic, assign) K93ReadingStatus readingStatus; /* 0=unread, 1=reading, 2=finished */
+@property (nonatomic, copy) NSString *tags;                   /* comma-separated tags */
+@property (nonatomic, copy) NSString *folderRelPath;          /* relative subfolder path inside K93Reader/ */
 @property (nonatomic, assign, readonly) BOOL isAudiobook;
+@end
+
+@interface K93Collection : NSObject <NSCopying>
+@property (nonatomic, assign) int64_t collectionId;
+@property (nonatomic, copy) NSString *name;
+@property (nonatomic, assign) double createdAt;
+@property (nonatomic, assign) NSInteger bookCount;
+@end
+
+@interface K93CustomFontRecord : NSObject <NSCopying>
+@property (nonatomic, assign) int64_t fontId;
+@property (nonatomic, copy) NSString *familyName;
+@property (nonatomic, copy) NSString *styleName;
+@property (nonatomic, copy) NSString *postscriptName;
+@property (nonatomic, copy) NSString *filePath;
+@property (nonatomic, assign) int64_t fileSize;
+@property (nonatomic, assign) double addedAt;
+@end
+
+@interface K93LibraryFTSHit : NSObject <NSCopying>
+@property (nonatomic, copy) NSString *entityType; /* "book", "highlight", "note", "audio_note" */
+@property (nonatomic, assign) int64_t bookId;
+@property (nonatomic, copy) NSString *snippet;
+@end
+
+@interface K93ActiveBookFTSHit : NSObject <NSCopying>
+@property (nonatomic, assign) NSInteger chapterIndex;
+@property (nonatomic, copy) NSString *snippet;
 @end
 
 @interface K93Bookmark : NSObject <NSCopying>
@@ -169,6 +233,18 @@ typedef NS_ENUM(NSInteger, K93ExportableNoteKind) {
 @property (nonatomic, assign) BOOL twoPageSpread;
 @property (nonatomic, assign) BOOL showFooter;
 @property (nonatomic, assign) BOOL rememberPerBook;
+
+/* PDF / DjVu Study Settings (Schema v5) */
+@property (nonatomic, assign) NSInteger cropMode;             /* synchronized with pdfCropMode */
+@property (nonatomic, copy) NSString *oddCrop;                /* normalized "x,y,w,h" or empty */
+@property (nonatomic, copy) NSString *evenCrop;               /* normalized "x,y,w,h" or empty */
+@property (nonatomic, assign) CGRect oddCropRect;             /* parsed/serialized mirror of oddCrop */
+@property (nonatomic, assign) CGRect evenCropRect;            /* parsed/serialized mirror of evenCrop */
+@property (nonatomic, assign) K93ArticleFlowMode articleFlow; /* 0=Off, 1=TwoColumn, 2=Quadrant */
+@property (nonatomic, assign) BOOL zoomLock;                  /* lock horizontal swipe while zoomed */
+@property (nonatomic, assign) CGFloat scanContrast;           /* 1.0 .. 2.0 (default 1.0) */
+@property (nonatomic, assign) NSInteger scanWhiteClip;        /* 200 .. 255 (default 255 = off) */
+@property (nonatomic, assign) K93InkBoldnessMode inkBoldness; /* 0=Off, 1=Light, 2=Strong */
 
 + (instancetype)defaultSettingsForBookId:(int64_t)bookId;
 @end
@@ -276,6 +352,8 @@ typedef void (^K93DocumentBackgroundCompleteBlock)(BOOL (^shouldCancel)(void),
 @property (nonatomic, copy) NSString *title;
 @property (nonatomic, copy) NSString *author;
 @property (nonatomic, copy) NSString *language;
+@property (nonatomic, copy) NSString *seriesName;
+@property (nonatomic, assign) double seriesIndex;
 @property (nonatomic, copy) NSString *coverImageHref;
 @property (nonatomic, strong) NSData *coverImageData;
 @property (nonatomic, copy) NSArray<K93TextChapter *> *chapters;

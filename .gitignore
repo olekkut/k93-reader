@@ -1,0 +1,7 @@
+build/
+dist/
+*.o
+*.d
+*.deb
+.DS_Store
+__pycache__/

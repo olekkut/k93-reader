@@ -1,0 +1,201 @@
+#import <Foundation/Foundation.h>
+#import <CoreGraphics/CoreGraphics.h>
+
+typedef NS_ENUM(NSInteger, K93BookFormat) {
+    K93BookFormatUnknown = 0,
+    K93BookFormatEPUB    = 1,
+    K93BookFormatPDF     = 2,
+    K93BookFormatCBZ     = 3,
+    K93BookFormatMD      = 4,
+    K93BookFormatTXT     = 5,
+    K93BookFormatDjVu    = 6,
+    K93BookFormatFB2     = 7,
+    K93BookFormatMOBI    = 8,
+    K93BookFormatRTF     = 9,
+    K93BookFormatHTML    = 10,
+    K93BookFormatDOCX    = 11
+};
+
+typedef NS_ENUM(NSInteger, K93ThemeMode) {
+    K93ThemeModeDay   = 0,
+    K93ThemeModeSepia = 1,
+    K93ThemeModeEInk  = 2,
+    K93ThemeModeNight = 3
+};
+
+typedef NS_ENUM(NSInteger, K93ReadingDirection) {
+    K93ReadingDirectionLTR = 0,
+    K93ReadingDirectionRTL = 1
+};
+
+typedef NS_ENUM(NSInteger, K93PDFCropMode) {
+    K93PDFCropModeNone            = 0,
+    K93PDFCropModeFitWidth        = 1,
+    K93PDFCropModeFitPage         = 2,
+    K93PDFCropModeAutoCrop        = 3,
+    K93PDFCropModeAutoCropOddEven = 4
+};
+
+typedef NS_ENUM(NSInteger, K93SortOrder) {
+    K93SortOrderRecent = 0,
+    K93SortOrderTitle  = 1,
+    K93SortOrderAuthor = 2,
+    K93SortOrderFormat = 3
+};
+
+typedef NS_ENUM(NSInteger, K93TextAlignment) {
+    K93TextAlignmentLeft      = 0,
+    K93TextAlignmentJustified = 1
+};
+
+FOUNDATION_EXPORT K93BookFormat K93BookFormatFromPath(NSString *path);
+FOUNDATION_EXPORT NSString *K93BookFormatBadgeTitle(K93BookFormat format);
+FOUNDATION_EXPORT NSString *K93BookFormatString(K93BookFormat format);
+FOUNDATION_EXPORT K93BookFormat K93BookFormatFromString(NSString *str);
+
+#pragma mark - Library & Persistence Models
+
+@interface K93Book : NSObject <NSCopying>
+@property (nonatomic, assign) int64_t bookId;
+@property (nonatomic, copy) NSString *filePath;
+@property (nonatomic, copy) NSString *fileName;
+@property (nonatomic, copy) NSString *title;
+@property (nonatomic, copy) NSString *author;
+@property (nonatomic, copy) NSString *language;
+@property (nonatomic, assign) K93BookFormat format;
+@property (nonatomic, assign) int64_t fileSize;
+@property (nonatomic, assign) double fileMtime;
+@property (nonatomic, copy) NSString *partialMD5;
+@property (nonatomic, copy) NSString *coverCachePath;
+@property (nonatomic, assign) NSInteger totalPages;
+@property (nonatomic, assign) NSInteger currentPage;
+@property (nonatomic, assign) NSInteger currentChapter;
+@property (nonatomic, assign) NSInteger charOffset;
+@property (nonatomic, assign) double progress; /* 0.0 .. 1.0 */
+@property (nonatomic, assign) double lastOpened;
+@property (nonatomic, assign) double addedAt;
+@end
+
+@interface K93Bookmark : NSObject <NSCopying>
+@property (nonatomic, assign) int64_t bookmarkId;
+@property (nonatomic, assign) int64_t bookId;
+@property (nonatomic, assign) NSInteger pageIndex;
+@property (nonatomic, assign) NSInteger chapterIndex;
+@property (nonatomic, assign) NSInteger charOffset;
+@property (nonatomic, copy) NSString *label;
+@property (nonatomic, copy) NSString *excerpt;
+@property (nonatomic, assign) double createdAt;
+@end
+
+@interface K93Highlight : NSObject <NSCopying>
+@property (nonatomic, assign) int64_t highlightId;
+@property (nonatomic, assign) int64_t bookId;
+@property (nonatomic, assign) NSInteger chapterIndex;
+@property (nonatomic, assign) NSInteger charOffset;
+@property (nonatomic, assign) NSInteger charLength;
+@property (nonatomic, assign) NSInteger pageIndex;
+@property (nonatomic, copy) NSString *selectedText;
+@property (nonatomic, copy) NSString *note;
+@property (nonatomic, copy) NSString *colorHex; /* e.g. @"#FFE58F" */
+@property (nonatomic, assign) double createdAt;
+@end
+
+@interface K93BookSettings : NSObject <NSCopying>
+@property (nonatomic, assign) int64_t bookId;
+@property (nonatomic, assign) K93ThemeMode themeMode;
+@property (nonatomic, copy) NSString *fontFamily;
+@property (nonatomic, assign) CGFloat fontSize;         /* 12.0 .. 34.0 */
+@property (nonatomic, assign) CGFloat lineHeight;       /* 1.1 .. 1.8 */
+@property (nonatomic, assign) CGFloat marginHorizontal; /* points */
+@property (nonatomic, assign) CGFloat marginVertical;   /* points */
+@property (nonatomic, assign) K93TextAlignment textAlignment;
+@property (nonatomic, assign) K93PDFCropMode pdfCropMode;
+@property (nonatomic, assign) K93ReadingDirection readingDirection;
+@property (nonatomic, assign) BOOL twoPageSpread;
+@property (nonatomic, assign) BOOL showFooter;
+
++ (instancetype)defaultSettingsForBookId:(int64_t)bookId;
+@end
+
+@interface K93TOCItem : NSObject
+@property (nonatomic, copy) NSString *title;
+@property (nonatomic, copy) NSString *href;
+@property (nonatomic, assign) NSInteger chapterIndex;
+@property (nonatomic, assign) NSInteger pageIndex; /* 0-based for PDF, or -1 if chapter-based */
+@property (nonatomic, assign) NSInteger level;
+@property (nonatomic, copy) NSArray<K93TOCItem *> *children;
+@end
+
+@interface K93SearchResult : NSObject
+@property (nonatomic, assign) NSInteger chapterIndex;
+@property (nonatomic, assign) NSInteger pageIndex;
+@property (nonatomic, assign) NSInteger charOffset;
+@property (nonatomic, assign) NSInteger matchLength;
+@property (nonatomic, copy) NSString *snippet;
+@property (nonatomic, copy) NSString *chapterTitle;
+@end
+
+#pragma mark - Structured Reflowable Document Models (EPUB / MD / TXT)
+
+typedef NS_ENUM(NSInteger, K93TextBlockType) {
+    K93TextBlockParagraph = 0,
+    K93TextBlockHeading1,
+    K93TextBlockHeading2,
+    K93TextBlockHeading3,
+    K93TextBlockHeading4,
+    K93TextBlockHeading5,
+    K93TextBlockHeading6,
+    K93TextBlockBlockquote,
+    K93TextBlockListItem,
+    K93TextBlockCodeBlock,
+    K93TextBlockHorizontalRule,
+    K93TextBlockImage
+};
+
+typedef NS_OPTIONS(NSUInteger, K93InlineStyleMask) {
+    K93InlineStyleNone      = 0,
+    K93InlineStyleBold      = 1 << 0,
+    K93InlineStyleItalic    = 1 << 1,
+    K93InlineStyleCode      = 1 << 2,
+    K93InlineStyleUnderline = 1 << 3
+};
+
+@interface K93InlineSpan : NSObject
+@property (nonatomic, assign) NSRange range;
+@property (nonatomic, assign) K93InlineStyleMask style;
+@property (nonatomic, copy) NSString *linkHref;
+@end
+
+@interface K93TextBlock : NSObject
+@property (nonatomic, assign) K93TextBlockType type;
+@property (nonatomic, copy) NSString *text;
+@property (nonatomic, copy) NSArray<K93InlineSpan *> *spans;
+@property (nonatomic, copy) NSString *imageHref;
+@property (nonatomic, copy) NSString *imageAlt;
+@property (nonatomic, assign) NSInteger listOrdinal; /* 0 = unordered bullet, >0 = ordered index */
+@end
+
+@interface K93TextChapter : NSObject
+@property (nonatomic, assign) NSInteger index;
+@property (nonatomic, copy) NSString *title;
+@property (nonatomic, copy) NSString *href;
+@property (nonatomic, copy) NSArray<K93TextBlock *> *blocks;
+- (NSString *)plainText;
+@end
+
+typedef NSData *(^K93ResourceLoaderBlock)(NSString *href);
+
+@interface K93TextDocument : NSObject
+@property (nonatomic, copy) NSString *filePath;
+@property (nonatomic, copy) NSString *title;
+@property (nonatomic, copy) NSString *author;
+@property (nonatomic, copy) NSString *language;
+@property (nonatomic, copy) NSString *coverImageHref;
+@property (nonatomic, strong) NSData *coverImageData;
+@property (nonatomic, copy) NSArray<K93TextChapter *> *chapters;
+@property (nonatomic, copy) NSArray<K93TOCItem *> *tableOfContents;
+@property (nonatomic, copy) K93ResourceLoaderBlock resourceLoader;
+
+/* Lazily loads embedded resource bytes (e.g., EPUB inline images from ZIP). */
+- (NSData *)resourceDataForHref:(NSString *)href;
+@end

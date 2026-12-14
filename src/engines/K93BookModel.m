@@ -1,0 +1,266 @@
+#import "K93BookModel.h"
+
+K93BookFormat K93BookFormatFromPath(NSString *path) {
+    if (path.length == 0) {
+        return K93BookFormatUnknown;
+    }
+    NSString *lowerPath = path.lowercaseString;
+    if ([lowerPath hasSuffix:@".fb2.zip"]) {
+        return K93BookFormatFB2;
+    }
+    NSString *ext = path.pathExtension.lowercaseString;
+    if ([ext isEqualToString:@"epub"]) {
+        return K93BookFormatEPUB;
+    } else if ([ext isEqualToString:@"pdf"]) {
+        return K93BookFormatPDF;
+    } else if ([ext isEqualToString:@"cbz"]) {
+        return K93BookFormatCBZ;
+    } else if ([ext isEqualToString:@"md"] || [ext isEqualToString:@"markdown"]) {
+        return K93BookFormatMD;
+    } else if ([ext isEqualToString:@"txt"] || [ext isEqualToString:@"text"]) {
+        return K93BookFormatTXT;
+    } else if ([ext isEqualToString:@"djvu"] || [ext isEqualToString:@"djv"]) {
+        return K93BookFormatDjVu;
+    } else if ([ext isEqualToString:@"fb2"]) {
+        return K93BookFormatFB2;
+    } else if ([ext isEqualToString:@"mobi"] || [ext isEqualToString:@"prc"] || [ext isEqualToString:@"azw"]) {
+        return K93BookFormatMOBI;
+    } else if ([ext isEqualToString:@"rtf"]) {
+        return K93BookFormatRTF;
+    } else if ([ext isEqualToString:@"html"] || [ext isEqualToString:@"htm"]) {
+        return K93BookFormatHTML;
+    } else if ([ext isEqualToString:@"docx"]) {
+        return K93BookFormatDOCX;
+    }
+    return K93BookFormatUnknown;
+}
+
+NSString *K93BookFormatBadgeTitle(K93BookFormat format) {
+    switch (format) {
+        case K93BookFormatEPUB: return @"EPUB";
+        case K93BookFormatPDF:  return @"PDF";
+        case K93BookFormatCBZ:  return @"CBZ";
+        case K93BookFormatMD:   return @"MD";
+        case K93BookFormatTXT:  return @"TXT";
+        case K93BookFormatDjVu: return @"DJVU";
+        case K93BookFormatFB2:  return @"FB2";
+        case K93BookFormatMOBI: return @"MOBI";
+        case K93BookFormatRTF:  return @"RTF";
+        case K93BookFormatHTML: return @"HTML";
+        case K93BookFormatDOCX: return @"DOCX";
+        default:                return @"DOC";
+    }
+}
+
+NSString *K93BookFormatString(K93BookFormat format) {
+    return K93BookFormatBadgeTitle(format).lowercaseString;
+}
+
+K93BookFormat K93BookFormatFromString(NSString *str) {
+    NSString *lower = str.lowercaseString;
+    if ([lower isEqualToString:@"epub"]) return K93BookFormatEPUB;
+    if ([lower isEqualToString:@"pdf"])  return K93BookFormatPDF;
+    if ([lower isEqualToString:@"cbz"])  return K93BookFormatCBZ;
+    if ([lower isEqualToString:@"md"] || [lower isEqualToString:@"markdown"]) return K93BookFormatMD;
+    if ([lower isEqualToString:@"txt"] || [lower isEqualToString:@"text"]) return K93BookFormatTXT;
+    if ([lower isEqualToString:@"djvu"] || [lower isEqualToString:@"djv"]) return K93BookFormatDjVu;
+    if ([lower isEqualToString:@"fb2"] || [lower isEqualToString:@"fb2.zip"]) return K93BookFormatFB2;
+    if ([lower isEqualToString:@"mobi"] || [lower isEqualToString:@"prc"] || [lower isEqualToString:@"azw"]) return K93BookFormatMOBI;
+    if ([lower isEqualToString:@"rtf"])  return K93BookFormatRTF;
+    if ([lower isEqualToString:@"html"] || [lower isEqualToString:@"htm"]) return K93BookFormatHTML;
+    if ([lower isEqualToString:@"docx"]) return K93BookFormatDOCX;
+    return K93BookFormatUnknown;
+}
+
+@implementation K93Book
+
+- (id)copyWithZone:(NSZone *)zone {
+    K93Book *c = [[[self class] allocWithZone:zone] init];
+    c.bookId = self.bookId;
+    c.filePath = self.filePath;
+    c.fileName = self.fileName;
+    c.title = self.title;
+    c.author = self.author;
+    c.language = self.language;
+    c.format = self.format;
+    c.fileSize = self.fileSize;
+    c.fileMtime = self.fileMtime;
+    c.partialMD5 = self.partialMD5;
+    c.coverCachePath = self.coverCachePath;
+    c.totalPages = self.totalPages;
+    c.currentPage = self.currentPage;
+    c.currentChapter = self.currentChapter;
+    c.charOffset = self.charOffset;
+    c.progress = self.progress;
+    c.lastOpened = self.lastOpened;
+    c.addedAt = self.addedAt;
+    return c;
+}
+
+@end
+
+@implementation K93Bookmark
+
+- (id)copyWithZone:(NSZone *)zone {
+    K93Bookmark *c = [[[self class] allocWithZone:zone] init];
+    c.bookmarkId = self.bookmarkId;
+    c.bookId = self.bookId;
+    c.pageIndex = self.pageIndex;
+    c.chapterIndex = self.chapterIndex;
+    c.charOffset = self.charOffset;
+    c.label = self.label;
+    c.excerpt = self.excerpt;
+    c.createdAt = self.createdAt;
+    return c;
+}
+
+@end
+
+@implementation K93Highlight
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _colorHex = @"#FFE58F";
+    }
+    return self;
+}
+
+- (id)copyWithZone:(NSZone *)zone {
+    K93Highlight *c = [[[self class] allocWithZone:zone] init];
+    c.highlightId = self.highlightId;
+    c.bookId = self.bookId;
+    c.chapterIndex = self.chapterIndex;
+    c.charOffset = self.charOffset;
+    c.charLength = self.charLength;
+    c.pageIndex = self.pageIndex;
+    c.selectedText = self.selectedText;
+    c.note = self.note;
+    c.colorHex = self.colorHex;
+    c.createdAt = self.createdAt;
+    return c;
+}
+
+@end
+
+@implementation K93BookSettings
+
++ (instancetype)defaultSettingsForBookId:(int64_t)bookId {
+    K93BookSettings *s = [[K93BookSettings alloc] init];
+    s.bookId = bookId;
+    s.themeMode = K93ThemeModeDay;
+    s.fontFamily = @"Georgia";
+    s.fontSize = 19.0;
+    s.lineHeight = 1.45;
+    s.marginHorizontal = 44.0;
+    s.marginVertical = 36.0;
+    s.textAlignment = K93TextAlignmentJustified;
+    s.pdfCropMode = K93PDFCropModeAutoCrop;
+    s.readingDirection = K93ReadingDirectionLTR;
+    s.twoPageSpread = NO;
+    s.showFooter = YES;
+    return s;
+}
+
+- (id)copyWithZone:(NSZone *)zone {
+    K93BookSettings *c = [[[self class] allocWithZone:zone] init];
+    c.bookId = self.bookId;
+    c.themeMode = self.themeMode;
+    c.fontFamily = self.fontFamily;
+    c.fontSize = self.fontSize;
+    c.lineHeight = self.lineHeight;
+    c.marginHorizontal = self.marginHorizontal;
+    c.marginVertical = self.marginVertical;
+    c.textAlignment = self.textAlignment;
+    c.pdfCropMode = self.pdfCropMode;
+    c.readingDirection = self.readingDirection;
+    c.twoPageSpread = self.twoPageSpread;
+    c.showFooter = self.showFooter;
+    return c;
+}
+
+@end
+
+@implementation K93TOCItem
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _chapterIndex = -1;
+        _pageIndex = -1;
+        _level = 0;
+        _children = @[];
+    }
+    return self;
+}
+
+@end
+
+@implementation K93SearchResult
+@end
+
+@implementation K93InlineSpan
+@end
+
+@implementation K93TextBlock
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _text = @"";
+        _spans = @[];
+    }
+    return self;
+}
+
+@end
+
+@implementation K93TextChapter
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _title = @"";
+        _href = @"";
+        _blocks = @[];
+    }
+    return self;
+}
+
+- (NSString *)plainText {
+    NSMutableString *buf = [NSMutableString string];
+    for (K93TextBlock *block in self.blocks) {
+        if (block.text.length > 0) {
+            if (buf.length > 0) {
+                [buf appendString:@"\n\n"];
+            }
+            [buf appendString:block.text];
+        }
+    }
+    return buf;
+}
+
+@end
+
+@implementation K93TextDocument
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _title = @"";
+        _author = @"";
+        _language = @"";
+        _chapters = @[];
+        _tableOfContents = @[];
+    }
+    return self;
+}
+
+- (NSData *)resourceDataForHref:(NSString *)href {
+    if (href.length == 0 || self.resourceLoader == nil) {
+        return nil;
+    }
+    return self.resourceLoader(href);
+}
+
+@end

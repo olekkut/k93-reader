@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Host x86_64 Unit Test Suite for K93Reader v0.8.0 (Gate 2 Verification).
+Host x86_64 Unit Test Suite for K93Reader v0.9.0 (Gate 2 Verification).
 
 Compiles and runs all portable C modules under `-std=c99 -Wall -Wextra -Werror`
 (serialized with `flock /tmp/k93-reader-build.lock`), tests synthetic fixtures for
@@ -614,6 +614,42 @@ def verify_center_html_gate(repo_root: Path = REPO, tmp_dir: Path | None = None)
             shutil.rmtree(cleanup_dir, ignore_errors=True)
 
 
+def verify_zero_alert_ios8_api_gate(repo_root: Path = REPO) -> int:
+    forbidden_re = re.compile(r"\b(?:UIAlertController|kCGImageSourceSubsampleFactor)\b")
+    violations = []
+    files_scanned = 0
+    src_dir = repo_root / "src"
+    if src_dir.is_dir():
+        for path in sorted(src_dir.rglob("*")):
+            if not path.is_file() or path.suffix.lower() not in ANTI_SLOP_EXTS:
+                continue
+            files_scanned += 1
+            text = path.read_text(encoding="utf-8")
+            rel_path = path.relative_to(repo_root)
+            for lineno, line in enumerate(text.splitlines(), 1):
+                m = forbidden_re.search(line)
+                if m:
+                    violations.append(
+                        f"{rel_path}:{lineno}: forbidden iOS 8 / alert symbol {m.group(0)!r} in {line.strip()[:120]}"
+                    )
+
+    if violations:
+        print(
+            f"FAIL: Zero UIAlertController & iOS 8 API Gate found {len(violations)} occurrence(s) "
+            f"across {files_scanned} files in src/:",
+            file=sys.stderr,
+        )
+        for v in violations:
+            print(f"  {v}", file=sys.stderr)
+        sys.exit(1)
+
+    print(
+        f"PASS: Zero UIAlertController & iOS 8 API Gate (0 UIAlertController and "
+        f"0 kCGImageSourceSubsampleFactor uses across {files_scanned} files in src/)"
+    )
+    return files_scanned
+
+
 def discover_real_books() -> dict[str, list[Path]]:
     found: dict[str, list[Path]] = {
         "pdf": [], "djvu": [], "fb2": [], "epub": [],
@@ -648,7 +684,8 @@ def main():
         verify_static_font_gate(REPO)
         verify_privacy_gate(REPO)
         verify_center_html_gate(REPO)
-        print("=== ALL STATIC GATES PASSED (7/7) ===")
+        verify_zero_alert_ios8_api_gate(REPO)
+        print("=== ALL STATIC GATES PASSED (8/8) ===")
         return
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="k93-host-tests-"))
@@ -986,7 +1023,41 @@ def main():
         print(run_cmd([str(dcache_bin)]).stdout.strip())
         suites_passed += 1
 
-        # 12. Automated v0.8.0 Static Gates (7/7: Anti-Slop, Zero-Blur, Zero Drop Shadows, CATiledLayer, Static Fonts, Privacy, K93CenterHTML)
+        # 11k. K93WikDictIndex (452-pair HTML streaming parser, 27 ISO-639-1 EN+native, bin TTL, <= 16 KB RAM)
+        wd_bin = tmp_dir / "test_wikdict_index"
+        wd_tmp = tmp_dir / "wikdict"
+        wd_tmp.mkdir(parents=True, exist_ok=True)
+        compile_c(
+            wd_bin,
+            [REPO / "tests/test_wikdict_index.c", REPO / "src/net/K93WikDictIndex.c"],
+            [REPO / "src/net"],
+        )
+        print(run_cmd([str(wd_bin), str(wd_tmp)]).stdout.strip())
+        suites_passed += 1
+
+        # 11l. Specular Glass WCAG 2.1 AA/AAA Token Matrix (30/30 tokens across 5 IPS themes over canvas/#000000/#FFFFFF)
+        wcag_bin = tmp_dir / "test_glass_wcag_tokens"
+        compile_c(
+            wcag_bin,
+            [REPO / "tests/test_glass_wcag_tokens.c"],
+            [REPO / "src/ui"],
+            extra_libs=["-lm"],
+        )
+        print(run_cmd([str(wcag_bin)]).stdout.strip())
+        suites_passed += 1
+
+        # 11m. K93PageStageMath 3-Slot Invariant (200-page vertical scroll, backward jumps, Instant/Slide/Scroll/RTL switches)
+        stage_bin = tmp_dir / "test_page_stage_slots"
+        compile_c(
+            stage_bin,
+            [REPO / "tests/test_page_stage_slots.c", REPO / "src/ui/K93PageStageMath.c"],
+            [REPO / "src/ui"],
+            extra_libs=["-lm"],
+        )
+        print(run_cmd([str(stage_bin)]).stdout.strip())
+        suites_passed += 1
+
+        # 12. Automated v0.9.0 Static Gates (8/8: Anti-Slop, Zero-Blur, Zero Drop Shadows, CATiledLayer, Static Fonts, Privacy, K93CenterHTML, Zero UIAlertController/iOS 8 API)
         gates_passed = 0
 
         verify_anti_slop_gate(REPO)
@@ -1014,6 +1085,10 @@ def main():
         gates_passed += 1
 
         verify_center_html_gate(REPO, tmp_dir)
+        suites_passed += 1
+        gates_passed += 1
+
+        verify_zero_alert_ios8_api_gate(REPO)
         suites_passed += 1
         gates_passed += 1
 

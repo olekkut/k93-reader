@@ -70,11 +70,30 @@ FOUNDATION_EXPORT NSString *const K93DefaultLibraryDirectory;
 
 /* Non-blocking async cover fetch: serves NSCache hit immediately, else loads disk/extracts on background queue. */
 - (UIImage *)cachedCoverImageForBook:(K93Book *)book;
+- (UIImage *)cachedCoverImageForBook:(K93Book *)book
+                     backgroundColor:(UIColor *)bgColor
+                        cornerRadius:(CGFloat)cornerRadius;
 - (BOOL)isKnownCoverMissForBook:(K93Book *)book;
 
 - (void)coverImageForBook:(K93Book *)book
                targetSize:(CGSize)targetSize
                completion:(void (^)(UIImage *image))completion;
+
+- (void)coverImageForBook:(K93Book *)book
+               targetSize:(CGSize)targetSize
+          backgroundColor:(UIColor *)bgColor
+             cornerRadius:(CGFloat)cornerRadius
+               completion:(void (^)(UIImage *image))completion;
+
+/* Pre-clips any UIImage onto an opaque 1x BGRX buffer with rounded corners (zero per-cell FBO masks). */
++ (UIImage *)preclipImage:(UIImage *)image
+                   toSize:(CGSize)size
+          backgroundColor:(UIColor *)bgColor
+             cornerRadius:(CGFloat)cornerRadius;
+
+/* Trims cover NSCache cost limit (e.g. 1 MB while inside heavy document readers) or restores default 3 MB / 40 items. */
+- (void)trimMemoryCacheToBytes:(NSUInteger)maxBytes;
+- (void)restoreDefaultMemoryCacheLimit;
 
 /* Flushes in-memory cover NSCache on UIApplicationDidReceiveMemoryWarningNotification. */
 - (void)clearMemoryCache;

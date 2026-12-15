@@ -4,6 +4,7 @@
 #import "K93BookCoverGenerator.h"
 #import "K93AudioPlayerViewController.h"
 #import "K93ModalDismissHelper.h"
+#import "K93OverlayViewController.h"
 
 #import <math.h>
 
@@ -168,7 +169,7 @@ static int64_t k93_fileSizeBytes(NSString *path) {
         [self.contentView addSubview:_titleLabel];
 
         _formatPill = [[UILabel alloc] initWithFrame:CGRectZero];
-        _formatPill.font = [UIFont boldSystemFontOfSize:9.5];
+        _formatPill.font = [UIFont boldSystemFontOfSize:11.0];
         _formatPill.textColor = [UIColor whiteColor];
         _formatPill.textAlignment = NSTextAlignmentCenter;
         _formatPill.opaque = YES;
@@ -609,56 +610,53 @@ static int64_t k93_fileSizeBytes(NSString *path) {
     K93Book *book = row.book;
     UITableViewCell *cell = [tableView cellForRowAtIndexPath:indexPath];
 
-    NSString *msg = [NSString stringWithFormat:@"Format: %@  |  File: %@  |  Cache: %@",
+    NSString *msg = [NSString stringWithFormat:@"Format: %@ | File: %@ | Cache: %@",
                      row.formatBadge,
                      k93_storageFormatBytes(row.fileSize),
                      k93_storageFormatBytes(row.cacheSize)];
-    UIAlertController *sheet =
-        [UIAlertController alertControllerWithTitle:row.title
-                                            message:msg
-                                     preferredStyle:UIAlertControllerStyleActionSheet];
     __weak typeof(self) weakSelf = self;
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Clear Book Cache"
-                                              style:UIAlertActionStyleDefault
-                                            handler:^(UIAlertAction *a) {
-        (void)a;
+    K93MenuAction *clearAct = [K93MenuAction actionWithTitle:@"Clear Book Cache"
+                                                       style:K93MenuActionStyleDefault
+                                                     handler:^{
         [[K93LibraryManager sharedManager] clearCacheForBook:book];
         [weakSelf reloadStorageMetrics];
         if (weakSelf.onStorageChanged) weakSelf.onStorageChanged();
-    }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Reset Book Stats"
-                                              style:UIAlertActionStyleDefault
-                                            handler:^(UIAlertAction *a) {
-        (void)a;
+    }];
+    K93MenuAction *resetAct = [K93MenuAction actionWithTitle:@"Reset Book Stats"
+                                                       style:K93MenuActionStyleDefault
+                                                     handler:^{
         [[K93Database sharedDatabase] resetReadingStatsForBookId:book.bookId];
         if (weakSelf.onStorageChanged) weakSelf.onStorageChanged();
-    }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Delete Book"
-                                              style:UIAlertActionStyleDestructive
-                                            handler:^(UIAlertAction *a) {
-        (void)a;
+    }];
+    K93MenuAction *deleteAct = [K93MenuAction actionWithTitle:@"Delete Book"
+                                                        style:K93MenuActionStyleDestructive
+                                                      handler:^{
         [weakSelf confirmDeleteBook:book];
-    }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel"
-                                              style:UIAlertActionStyleCancel
-                                            handler:nil]];
-    sheet.popoverPresentationController.sourceView = cell ?: tableView;
-    sheet.popoverPresentationController.sourceRect = cell ? cell.bounds : CGRectMake(tableView.bounds.size.width * 0.5, 22.0, 1.0, 1.0);
-    [self presentViewController:sheet animated:YES completion:nil];
+    }];
+    K93MenuAction *cancelAct = [K93MenuAction cancelActionWithTitle:@"Cancel" handler:nil];
+    CGRect srcRect = cell ? cell.bounds : CGRectMake(tableView.bounds.size.width * 0.5, 22.0, 1.0, 1.0);
+    [K93ThemedMenuController presentMenuFrom:self
+                                       title:row.title
+                                     message:msg
+                                     actions:@[clearAct, resetAct, deleteAct, cancelAct]
+                                  sourceView:(cell ?: tableView)
+                                  sourceRect:srcRect
+                                       theme:self.theme];
 }
 
 - (void)confirmDeleteBook:(K93Book *)book {
     if (!book) return;
     NSString *title = book.title.length > 0 ? book.title : (book.fileName ?: @"Book");
-    UIAlertController *alert =
-        [UIAlertController alertControllerWithTitle:@"Delete Book?"
-                                            message:[NSString stringWithFormat:@"Permanently delete \"%@\" (%@) from this iPad?",
-                                                     title, k93_storageFormatBytes(book.fileSize)]
-                                     preferredStyle:UIAlertControllerStyleAlert];
     __weak typeof(self) weakSelf = self;
-    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"Delete" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
-        (void)a;
+    [K93ThemedAlertController presentConfirmFrom:self
+                                           title:@"Delete Book?"
+                                         message:[NSString stringWithFormat:@"Permanently delete \"%@\" (%@) from this iPad?",
+                                                  title, k93_storageFormatBytes(book.fileSize)]
+                                    confirmTitle:@"Delete"
+                                     destructive:YES
+                                     cancelTitle:@"Cancel"
+                                           theme:self.theme
+                                       onConfirm:^{
         K93AudiobookSession *session = [K93AudiobookSession sharedSession];
         if (session.hasActiveBook && [session.book.filePath isEqualToString:book.filePath]) {
             [session closeSession];
@@ -667,8 +665,7 @@ static int64_t k93_fileSizeBytes(NSString *path) {
         [[K93LibraryManager sharedManager] deleteBook:book error:&err];
         [weakSelf reloadStorageMetrics];
         if (weakSelf.onStorageChanged) weakSelf.onStorageChanged();
-    }]];
-    [self presentViewController:alert animated:YES completion:nil];
+    }];
 }
 
 @end

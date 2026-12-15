@@ -3,6 +3,7 @@
 #import "K93LibraryManager.h"
 #import "K93ModuleRegistry.h"
 #import "K93ModalDismissHelper.h"
+#import "K93OverlayViewController.h"
 
 static NSString *k93_wifi_formatBytes(uint64_t bytes) {
     if (bytes < 1024ULL) {
@@ -67,11 +68,10 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
         self.contentView.backgroundColor = [UIColor clearColor];
 
         _formatPill = [[UILabel alloc] initWithFrame:CGRectZero];
-        _formatPill.font = [UIFont boldSystemFontOfSize:10.0];
+        _formatPill.font = [UIFont boldSystemFontOfSize:11.0];
         _formatPill.textColor = [UIColor whiteColor];
         _formatPill.textAlignment = NSTextAlignmentCenter;
-        _formatPill.layer.cornerRadius = 4.0;
-        _formatPill.clipsToBounds = YES;
+        _formatPill.opaque = YES;
         [self.contentView addSubview:_formatPill];
 
         _nameLabel = [[UILabel alloc] initWithFrame:CGRectZero];
@@ -208,13 +208,40 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
     }
 }
 
+- (BOOL)isServerRunning {
+    return (self.wifiServer != nil && self.wifiServer.isRunning);
+}
+
+- (void)setBottomContentInset:(CGFloat)bottomContentInset {
+    if (fabs(_bottomContentInset - bottomContentInset) < 0.5) return;
+    _bottomContentInset = bottomContentInset;
+    if (self.isViewLoaded) {
+        [self.view setNeedsLayout];
+    }
+}
+
+- (void)toggleServerQuick {
+    if (self.isServerRunning) {
+        [self applyServerMode:K93ServerModeOff persist:YES];
+    } else {
+        K93ServerMode saved = [K93WiFiServer savedServerMode];
+        if (saved == K93ServerModeOff) {
+            saved = K93ServerModeFullControl;
+        }
+        [self applyServerMode:saved persist:YES];
+    }
+}
+
 - (void)viewDidLoad {
     [super viewDidLoad];
-
-    self.navigationItem.rightBarButtonItem =
-        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
-                                                      target:self
-                                                      action:@selector(closeTapped)];
+    if (self.embeddedInShell) {
+        self.automaticallyAdjustsScrollViewInsets = NO;
+    } else {
+        self.navigationItem.rightBarButtonItem =
+            [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
+                                                          target:self
+                                                          action:@selector(closeTapped)];
+    }
 
     [self buildSubviews];
     [self registerNotifications];
@@ -233,12 +260,16 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
 
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
-    [K93ModalDismissHelper attachTapOutsideToDismissForViewController:self];
+    if (!self.embeddedInShell) {
+        [K93ModalDismissHelper attachTapOutsideToDismissForViewController:self];
+    }
 }
 
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
-    [K93ModalDismissHelper detachTapOutsideToDismissForViewController:self];
+    if (!self.embeddedInShell) {
+        [K93ModalDismissHelper detachTapOutsideToDismissForViewController:self];
+    }
     self.isScreenVisible = NO;
     [UIApplication sharedApplication].idleTimerDisabled = NO;
 }
@@ -282,7 +313,7 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
 
     self.modeHeaderLabel = [[UILabel alloc] initWithFrame:CGRectZero];
     self.modeHeaderLabel.text = @"SERVER ACCESS MODE";
-    self.modeHeaderLabel.font = [UIFont boldSystemFontOfSize:10.5];
+    self.modeHeaderLabel.font = [UIFont boldSystemFontOfSize:11.0];
     [self.modeCard addSubview:self.modeHeaderLabel];
 
     self.modeSegment = [[UISegmentedControl alloc] initWithItems:@[@"Off", @"Read-Only", @"Simple", @"Full"]];
@@ -311,7 +342,7 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
 
     self.pinFieldCaption = [[UILabel alloc] initWithFrame:CGRectZero];
     self.pinFieldCaption.text = @"PIN CODE";
-    self.pinFieldCaption.font = [UIFont boldSystemFontOfSize:10.5];
+    self.pinFieldCaption.font = [UIFont boldSystemFontOfSize:11.0];
     [self.pinCard addSubview:self.pinFieldCaption];
 
     self.pinTextField = [[UITextField alloc] initWithFrame:CGRectZero];
@@ -369,7 +400,7 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
 
     self.urlCaptionLabel = [[UILabel alloc] initWithFrame:CGRectZero];
     self.urlCaptionLabel.text = @"OPEN IN ANY BROWSER ON YOUR WI-FI NETWORK";
-    self.urlCaptionLabel.font = [UIFont boldSystemFontOfSize:10.5];
+    self.urlCaptionLabel.font = [UIFont boldSystemFontOfSize:11.0];
     self.urlCaptionLabel.textAlignment = NSTextAlignmentCenter;
     [self.urlCard addSubview:self.urlCaptionLabel];
 
@@ -437,7 +468,7 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
 
     self.uploadsHeaderLabel = [[UILabel alloc] initWithFrame:CGRectZero];
     self.uploadsHeaderLabel.text = @"RECENT UPLOADS";
-    self.uploadsHeaderLabel.font = [UIFont boldSystemFontOfSize:10.5];
+    self.uploadsHeaderLabel.font = [UIFont boldSystemFontOfSize:11.0];
     [self.uploadsCard addSubview:self.uploadsHeaderLabel];
 
     self.uploadsTableView = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
@@ -463,9 +494,18 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
     CGFloat w = CGRectGetWidth(self.view.bounds);
     CGFloat h = CGRectGetHeight(self.view.bounds);
     self.scrollView.frame = CGRectMake(0.0, 0.0, w, h);
+    if (self.embeddedInShell) {
+        UIEdgeInsets inset = UIEdgeInsetsMake(84.0, 0.0, 24.0 + self.bottomContentInset, 0.0);
+        if (fabs(self.scrollView.contentInset.top - inset.top) > 0.5 ||
+            fabs(self.scrollView.contentInset.bottom - inset.bottom) > 0.5) {
+            self.scrollView.contentInset = inset;
+            self.scrollView.scrollIndicatorInsets = inset;
+        }
+    }
 
-    CGFloat pad = 16.0;
-    CGFloat contentW = MAX(240.0, w - pad * 2.0);
+    CGFloat maxColW = self.embeddedInShell ? 640.0 : (w - 32.0);
+    CGFloat contentW = floor(MIN(maxColW, MAX(240.0, w - 32.0)));
+    CGFloat pad = floor((w - contentW) * 0.5);
     CGFloat y = 14.0;
 
     /* Status badge */
@@ -580,6 +620,7 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
     self.pinTextField.backgroundColor = theme.libraryBackgroundColor;
     self.pinTextField.textColor = theme.textColor;
     self.pinTextField.layer.borderColor = theme.borderColor.CGColor;
+    self.pinTextField.keyboardAppearance = theme.isDark ? UIKeyboardAppearanceDark : UIKeyboardAppearanceDefault;
     self.pinRandomButton.backgroundColor = theme.libraryBackgroundColor;
     self.pinRandomButton.layer.borderColor = theme.borderColor.CGColor;
     [self.pinRandomButton setTitleColor:theme.accentColor forState:UIControlStateNormal];
@@ -595,7 +636,7 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
 
     if (!self.copiedFeedbackActive) {
         self.urlCopyButton.backgroundColor = theme.accentColor;
-        [self.urlCopyButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+        [self.urlCopyButton setTitleColor:theme.onAccentButtonColor forState:UIControlStateNormal];
     }
 
     self.countStatValue.textColor = theme.textColor;
@@ -732,14 +773,15 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
 }
 
 - (void)applyServerMode:(K93ServerMode)mode persist:(BOOL)persist {
+    K93Theme *theme = [K93Theme themeForMode:self.themeMode];
     if (mode != K93ServerModeOff &&
         ![[K93ModuleRegistry sharedRegistry] isModuleEnabled:K93ModuleIdControlCenter]) {
-        UIAlertController *alert =
-            [UIAlertController alertControllerWithTitle:@"Control Center Disabled"
-                                                message:@"Enable the Control Center module in Modules & Extensions to start the server."
-                                         preferredStyle:UIAlertControllerStyleAlert];
-        [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
-        [self presentViewController:alert animated:YES completion:nil];
+        [K93ThemedAlertController presentNoticeFrom:self
+                                              title:@"Control Center Disabled"
+                                            message:@"Enable the Control Center module in Modules & Extensions to start the server."
+                                            okTitle:@"OK"
+                                              theme:theme
+                                         completion:nil];
         [self refreshUIState];
         return;
     }
@@ -766,12 +808,12 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
     if (![self.wifiServer startWithMode:mode port:port loopbackOnly:NO error:&err]) {
         NSError *ephemErr = nil;
         if (mode == K93ServerModeOff || ![self.wifiServer startWithMode:mode port:0 loopbackOnly:NO error:&ephemErr]) {
-            UIAlertController *fail =
-                [UIAlertController alertControllerWithTitle:@"Control Center Error"
-                                                    message:err.localizedDescription ?: @"Unable to start local HTTP server."
-                                             preferredStyle:UIAlertControllerStyleAlert];
-            [fail addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
-            [self presentViewController:fail animated:YES completion:nil];
+            [K93ThemedAlertController presentNoticeFrom:self
+                                                  title:@"Control Center Error"
+                                                message:err.localizedDescription ?: @"Unable to start local HTTP server."
+                                                okTitle:@"OK"
+                                                  theme:theme
+                                             completion:nil];
         }
     }
 

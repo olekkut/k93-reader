@@ -1,8 +1,10 @@
 #import "K93StarDictManager.h"
 #import "K93StarDictCore.h"
 #import "../net/K93HTTPClient.h"
+#import "../net/K93WikDictIndex.h"
 #include "miniz.h"
 #include <stdlib.h>
+#include <time.h>
 
 NSString * const K93StarDictErrorDomain = @"org.olekkut.k93reader.stardict";
 NSString * const K93StarDictDidChangeNotification = @"K93StarDictDidChangeNotification";
@@ -55,7 +57,10 @@ static NSString * const K93DefaultStarDictDir = @"/var/mobile/Documents/K93Reade
 }
 @end
 
-@interface K93StarDictManager ()
+@interface K93StarDictManager () {
+    K93WikDictIndex _wikDictIndex;
+    BOOL _wikDictIndexLoaded;
+}
 @property (nonatomic, copy, readwrite) NSString *dictionariesDirectory;
 @property (nonatomic, strong) NSLock *lock;
 @property (nonatomic, strong) dispatch_queue_t indexQueue;
@@ -117,6 +122,8 @@ static NSString * const K93DefaultStarDictDir = @"/var/mobile/Documents/K93Reade
         _indexQueue = dispatch_queue_create("org.olekkut.k93reader.stardict.index", DISPATCH_QUEUE_SERIAL);
         _slots = [NSMutableArray array];
         _hasScanned = NO;
+        k93_wikdict_index_init(&_wikDictIndex);
+        _wikDictIndexLoaded = NO;
     }
     return self;
 }
@@ -327,17 +334,19 @@ static BOOL k93_stardict_basenameMatchesLanguage(NSString *basename, NSString *l
     NSString *l = lang.lowercaseString;
     if (lower.length == 0) return YES;
 
-    /* Detect explicit 2-letter language pair tags like "en-pl", "wikdict-en-ru", "ru_en" */
-    NSArray<NSString *> *knownLangs = @[@"en", @"pl", @"ru", @"de", @"fr", @"es", @"it", @"pt", @"uk", @"cs", @"ja", @"zh"];
+    /* Detect explicit 2-letter ISO-639-1 language pair tags like "en-pl", "wikdict-en-ru", "ru_en" */
     NSCharacterSet *sepSet = [NSCharacterSet characterSetWithCharactersInString:@"-_ ."];
     NSArray<NSString *> *tokens = [lower componentsSeparatedByCharactersInSet:sepSet];
     BOOL hasAnyLangToken = NO;
     BOOL matchedRequested = NO;
     for (NSString *tok in tokens) {
-        if (tok.length == 2 && [knownLangs containsObject:tok]) {
-            hasAnyLangToken = YES;
-            if ([tok isEqualToString:l]) {
-                matchedRequested = YES;
+        if (tok.length == 2) {
+            const char *utf8 = tok.UTF8String;
+            if (utf8 && (k93_wikdict_find_language(utf8) != NULL || [tok isEqualToString:@"uk"])) {
+                hasAnyLangToken = YES;
+                if ([tok isEqualToString:l]) {
+                    matchedRequested = YES;
+                }
             }
         }
     }
@@ -527,13 +536,293 @@ static BOOL k93_stardict_basenameMatchesLanguage(NSString *basename, NSString *l
 
 + (nullable NSString *)wikDictURLStringForPair:(NSString *)pair {
     NSString *clean = [pair stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].lowercaseString;
-    if (clean.length == 0) return nil;
-    for (NSDictionary<NSString *, id> *entry in [self wikDictCatalog]) {
-        if ([entry[@"pair"] isEqualToString:clean]) {
-            return entry[@"url"];
+    if (clean.length != 5) return nil;
+    unichar c0 = [clean characterAtIndex:0];
+    unichar c1 = [clean characterAtIndex:1];
+    unichar c2 = [clean characterAtIndex:2];
+    unichar c3 = [clean characterAtIndex:3];
+    unichar c4 = [clean characterAtIndex:4];
+    if (c2 != '-' ||
+        c0 < 'a' || c0 > 'z' || c1 < 'a' || c1 > 'z' ||
+        c3 < 'a' || c3 > 'z' || c4 < 'a' || c4 > 'z') {
+        return nil;
+    }
+    return [NSString stringWithFormat:@"%swikdict-%@.zip", K93_WIKDICT_INDEX_URL, clean];
+}
+
+#pragma mark - Live 452-Entry Streaming WikDict Autoindex
+
++ (NSString *)wikDictIndexCachePath {
+    NSArray<NSString *> *caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
+    NSString *cacheDir = caches.firstObject ?: NSTemporaryDirectory();
+    return [cacheDir stringByAppendingPathComponent:@"wikdict_index.bin"];
+}
+
+- (void)ensureWikDictDiskCacheLoadedLocked {
+    if (_wikDictIndexLoaded) return;
+    _wikDictIndexLoaded = YES;
+    NSString *path = [K93StarDictManager wikDictIndexCachePath];
+    K93WikDictIndex diskIdx;
+    int rc = k93_wikdict_cache_load(&diskIdx,
+                                    path.fileSystemRepresentation,
+                                    (int64_t)time(NULL),
+                                    K93_WIKDICT_CACHE_TTL_SECONDS);
+    if (rc == K93_WIKDICT_OK || rc == K93_WIKDICT_STALE) {
+        _wikDictIndex = diskIdx;
+    }
+}
+
+- (NSUInteger)cachedWikDictIndexCount {
+    [self.lock lock];
+    [self ensureWikDictDiskCacheLoadedLocked];
+    NSUInteger c = (NSUInteger)_wikDictIndex.count;
+    [self.lock unlock];
+    return c;
+}
+
+- (NSUInteger)wikDictIndexResidentBytes {
+    return sizeof(K93WikDictIndex);
+}
+
+- (NSArray<NSDictionary<NSString *, id> *> *)buildWikDictEntriesArrayForIndex:(const K93WikDictIndex *)index
+                                                                        query:(nullable NSString *)query
+                                                                    installed:(NSArray<K93StarDictInfo *> *)installed {
+    if (!index || index->count == 0) return @[];
+
+    uint16_t matched[K93_WIKDICT_MAX_ENTRIES];
+    const char *cQuery = (query.length > 0) ? query.UTF8String : "";
+    uint32_t matchCount = k93_wikdict_filter(index, cQuery, matched, K93_WIKDICT_MAX_ENTRIES);
+    if (matchCount > K93_WIKDICT_MAX_ENTRIES) matchCount = K93_WIKDICT_MAX_ENTRIES;
+
+    NSMutableArray<NSDictionary<NSString *, id> *> *out = [NSMutableArray arrayWithCapacity:matchCount];
+    char pairBuf[8];
+    char titleBuf[96];
+    char urlBuf[160];
+
+    for (uint32_t i = 0; i < matchCount; i++) {
+        uint16_t entryIdx = matched[i];
+        if (entryIdx >= index->count) continue;
+        const K93WikDictEntry *e = &index->entries[entryIdx];
+
+        k93_wikdict_format_pair(e, pairBuf, sizeof(pairBuf));
+        k93_wikdict_format_title(e, titleBuf, sizeof(titleBuf));
+        k93_wikdict_format_url(e, urlBuf, sizeof(urlBuf));
+
+        NSString *pair = [NSString stringWithUTF8String:pairBuf] ?: @"";
+        NSString *srcCode = [[NSString alloc] initWithBytes:e->src length:2 encoding:NSASCIIStringEncoding] ?: @"";
+        NSString *dstCode = [[NSString alloc] initWithBytes:e->dst length:2 encoding:NSASCIIStringEncoding] ?: @"";
+        NSString *title = [NSString stringWithUTF8String:titleBuf] ?: pair;
+        NSString *srcNat = [NSString stringWithUTF8String:k93_wikdict_lang_native(e->src)] ?: srcCode;
+        NSString *dstNat = [NSString stringWithUTF8String:k93_wikdict_lang_native(e->dst)] ?: dstCode;
+        NSString *nativeTitle = [NSString stringWithFormat:@"%@ -> %@", srcNat, dstNat];
+        NSString *dateStr = [NSString stringWithUTF8String:e->date] ?: @"";
+        NSString *sizeStr = [NSString stringWithUTF8String:e->size_str] ?: @"";
+        NSString *urlStr = [NSString stringWithUTF8String:urlBuf] ?: @"";
+        BOOL isInst = [self isWikDictPairInstalled:pair inList:installed];
+
+        [out addObject:@{
+            @"pair": pair,
+            @"src": srcCode,
+            @"dst": dstCode,
+            @"title": title,
+            @"nativeTitle": nativeTitle,
+            @"date": dateStr,
+            @"sizeStr": sizeStr,
+            @"sizeKB": @(e->size_kb),
+            @"url": urlStr,
+            @"installed": @(isInst)
+        }];
+    }
+    return out;
+}
+
+- (NSArray<NSDictionary<NSString *, id> *> *)cachedWikDictAllEntriesWithQuery:(nullable NSString *)query {
+    NSArray<K93StarDictInfo *> *installed = [self dictionaries];
+    K93WikDictIndex snap;
+    [self.lock lock];
+    [self ensureWikDictDiskCacheLoadedLocked];
+    snap = _wikDictIndex;
+    [self.lock unlock];
+    return [self buildWikDictEntriesArrayForIndex:&snap query:query installed:installed];
+}
+
+- (void)fetchWikDictIndexForceRefresh:(BOOL)forceRefresh
+                           completion:(void (^)(NSArray<NSDictionary<NSString *, id> *> *entries,
+                                              BOOL fromCache,
+                                              NSError * _Nullable error))completion {
+    int64_t nowTs = (int64_t)time(NULL);
+    NSString *cachePath = [K93StarDictManager wikDictIndexCachePath];
+
+    if (!forceRefresh) {
+        K93WikDictIndex cachedSnap;
+        BOOL isFresh = NO;
+        [self.lock lock];
+        [self ensureWikDictDiskCacheLoadedLocked];
+        if (k93_wikdict_is_cache_fresh(&_wikDictIndex, nowTs, K93_WIKDICT_CACHE_TTL_SECONDS)) {
+            cachedSnap = _wikDictIndex;
+            isFresh = YES;
+        }
+        [self.lock unlock];
+
+        if (isFresh) {
+            NSArray<K93StarDictInfo *> *installed = [self dictionaries];
+            NSArray<NSDictionary<NSString *, id> *> *arr =
+                [self buildWikDictEntriesArrayForIndex:&cachedSnap query:nil installed:installed];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (completion) completion(arr, YES, nil);
+            });
+            return;
         }
     }
-    return nil;
+
+    NSString *tmpName = [NSString stringWithFormat:@"k93-wikdict-index-%u.html", (unsigned int)arc4random()];
+    NSString *tmpHtmlPath = [NSTemporaryDirectory() stringByAppendingPathComponent:tmpName];
+    [[NSFileManager defaultManager] removeItemAtPath:tmpHtmlPath error:nil];
+
+    NSDictionary<NSString *, NSString *> *headers = @{
+        @"User-Agent": @"K93Reader/0.9.0 (iOS; StarDict)",
+        @"Accept": @"text/html, */*"
+    };
+
+    __weak typeof(self) weakSelf = self;
+    [[K93HTTPClient sharedClient] downloadURLString:@K93_WIKDICT_INDEX_URL
+                                         toFilePath:tmpHtmlPath
+                                            headers:headers
+                                           progress:nil
+                                         completion:^(BOOL success, NSInteger statusCode, NSError * _Nullable error) {
+        __strong typeof(weakSelf) s = weakSelf;
+        if (!s) {
+            [[NSFileManager defaultManager] removeItemAtPath:tmpHtmlPath error:nil];
+            return;
+        }
+        if (!success || error != nil || statusCode < 200 || statusCode >= 300) {
+            [[NSFileManager defaultManager] removeItemAtPath:tmpHtmlPath error:nil];
+            NSError *netErr = error ?: [NSError errorWithDomain:K93StarDictErrorDomain
+                                                           code:(statusCode > 0 ? statusCode : -30)
+                                                       userInfo:@{NSLocalizedDescriptionKey:
+                                                                      [NSString stringWithFormat:@"Failed to fetch WikDict index (HTTP %ld).", (long)statusCode]}];
+            /* Return stale cached entries if available so offline browsing still works */
+            NSArray<NSDictionary<NSString *, id> *> *fallback = [s cachedWikDictAllEntriesWithQuery:nil];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (completion) completion(fallback, (fallback.count > 0), netErr);
+            });
+            return;
+        }
+
+        dispatch_async(s.indexQueue, ^{
+            K93WikDictIndex parsed;
+            int count = k93_wikdict_parse_html_file(&parsed, tmpHtmlPath.fileSystemRepresentation);
+            [[NSFileManager defaultManager] removeItemAtPath:tmpHtmlPath error:nil];
+
+            if (count <= 0) {
+                NSError *parseErr = [NSError errorWithDomain:K93StarDictErrorDomain
+                                                        code:-31
+                                                    userInfo:@{NSLocalizedDescriptionKey: @"No WikDict archives found in directory index."}];
+                NSArray<NSDictionary<NSString *, id> *> *fallback = [s cachedWikDictAllEntriesWithQuery:nil];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (completion) completion(fallback, (fallback.count > 0), parseErr);
+                });
+                return;
+            }
+
+            parsed.fetched_at = (int64_t)time(NULL);
+            NSString *cacheDir = [cachePath stringByDeletingLastPathComponent];
+            [[NSFileManager defaultManager] createDirectoryAtPath:cacheDir
+                                      withIntermediateDirectories:YES
+                                                       attributes:nil
+                                                            error:nil];
+            k93_wikdict_cache_save(&parsed, cachePath.fileSystemRepresentation);
+
+            [s.lock lock];
+            s->_wikDictIndex = parsed;
+            s->_wikDictIndexLoaded = YES;
+            [s.lock unlock];
+
+            NSArray<K93StarDictInfo *> *installed = [s dictionaries];
+            NSArray<NSDictionary<NSString *, id> *> *arr =
+                [s buildWikDictEntriesArrayForIndex:&parsed query:nil installed:installed];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (completion) completion(arr, NO, nil);
+            });
+        });
+    }];
+}
+
+- (NSInteger)fetchWikDictIndexSyncWithError:(NSError * _Nullable * _Nullable)error {
+    __block NSInteger resultCount = -1;
+    __block NSError *resultErr = nil;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+
+    NSString *tmpName = [NSString stringWithFormat:@"k93-wikdict-sync-%u.html", (unsigned int)arc4random()];
+    NSString *tmpHtmlPath = [NSTemporaryDirectory() stringByAppendingPathComponent:tmpName];
+    [[NSFileManager defaultManager] removeItemAtPath:tmpHtmlPath error:nil];
+
+    NSDictionary<NSString *, NSString *> *headers = @{
+        @"User-Agent": @"K93Reader/0.9.0 (iOS; StarDict)",
+        @"Accept": @"text/html, */*"
+    };
+
+    [[K93HTTPClient sharedClient] downloadURLString:@K93_WIKDICT_INDEX_URL
+                                         toFilePath:tmpHtmlPath
+                                            headers:headers
+                                           progress:nil
+                                         completion:^(BOOL success, NSInteger statusCode, NSError * _Nullable dlErr) {
+        if (!success || dlErr != nil || statusCode < 200 || statusCode >= 300) {
+            [[NSFileManager defaultManager] removeItemAtPath:tmpHtmlPath error:nil];
+            resultErr = dlErr ?: [NSError errorWithDomain:K93StarDictErrorDomain
+                                                     code:(statusCode > 0 ? statusCode : -30)
+                                                 userInfo:@{NSLocalizedDescriptionKey:
+                                                                [NSString stringWithFormat:@"HTTP %ld", (long)statusCode]}];
+            dispatch_semaphore_signal(sem);
+            return;
+        }
+
+        K93WikDictIndex parsed;
+        int count = k93_wikdict_parse_html_file(&parsed, tmpHtmlPath.fileSystemRepresentation);
+        [[NSFileManager defaultManager] removeItemAtPath:tmpHtmlPath error:nil];
+        if (count > 0) {
+            parsed.fetched_at = (int64_t)time(NULL);
+            NSString *cachePath = [K93StarDictManager wikDictIndexCachePath];
+            [[NSFileManager defaultManager] createDirectoryAtPath:[cachePath stringByDeletingLastPathComponent]
+                                      withIntermediateDirectories:YES
+                                                       attributes:nil
+                                                            error:nil];
+            k93_wikdict_cache_save(&parsed, cachePath.fileSystemRepresentation);
+
+            [self.lock lock];
+            self->_wikDictIndex = parsed;
+            self->_wikDictIndexLoaded = YES;
+            [self.lock unlock];
+            resultCount = (NSInteger)count;
+        } else {
+            resultErr = [NSError errorWithDomain:K93StarDictErrorDomain
+                                            code:-31
+                                        userInfo:@{NSLocalizedDescriptionKey: @"Parsed 0 WikDict entries."}];
+        }
+        dispatch_semaphore_signal(sem);
+    }];
+
+    /* Pump main runloop safely if called on main thread (K93HTTPClient dispatches completion to main queue!) */
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:30.0];
+    while (dispatch_semaphore_wait(sem, DISPATCH_TIME_NOW) != 0) {
+        if ([[NSDate date] compare:deadline] == NSOrderedDescending) {
+            resultErr = [NSError errorWithDomain:K93StarDictErrorDomain
+                                            code:-32
+                                        userInfo:@{NSLocalizedDescriptionKey: @"WikDict index fetch timed out."}];
+            break;
+        }
+        if ([NSThread isMainThread]) {
+            [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
+                                     beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+        } else {
+            [NSThread sleepForTimeInterval:0.05];
+        }
+    }
+
+    if (error && resultErr) {
+        *error = resultErr;
+    }
+    return resultCount;
 }
 
 - (BOOL)isWikDictPairInstalled:(NSString *)pair inList:(NSArray<K93StarDictInfo *> *)installed {
@@ -609,7 +898,7 @@ static BOOL k93_stardict_basenameMatchesLanguage(NSString *basename, NSString *l
     [fm removeItemAtPath:tmpZipPath error:nil];
 
     NSDictionary<NSString *, NSString *> *headers = @{
-        @"User-Agent": @"K93Reader/0.8.0 (iOS; StarDict)",
+        @"User-Agent": @"K93Reader/0.9.0 (iOS; StarDict)",
         @"Accept": @"application/zip, application/octet-stream, */*"
     };
 

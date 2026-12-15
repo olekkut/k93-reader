@@ -2,6 +2,7 @@
 #import "K93ModulesViewController.h"
 #import "K93StorageInspectorViewController.h"
 #import "K93ModalDismissHelper.h"
+#import "K93OverlayViewController.h"
 #import "K93LibraryManager.h"
 #import "K93Database.h"
 #import "K93StarDictManager.h"
@@ -228,7 +229,7 @@ static NSString *k93_diagFormatReadingMinutes(double minutes, int64_t seconds) {
 - (void)buildHeaderView {
     NSString *version = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
     if (![version isKindOfClass:[NSString class]] || version.length == 0) {
-        version = @"0.8.0";
+        version = @"0.9.0";
     }
 
     UIView *header = [[UIView alloc] initWithFrame:CGRectMake(0.0, 0.0, 500.0, 96.0)];
@@ -256,7 +257,7 @@ static NSString *k93_diagFormatReadingMinutes(double minutes, int64_t seconds) {
     subLbl.autoresizingMask = UIViewAutoresizingFlexibleWidth;
     subLbl.font = [UIFont systemFontOfSize:13.0];
     subLbl.textColor = self.theme.secondaryTextColor;
-    subLbl.text = [NSString stringWithFormat:@"Native UIKit/CoreText - %@ %@ - Theme: %@",
+    subLbl.text = [NSString stringWithFormat:@"Native UIKit/CoreText | %@ %@ | Theme: %@",
                    dev.model ?: @"iPad", dev.systemVersion ?: @"8.4.1", self.theme.displayName ?: @"Day"];
     [header addSubview:subLbl];
 
@@ -313,19 +314,19 @@ static NSString *k93_diagFormatReadingMinutes(double minutes, int64_t seconds) {
 }
 
 - (void)confirmResetAllReadingStats {
-    UIAlertController *alert =
-        [UIAlertController alertControllerWithTitle:@"Reset All Reading Stats?"
-                                            message:@"Clear all recorded reading time, daily history, and streaks? Your books, progress, bookmarks, and highlights are kept."
-                                     preferredStyle:UIAlertControllerStyleAlert];
     __weak typeof(self) weakSelf = self;
-    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"Reset Stats" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
-        (void)a;
+    [K93ThemedAlertController presentConfirmFrom:self
+                                           title:@"Reset All Reading Stats?"
+                                         message:@"Clear all recorded reading time, daily history, and streaks? Your books, progress, bookmarks, and highlights are kept."
+                                    confirmTitle:@"Reset Stats"
+                                     destructive:YES
+                                     cancelTitle:@"Cancel"
+                                           theme:self.theme
+                                       onConfirm:^{
         [[K93Database sharedDatabase] resetAllReadingStats];
         weakSelf.statusBannerText = @"All reading statistics reset.";
         [weakSelf refreshMetrics];
-    }]];
-    [self presentViewController:alert animated:YES completion:nil];
+    }];
 }
 
 - (void)openStorageInspector {
@@ -352,34 +353,30 @@ static NSString *k93_diagFormatReadingMinutes(double minutes, int64_t seconds) {
                         urlString:(NSString *)urlString
                        sourceRect:(CGRect)sourceRect
                        sourceView:(UIView *)sourceView {
-    UIAlertController *sheet =
-        [UIAlertController alertControllerWithTitle:title
-                                            message:urlString
-                                     preferredStyle:UIAlertControllerStyleActionSheet];
     __weak typeof(self) weakSelf = self;
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Open in Safari"
-                                              style:UIAlertActionStyleDefault
-                                            handler:^(UIAlertAction *a) {
-        (void)a;
+    K93MenuAction *openAct = [K93MenuAction actionWithTitle:@"Open in Safari"
+                                                      style:K93MenuActionStyleDefault
+                                                    handler:^{
         NSURL *url = [NSURL URLWithString:urlString];
         if (url) {
             [[UIApplication sharedApplication] openURL:url];
         }
-    }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Copy URL"
-                                              style:UIAlertActionStyleDefault
-                                            handler:^(UIAlertAction *a) {
-        (void)a;
+    }];
+    K93MenuAction *copyAct = [K93MenuAction actionWithTitle:@"Copy URL"
+                                                      style:K93MenuActionStyleDefault
+                                                    handler:^{
         [UIPasteboard generalPasteboard].string = urlString;
         weakSelf.statusBannerText = [NSString stringWithFormat:@"Copied %@", urlString];
         [weakSelf.tableView reloadData];
-    }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel"
-                                              style:UIAlertActionStyleCancel
-                                            handler:nil]];
-    sheet.popoverPresentationController.sourceView = sourceView ?: self.tableView;
-    sheet.popoverPresentationController.sourceRect = sourceRect;
-    [self presentViewController:sheet animated:YES completion:nil];
+    }];
+    K93MenuAction *cancelAct = [K93MenuAction cancelActionWithTitle:@"Cancel" handler:nil];
+    [K93ThemedMenuController presentMenuFrom:self
+                                       title:title
+                                     message:urlString
+                                     actions:@[openAct, copyAct, cancelAct]
+                                  sourceView:(sourceView ?: self.tableView)
+                                  sourceRect:sourceRect
+                                       theme:self.theme];
 }
 
 #pragma mark - UITableViewDataSource

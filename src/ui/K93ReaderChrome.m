@@ -1,22 +1,33 @@
 #import "K93ReaderChrome.h"
+#import "K93GlassAssetFactory.h"
 #import <CoreText/CoreText.h>
 #import <math.h>
 
 NSString *const K93TapProfileDidChangeNotification = @"K93TapProfileDidChangeNotification";
 NSString *const K93RightEdgeGestureDidChangeNotification = @"K93RightEdgeGestureDidChangeNotification";
 
-static const CGFloat kK93TopBarHeight     = 68.0;
-static const CGFloat kK93ScrubBarHeight   = 112.0;
+static const CGFloat kK93TopButtonY       = 28.0;
+static const CGFloat kK93CornerButtonSize = 44.0;
 static const CGFloat kK93FooterHeight     = 24.0;
+static const CGFloat kK93ProgressPillH    = 40.0;
+static const CGFloat kK93ScrubberCardW    = 542.0;
+static const CGFloat kK93ScrubberCardH    = 56.0;
 static const CGFloat kK93LeftEdgeFraction = 0.16;
 
-static CGFloat k93_onePixel(void) {
-    CGFloat s = [UIScreen mainScreen].scale;
-    return (s > 1.0) ? (1.0 / s) : 1.0;
+static UIFont *k93_rcFontRegular(CGFloat size) {
+    return [UIFont fontWithName:@"HelveticaNeue" size:size] ?: [UIFont systemFontOfSize:size];
+}
+
+static UIFont *k93_rcFontMedium(CGFloat size) {
+    return [UIFont fontWithName:@"HelveticaNeue-Medium" size:size] ?: [UIFont boldSystemFontOfSize:size];
+}
+
+static UIFont *k93_rcFontBold(CGFloat size) {
+    return [UIFont fontWithName:@"HelveticaNeue-Bold" size:size] ?: [UIFont boldSystemFontOfSize:size];
 }
 
 static UIFont *k93_tabularSystemFont(CGFloat size) {
-    UIFont *base = [UIFont systemFontOfSize:size];
+    UIFont *base = k93_rcFontRegular(size);
     NSDictionary *feature = @{
         UIFontFeatureTypeIdentifierKey: @(kNumberSpacingType),
         UIFontFeatureSelectorIdentifierKey: @(kMonospacedNumbersSelector)
@@ -28,67 +39,51 @@ static UIFont *k93_tabularSystemFont(CGFloat size) {
     return tabular ?: base;
 }
 
-#pragma mark - Crisp CoreGraphics Vector Icons (iOS 8.0+)
+#pragma mark - Pass-Through Container (Floating HUD Never Blocks Page Taps)
 
-static UIImage *k93_iconBackChevron(void) {
-    CGSize sz = CGSizeMake(12.0, 20.0);
-    UIGraphicsBeginImageContextWithOptions(sz, NO, 0.0);
+@interface K93PassThroughView : UIView
+@end
+
+@implementation K93PassThroughView
+- (nullable UIView *)hitTest:(CGPoint)point withEvent:(nullable UIEvent *)event {
+    UIView *hit = [super hitTest:point withEvent:event];
+    return (hit == self) ? nil : hit;
+}
+@end
+
+#pragma mark - Crisp 1x CoreGraphics Vector Icons (20x20 inside 44x44)
+
+static UIImage *k93_iconCloseX(void) {
+    UIGraphicsBeginImageContextWithOptions(CGSizeMake(20.0, 20.0), NO, 1.0);
     CGContextRef ctx = UIGraphicsGetCurrentContext();
     CGContextSetStrokeColorWithColor(ctx, [UIColor blackColor].CGColor);
-    CGContextSetLineWidth(ctx, 2.0);
+    CGContextSetLineWidth(ctx, 1.9);
     CGContextSetLineCap(ctx, kCGLineCapRound);
-    CGContextSetLineJoin(ctx, kCGLineJoinRound);
-    CGContextMoveToPoint(ctx, 9.5, 2.5);
-    CGContextAddLineToPoint(ctx, 2.5, 10.0);
-    CGContextAddLineToPoint(ctx, 9.5, 17.5);
+    CGContextMoveToPoint(ctx, 4.5, 4.5);
+    CGContextAddLineToPoint(ctx, 15.5, 15.5);
+    CGContextMoveToPoint(ctx, 15.5, 4.5);
+    CGContextAddLineToPoint(ctx, 4.5, 15.5);
     CGContextStrokePath(ctx);
     UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
     UIGraphicsEndImageContext();
     return [img imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
 }
 
-static UIImage *k93_iconTOC(void) {
-    CGSize sz = CGSizeMake(22.0, 22.0);
-    UIGraphicsBeginImageContextWithOptions(sz, NO, 0.0);
+static UIImage *k93_iconMoreDots(void) {
+    UIGraphicsBeginImageContextWithOptions(CGSizeMake(20.0, 20.0), NO, 1.0);
     CGContextRef ctx = UIGraphicsGetCurrentContext();
     CGContextSetFillColorWithColor(ctx, [UIColor blackColor].CGColor);
-    CGContextSetStrokeColorWithColor(ctx, [UIColor blackColor].CGColor);
-    CGContextSetLineWidth(ctx, 1.8);
-    CGContextSetLineCap(ctx, kCGLineCapRound);
-
-    CGFloat ys[3] = {5.5, 11.0, 16.5};
+    CGFloat xs[3] = { 4.0, 10.0, 16.0 };
     for (int i = 0; i < 3; i++) {
-        CGContextFillEllipseInRect(ctx, CGRectMake(2.0, ys[i] - 1.3, 2.6, 2.6));
-        CGContextMoveToPoint(ctx, 7.5, ys[i]);
-        CGContextAddLineToPoint(ctx, 19.5, ys[i]);
-        CGContextStrokePath(ctx);
+        CGContextFillEllipseInRect(ctx, CGRectMake(xs[i] - 1.75, 10.0 - 1.75, 3.5, 3.5));
     }
     UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
     UIGraphicsEndImageContext();
     return [img imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
 }
 
-static UIImage *k93_iconSearch(void) {
-    CGSize sz = CGSizeMake(22.0, 22.0);
-    UIGraphicsBeginImageContextWithOptions(sz, NO, 0.0);
-    CGContextRef ctx = UIGraphicsGetCurrentContext();
-    CGContextSetStrokeColorWithColor(ctx, [UIColor blackColor].CGColor);
-    CGContextSetLineWidth(ctx, 1.8);
-    CGContextSetLineCap(ctx, kCGLineCapRound);
-
-    CGContextStrokeEllipseInRect(ctx, CGRectMake(3.0, 3.0, 12.0, 12.0));
-    CGContextMoveToPoint(ctx, 13.6, 13.6);
-    CGContextAddLineToPoint(ctx, 19.0, 19.0);
-    CGContextStrokePath(ctx);
-
-    UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
-    UIGraphicsEndImageContext();
-    return [img imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
-}
-
 static UIImage *k93_iconBookmark(BOOL filled) {
-    CGSize sz = CGSizeMake(20.0, 22.0);
-    UIGraphicsBeginImageContextWithOptions(sz, NO, 0.0);
+    UIGraphicsBeginImageContextWithOptions(CGSizeMake(20.0, 20.0), NO, 1.0);
     CGContextRef ctx = UIGraphicsGetCurrentContext();
     CGContextSetFillColorWithColor(ctx, [UIColor blackColor].CGColor);
     CGContextSetStrokeColorWithColor(ctx, [UIColor blackColor].CGColor);
@@ -96,11 +91,11 @@ static UIImage *k93_iconBookmark(BOOL filled) {
     CGContextSetLineJoin(ctx, kCGLineJoinRound);
 
     CGMutablePathRef path = CGPathCreateMutable();
-    CGPathMoveToPoint(path, NULL, 4.5, 3.0);
-    CGPathAddLineToPoint(path, NULL, 15.5, 3.0);
-    CGPathAddLineToPoint(path, NULL, 15.5, 19.0);
-    CGPathAddLineToPoint(path, NULL, 10.0, 14.5);
-    CGPathAddLineToPoint(path, NULL, 4.5, 19.0);
+    CGPathMoveToPoint(path, NULL, 5.0, 2.5);
+    CGPathAddLineToPoint(path, NULL, 15.0, 2.5);
+    CGPathAddLineToPoint(path, NULL, 15.0, 17.5);
+    CGPathAddLineToPoint(path, NULL, 10.0, 13.5);
+    CGPathAddLineToPoint(path, NULL, 5.0, 17.5);
     CGPathCloseSubpath(path);
 
     CGContextAddPath(ctx, path);
@@ -116,25 +111,24 @@ static UIImage *k93_iconBookmark(BOOL filled) {
     return [img imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
 }
 
-static UIImage *k93_iconHighlight(void) {
-    CGSize sz = CGSizeMake(22.0, 22.0);
-    UIGraphicsBeginImageContextWithOptions(sz, NO, 0.0);
+static UIImage *k93_iconJumpBackArrow(void) {
+    UIGraphicsBeginImageContextWithOptions(CGSizeMake(20.0, 20.0), NO, 1.0);
     CGContextRef ctx = UIGraphicsGetCurrentContext();
     CGContextSetStrokeColorWithColor(ctx, [UIColor blackColor].CGColor);
-    CGContextSetLineWidth(ctx, 1.6);
+    CGContextSetLineWidth(ctx, 1.8);
     CGContextSetLineCap(ctx, kCGLineCapRound);
     CGContextSetLineJoin(ctx, kCGLineJoinRound);
 
-    CGContextMoveToPoint(ctx, 13.5, 3.5);
-    CGContextAddLineToPoint(ctx, 18.0, 8.0);
-    CGContextAddLineToPoint(ctx, 8.5, 17.5);
-    CGContextAddLineToPoint(ctx, 4.0, 17.5);
-    CGContextAddLineToPoint(ctx, 4.0, 13.0);
-    CGContextClosePath(ctx);
+    /* Curved U-turn return arrow */
+    CGContextMoveToPoint(ctx, 8.0, 5.0);
+    CGContextAddLineToPoint(ctx, 4.0, 8.5);
+    CGContextAddLineToPoint(ctx, 8.0, 12.0);
     CGContextStrokePath(ctx);
 
-    CGContextMoveToPoint(ctx, 3.5, 19.8);
-    CGContextAddLineToPoint(ctx, 18.5, 19.8);
+    CGContextMoveToPoint(ctx, 4.5, 8.5);
+    CGContextAddLineToPoint(ctx, 12.0, 8.5);
+    CGContextAddArc(ctx, 12.0, 12.0, 3.5, (CGFloat)(-M_PI * 0.5), (CGFloat)(M_PI * 0.5), 0);
+    CGContextAddLineToPoint(ctx, 7.0, 15.5);
     CGContextStrokePath(ctx);
 
     UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
@@ -142,66 +136,19 @@ static UIImage *k93_iconHighlight(void) {
     return [img imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
 }
 
-static UIImage *k93_iconDictionary(void) {
-    CGSize sz = CGSizeMake(22.0, 22.0);
-    UIGraphicsBeginImageContextWithOptions(sz, NO, 0.0);
+static UIImage *k93_iconHeadphones(void) {
+    UIGraphicsBeginImageContextWithOptions(CGSizeMake(20.0, 20.0), NO, 1.0);
     CGContextRef ctx = UIGraphicsGetCurrentContext();
     CGContextSetStrokeColorWithColor(ctx, [UIColor blackColor].CGColor);
-    CGContextSetLineWidth(ctx, 1.6);
-    CGContextSetLineCap(ctx, kCGLineCapRound);
-    CGContextSetLineJoin(ctx, kCGLineJoinRound);
-
-    CGContextMoveToPoint(ctx, 11.0, 6.0);
-    CGContextAddLineToPoint(ctx, 3.0, 4.5);
-    CGContextAddLineToPoint(ctx, 3.0, 16.5);
-    CGContextAddLineToPoint(ctx, 11.0, 18.0);
-    CGContextAddLineToPoint(ctx, 19.0, 16.5);
-    CGContextAddLineToPoint(ctx, 19.0, 4.5);
-    CGContextAddLineToPoint(ctx, 11.0, 6.0);
-    CGContextStrokePath(ctx);
-
-    CGContextMoveToPoint(ctx, 11.0, 6.0);
-    CGContextAddLineToPoint(ctx, 11.0, 18.0);
-    CGContextStrokePath(ctx);
-
-    CGContextSetLineWidth(ctx, 1.2);
-    CGContextMoveToPoint(ctx, 5.2, 8.8);
-    CGContextAddLineToPoint(ctx, 8.8, 9.4);
-    CGContextMoveToPoint(ctx, 5.2, 12.2);
-    CGContextAddLineToPoint(ctx, 8.8, 12.8);
-    CGContextMoveToPoint(ctx, 13.2, 9.4);
-    CGContextAddLineToPoint(ctx, 16.8, 8.8);
-    CGContextMoveToPoint(ctx, 13.2, 12.8);
-    CGContextAddLineToPoint(ctx, 16.8, 12.2);
-    CGContextStrokePath(ctx);
-
-    UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
-    UIGraphicsEndImageContext();
-    return [img imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
-}
-
-static UIImage *k93_iconSync(void) {
-    CGSize sz = CGSizeMake(22.0, 22.0);
-    UIGraphicsBeginImageContextWithOptions(sz, NO, 0.0);
-    CGContextRef ctx = UIGraphicsGetCurrentContext();
-    CGContextSetStrokeColorWithColor(ctx, [UIColor blackColor].CGColor);
+    CGContextSetFillColorWithColor(ctx, [UIColor blackColor].CGColor);
     CGContextSetLineWidth(ctx, 1.7);
     CGContextSetLineCap(ctx, kCGLineCapRound);
-    CGContextSetLineJoin(ctx, kCGLineJoinRound);
 
-    CGContextAddArc(ctx, 11.0, 11.0, 6.5, (CGFloat)(-M_PI * 0.85), (CGFloat)(-M_PI * 0.10), 0);
-    CGContextStrokePath(ctx);
-    CGContextMoveToPoint(ctx, 15.0, 6.2);
-    CGContextAddLineToPoint(ctx, 17.5, 8.8);
-    CGContextAddLineToPoint(ctx, 18.8, 5.4);
+    CGContextAddArc(ctx, 10.0, 10.5, 6.5, (CGFloat)M_PI, 0.0, 0);
     CGContextStrokePath(ctx);
 
-    CGContextAddArc(ctx, 11.0, 11.0, 6.5, (CGFloat)(M_PI * 0.15), (CGFloat)(M_PI * 0.90), 0);
-    CGContextStrokePath(ctx);
-    CGContextMoveToPoint(ctx, 7.0, 15.8);
-    CGContextAddLineToPoint(ctx, 4.5, 13.2);
-    CGContextAddLineToPoint(ctx, 3.2, 16.6);
-    CGContextStrokePath(ctx);
+    CGContextFillRect(ctx, CGRectMake(3.0, 10.5, 3.0, 6.0));
+    CGContextFillRect(ctx, CGRectMake(14.0, 10.5, 3.0, 6.0));
 
     UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
     UIGraphicsEndImageContext();
@@ -209,26 +156,24 @@ static UIImage *k93_iconSync(void) {
 }
 
 static UIImage *k93_iconSun(CGFloat size) {
-    CGSize sz = CGSizeMake(size, size);
-    UIGraphicsBeginImageContextWithOptions(sz, NO, 0.0);
+    CGFloat s = floor(size);
+    UIGraphicsBeginImageContextWithOptions(CGSizeMake(s, s), NO, 1.0);
     CGContextRef ctx = UIGraphicsGetCurrentContext();
     CGContextSetFillColorWithColor(ctx, [UIColor whiteColor].CGColor);
     CGContextSetStrokeColorWithColor(ctx, [UIColor whiteColor].CGColor);
     CGContextSetLineWidth(ctx, 1.7);
     CGContextSetLineCap(ctx, kCGLineCapRound);
 
-    CGFloat c = size * 0.5;
-    CGFloat r = size * 0.20;
+    CGFloat c = s * 0.5;
+    CGFloat r = s * 0.20;
     CGContextFillEllipseInRect(ctx, CGRectMake(c - r, c - r, r * 2.0, r * 2.0));
 
-    CGFloat innerR = size * 0.30;
-    CGFloat outerR = size * 0.43;
+    CGFloat innerR = s * 0.30;
+    CGFloat outerR = s * 0.43;
     for (int i = 0; i < 8; i++) {
         CGFloat angle = (CGFloat)i * (CGFloat)(M_PI / 4.0);
-        CGFloat dx = cos(angle);
-        CGFloat dy = sin(angle);
-        CGContextMoveToPoint(ctx, c + dx * innerR, c + dy * innerR);
-        CGContextAddLineToPoint(ctx, c + dx * outerR, c + dy * outerR);
+        CGContextMoveToPoint(ctx, c + cos(angle) * innerR, c + sin(angle) * innerR);
+        CGContextAddLineToPoint(ctx, c + cos(angle) * outerR, c + sin(angle) * outerR);
     }
     CGContextStrokePath(ctx);
 
@@ -237,7 +182,7 @@ static UIImage *k93_iconSun(CGFloat size) {
     return [img imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
 }
 
-#pragma mark - 2px Progress Track with 4px Level-1 Chapter Ticks (1x Pixel-Snapped)
+#pragma mark - 2px Progress Track with 4px Level-1 Chapter Ticks
 
 @interface K93ChapterTickProgressView : UIView
 @property (nonatomic, assign) CGFloat progressFraction;
@@ -284,18 +229,15 @@ static UIImage *k93_iconSun(CGFloat size) {
     CGFloat h = CGRectGetHeight(self.bounds);
     if (w <= 1.0 || h < 4.0) return;
 
-    CGFloat px = k93_onePixel();
-    CGFloat trackH = 2.0 * px;
-    CGFloat tickH = 4.0 * px;
+    CGFloat trackH = 2.0;
+    CGFloat tickH = 4.0;
     CGFloat trackY = floor((h - trackH) * 0.5);
-    CGFloat tickY = trackY - px;
+    CGFloat tickY = trackY - 1.0;
 
-    /* 1. Unfilled 2px progress track */
     UIColor *trackCol = self.trackColor ?: [UIColor lightGrayColor];
     CGContextSetFillColorWithColor(ctx, trackCol.CGColor);
     CGContextFillRect(ctx, CGRectMake(0.0, trackY, w, trackH));
 
-    /* 2. Filled progress bar */
     CGFloat filledW = round(w * self.progressFraction);
     if (filledW > 0.0) {
         UIColor *fillCol = self.fillColor ?: [UIColor darkGrayColor];
@@ -303,23 +245,18 @@ static UIImage *k93_iconSun(CGFloat size) {
         CGContextFillRect(ctx, CGRectMake(0.0, trackY, filledW, trackH));
     }
 
-    /* 3. Level-1 TOC chapter ticks (4px height spanning 1px above/below 2px bar) */
     UIColor *passedCol = self.passedTickColor ?: [UIColor whiteColor];
     UIColor *unpassedCol = self.unpassedTickColor ?: [UIColor grayColor];
 
     for (NSNumber *num in self.chapterTickPositions) {
         double frac = [num doubleValue];
-        if (frac <= 0.0005 || frac >= 0.9995) {
-            continue;
-        }
+        if (frac <= 0.0005 || frac >= 0.9995) continue;
         CGFloat tickX = floor((CGFloat)frac * w);
-        if (tickX < px) tickX = px;
-        if (tickX > w - 2.0 * px) tickX = w - 2.0 * px;
-
-        /* Invert passed ticks (tick_x < filled) to canvas color */
+        if (tickX < 1.0) tickX = 1.0;
+        if (tickX > w - 2.0) tickX = w - 2.0;
         BOOL passed = (tickX < filledW);
         CGContextSetFillColorWithColor(ctx, (passed ? passedCol : unpassedCol).CGColor);
-        CGContextFillRect(ctx, CGRectMake(tickX, tickY, px, tickH));
+        CGContextFillRect(ctx, CGRectMake(tickX, tickY, 1.0, tickH));
     }
 }
 
@@ -343,7 +280,7 @@ static UIImage *k93_iconSun(CGFloat size) {
     if (self) {
         self.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.92];
         self.layer.cornerRadius = 22.0;
-        self.layer.borderWidth = k93_onePixel();
+        self.layer.borderWidth = 1.0;
         self.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.16].CGColor;
         self.clipsToBounds = YES;
         self.userInteractionEnabled = NO;
@@ -377,14 +314,14 @@ static UIImage *k93_iconSun(CGFloat size) {
     [super layoutSubviews];
     CGFloat w = CGRectGetWidth(self.bounds);
     CGFloat h = CGRectGetHeight(self.bounds);
-    self.sunIconView.frame = CGRectMake(14.0, (h - 22.0) * 0.5, 22.0, 22.0);
+    self.sunIconView.frame = CGRectMake(14.0, floor((h - 22.0) * 0.5), 22.0, 22.0);
     CGFloat lblW = 42.0;
     self.percentLabel.frame = CGRectMake(w - lblW - 14.0, 0.0, lblW, h);
     CGFloat trackX = CGRectGetMaxX(self.sunIconView.frame) + 10.0;
     CGFloat trackW = MAX(40.0, CGRectGetMinX(self.percentLabel.frame) - trackX - 10.0);
-    self.trackView.frame = CGRectMake(trackX, (h - 6.0) * 0.5, trackW, 6.0);
+    self.trackView.frame = CGRectMake(trackX, floor((h - 6.0) * 0.5), trackW, 6.0);
     CGFloat clamped = MAX(0.0, MIN(1.0, self.value));
-    self.fillView.frame = CGRectMake(0.0, 0.0, trackW * clamped, 6.0);
+    self.fillView.frame = CGRectMake(0.0, 0.0, floor(trackW * clamped), 6.0);
 }
 
 - (void)updateBrightness:(CGFloat)brightness {
@@ -400,32 +337,38 @@ static UIImage *k93_iconSun(CGFloat size) {
 @interface K93ReaderChrome ()
 @property (nonatomic, weak) UIView *hostView;
 @property (nonatomic, assign, readwrite, getter=isHUDVisible) BOOL hudVisible;
+@property (nonatomic, assign, readwrite, getter=isScrubberExpanded) BOOL scrubberExpanded;
 
+/* Transparent floating HUD containers */
 @property (nonatomic, strong, readwrite) UIView *topBar;
-@property (nonatomic, strong) UIView *topBorder;
-@property (nonatomic, strong) UIButton *backButton;
-@property (nonatomic, strong) UILabel *titleLabel;
-@property (nonatomic, strong) UILabel *subtitleLabel;
-@property (nonatomic, strong) UIButton *highlightButton;
-@property (nonatomic, strong) UIButton *searchButton;
-@property (nonatomic, strong, readwrite, nullable) UIButton *dictionaryButton;
-@property (nonatomic, strong) UIButton *bookmarkButton;
-@property (nonatomic, strong) UIButton *tocButton;
-@property (nonatomic, strong, readwrite, nullable) UIButton *syncButton;
+@property (nonatomic, strong) UIButton *closeButton;
+@property (nonatomic, strong) UIButton *jumpBackCircleButton;
 @property (nonatomic, strong, readwrite, nullable) UIButton *audioButton;
-@property (nonatomic, strong, readwrite, nullable) UIButton *settingsButton;
+@property (nonatomic, strong) UIButton *bookmarkButton;
+@property (nonatomic, strong, readwrite, nullable) UIButton *moreButton;
+@property (nonatomic, strong, readwrite, nullable) UIButton *syncButton;
+@property (nonatomic, strong, readwrite, nullable) UIButton *dictionaryButton;
 
 @property (nonatomic, strong, readwrite) UIView *bottomScrubBar;
-@property (nonatomic, strong) UIView *scrubBorder;
+@property (nonatomic, strong, readwrite, nullable) UIButton *settingsButton;
+
+/* Floating Progress Pill (40px) <-> Expanding Chapter Scrubber (542x56px) */
+@property (nonatomic, strong) UIButton *progressPillButton;
+@property (nonatomic, strong) UIView *scrubberCard;
+@property (nonatomic, strong) UIImageView *scrubberCardBg;
+@property (nonatomic, strong) UIButton *prevChapterButton;
+@property (nonatomic, strong) UIButton *nextChapterButton;
 @property (nonatomic, strong) UISlider *pageSlider;
 @property (nonatomic, strong) UIButton *pageJumpButton;
-@property (nonatomic, strong) NSMutableArray<UIButton *> *themeQuickButtons;
+@property (nonatomic, strong) UIButton *scrubberCloseButton;
 
 @property (nonatomic, strong) UIView *scrubPreviewPill;
+@property (nonatomic, strong) UIImageView *scrubPreviewBg;
 @property (nonatomic, strong) UILabel *scrubPreviewPageLabel;
 @property (nonatomic, strong) UILabel *scrubPreviewChapterLabel;
 @property (nonatomic, assign) BOOL isScrubbing;
 
+/* 24pt Chapter-Tick Reading Footer */
 @property (nonatomic, strong, readwrite) UIView *footerBar;
 @property (nonatomic, strong) K93ChapterTickProgressView *chapterProgressView;
 @property (nonatomic, strong) UILabel *footerChapterLabel;
@@ -441,8 +384,9 @@ static UIImage *k93_iconSun(CGFloat size) {
 @property (nonatomic, strong) UILabel *pillHUD;
 @property (nonatomic, strong) K93BrightnessOSDView *brightnessOSD;
 
-/* v0.6.0 Jump-Back Pill */
+/* Jump-Back Return Pill (visible even when HUD is hidden) */
 @property (nonatomic, strong) UIView *jumpBackPill;
+@property (nonatomic, strong) UIImageView *jumpBackPillBg;
 @property (nonatomic, strong) UIButton *jumpBackActionButton;
 @property (nonatomic, strong) UIView *jumpBackDivider;
 @property (nonatomic, strong) UIButton *jumpBackDismissButton;
@@ -450,8 +394,9 @@ static UIImage *k93_iconSun(CGFloat size) {
 @property (nonatomic, assign, readwrite) NSInteger jumpBackTargetPageIndex;
 @property (nonatomic, copy, nullable) void (^jumpBackActionHandler)(void);
 
-/* v0.6.0 Calm Selection Action Bar */
+/* Upgraded Floating Vertical Selection Action Menu */
 @property (nonatomic, strong) UIView *selectionBar;
+@property (nonatomic, strong) UIImageView *selectionBarBg;
 @property (nonatomic, strong) NSMutableArray<UIButton *> *selectionSwatchButtons;
 @property (nonatomic, strong) NSMutableArray<UIView *> *selectionSwatchDots;
 @property (nonatomic, strong) UIView *selectionSwatchDivider;
@@ -461,14 +406,16 @@ static UIImage *k93_iconSun(CGFloat size) {
 @property (nonatomic, strong) UIButton *selectionDefineButton;
 @property (nonatomic, strong) UIButton *selectionCopyButton;
 @property (nonatomic, strong) UIButton *selectionDeleteButton;
+@property (nonatomic, strong) NSMutableArray<UIView *> *selectionRowDividers;
 @property (nonatomic, assign, readwrite, getter=isSelectionBarVisible) BOOL selectionBarVisible;
 @property (nonatomic, assign) CGRect selectionAnchorRect;
 @property (nonatomic, assign) BOOL selectionShowDefine;
 @property (nonatomic, assign) BOOL selectionExistingHighlight;
 @property (nonatomic, assign) NSInteger selectionActiveColorIndex;
 
-/* v0.6.0 Two-Tap Range Selection Banner */
+/* Two-Tap Range Selection Banner */
 @property (nonatomic, strong) UIView *rangeBanner;
+@property (nonatomic, strong) UIImageView *rangeBannerBg;
 @property (nonatomic, strong) UILabel *rangeBannerLabel;
 @property (nonatomic, strong) UIView *rangeBannerDivider;
 @property (nonatomic, strong) UIButton *rangeBannerCancelButton;
@@ -487,6 +434,7 @@ static UIImage *k93_iconSun(CGFloat size) {
 @property (nonatomic, assign) BOOL isRightEdgeScrubbing;
 @property (nonatomic, assign) NSInteger currentPageIndex;
 @property (nonatomic, assign) NSInteger totalPageCount;
+@property (nonatomic, assign) NSInteger currentChapterNumber;
 @property (nonatomic, copy) NSString *bookTitleString;
 @property (nonatomic, copy) NSString *currentChapterTitle;
 @property (nonatomic, strong, nullable) NSTimer *clockTimer;
@@ -499,16 +447,13 @@ static UIImage *k93_iconSun(CGFloat size) {
 + (K93TapProfile)savedTapProfile {
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
     NSString *key = @K93_TAP_PROFILE_DEFAULTS_KEY;
-    if ([ud objectForKey:key] == nil) {
-        return K93TapProfileClassic;
-    }
+    if ([ud objectForKey:key] == nil) return K93TapProfileClassic;
     return k93_tap_profile_normalize((int)[ud integerForKey:key]);
 }
 
 + (void)setSavedTapProfile:(K93TapProfile)profile {
     K93TapProfile norm = k93_tap_profile_normalize((int)profile);
-    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-    [ud setInteger:(NSInteger)norm forKey:@K93_TAP_PROFILE_DEFAULTS_KEY];
+    [[NSUserDefaults standardUserDefaults] setInteger:(NSInteger)norm forKey:@K93_TAP_PROFILE_DEFAULTS_KEY];
     [[NSNotificationCenter defaultCenter] postNotificationName:K93TapProfileDidChangeNotification
                                                         object:nil
                                                       userInfo:@{ @"profile": @((NSInteger)norm) }];
@@ -517,16 +462,13 @@ static UIImage *k93_iconSun(CGFloat size) {
 + (K93RightEdgeGesture)savedRightEdgeGesture {
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
     NSString *key = @K93_RIGHT_EDGE_GESTURE_DEFAULTS_KEY;
-    if ([ud objectForKey:key] == nil) {
-        return K93RightEdgeGestureOff;
-    }
+    if ([ud objectForKey:key] == nil) return K93RightEdgeGestureOff;
     return k93_right_edge_gesture_normalize((int)[ud integerForKey:key]);
 }
 
 + (void)setSavedRightEdgeGesture:(K93RightEdgeGesture)mode {
     K93RightEdgeGesture norm = k93_right_edge_gesture_normalize((int)mode);
-    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-    [ud setInteger:(NSInteger)norm forKey:@K93_RIGHT_EDGE_GESTURE_DEFAULTS_KEY];
+    [[NSUserDefaults standardUserDefaults] setInteger:(NSInteger)norm forKey:@K93_RIGHT_EDGE_GESTURE_DEFAULTS_KEY];
     [[NSNotificationCenter defaultCenter] postNotificationName:K93RightEdgeGestureDidChangeNotification
                                                         object:nil
                                                       userInfo:@{ @"mode": @((NSInteger)norm) }];
@@ -540,18 +482,22 @@ static UIImage *k93_iconSun(CGFloat size) {
         _showProgressBar = YES;
         _showSyncButton = YES;
         _showAudioButton = NO;
+        _showDocumentTools = NO;
+        _horizontalSwipesEnabled = YES;
+        _lineGuideLevel = [K93LineGuideOverlayView savedLineGuideLevel];
         _tapProfile = [K93ReaderChrome savedTapProfile];
         _rightEdgeGesture = [K93ReaderChrome savedRightEdgeGesture];
         _hudVisible = NO;
+        _scrubberExpanded = NO;
         _theme = [K93Theme themeForMode:K93ThemeModeDay];
         _timeFormatter = [[NSDateFormatter alloc] init];
         _timeFormatter.dateFormat = @"HH:mm";
         _bookTitleString = @"";
         _currentChapterTitle = @"";
         _chapterTickPositions = @[];
-        _themeQuickButtons = [NSMutableArray array];
         _selectionSwatchButtons = [NSMutableArray array];
         _selectionSwatchDots = [NSMutableArray array];
+        _selectionRowDividers = [NSMutableArray array];
         _jumpBackTargetPageIndex = -1;
         _selectionActiveColorIndex = -1;
     }
@@ -562,35 +508,35 @@ static UIImage *k93_iconSun(CGFloat size) {
     [self detach];
 }
 
-- (UIButton *)makeIconButtonWithImage:(UIImage *)image action:(SEL)action accessibilityLabel:(NSString *)label {
-    UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
-    [btn setImage:image forState:UIControlStateNormal];
+- (UIButton *)makeCircleGlassButtonWithImage:(nullable UIImage *)image
+                                       title:(nullable NSString *)title
+                                      action:(SEL)action
+                          accessibilityLabel:(NSString *)label {
+    UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
+    if (image) {
+        [btn setImage:image forState:UIControlStateNormal];
+    }
+    if (title) {
+        [btn setTitle:title forState:UIControlStateNormal];
+    }
     btn.accessibilityLabel = label;
-    btn.contentEdgeInsets = UIEdgeInsetsMake(10.0, 10.0, 10.0, 10.0);
+    btn.adjustsImageWhenHighlighted = YES;
     [btn addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
     return btn;
 }
 
-- (UIButton *)makeSelectionTextButtonWithTitle:(NSString *)title actionTag:(K93SelectionAction)actionTag {
-    UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
+- (UIButton *)makeSelectionRowButtonWithTitle:(NSString *)title actionTag:(K93SelectionAction)actionTag {
+    UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
     btn.tag = (NSInteger)actionTag;
     [btn setTitle:title forState:UIControlStateNormal];
-    btn.titleLabel.font = [UIFont systemFontOfSize:13.5];
-    btn.contentEdgeInsets = UIEdgeInsetsMake(0.0, 8.0, 0.0, 8.0);
+    btn.titleLabel.font = k93_rcFontMedium(14.5);
+    btn.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
+    btn.contentEdgeInsets = UIEdgeInsetsMake(0.0, 16.0, 0.0, 16.0);
     [btn addTarget:self action:@selector(handleSelectionActionButton:) forControlEvents:UIControlEventTouchUpInside];
     return btn;
 }
 
-- (void)applySurfacePaletteForTheme:(K93Theme *)theme {
-    UIColor *barSurface = UIAccessibilityIsReduceTransparencyEnabled()
-        ? theme.elevatedColor
-        : theme.elevatedSurface95Color;
-    self.topBar.backgroundColor = barSurface;
-    self.bottomScrubBar.backgroundColor = barSurface;
-    self.jumpBackPill.backgroundColor = barSurface;
-    self.selectionBar.backgroundColor = barSurface;
-    self.rangeBanner.backgroundColor = barSurface;
-}
+#pragma mark - Attach / Detach
 
 - (void)attachToView:(UIView *)hostView {
     [self detach];
@@ -613,75 +559,94 @@ static UIImage *k93_iconSun(CGFloat size) {
     self.tapProfile = [K93ReaderChrome savedTapProfile];
     self.rightEdgeGesture = [K93ReaderChrome savedRightEdgeGesture];
 
-    /* Top HUD Bar (calibrated 95%-alpha elevated surface + exact 1px hairline) */
-    self.topBar = [[UIView alloc] initWithFrame:CGRectZero];
-    self.topBar.clipsToBounds = YES;
-
-    self.topBorder = [[UIView alloc] initWithFrame:CGRectZero];
-    [self.topBar addSubview:self.topBorder];
-
-    self.backButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    [self.backButton setImage:k93_iconBackChevron() forState:UIControlStateNormal];
-    [self.backButton setTitle:@" Library" forState:UIControlStateNormal];
-    self.backButton.titleLabel.font = [UIFont systemFontOfSize:15.0];
-    self.backButton.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
-    self.backButton.contentEdgeInsets = UIEdgeInsetsMake(8.0, 4.0, 8.0, 6.0);
-    [self.backButton addTarget:self action:@selector(handleBack) forControlEvents:UIControlEventTouchUpInside];
-
-    self.titleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-    self.titleLabel.font = [UIFont boldSystemFontOfSize:14.5];
-    self.titleLabel.textAlignment = NSTextAlignmentCenter;
-    self.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
-
-    self.subtitleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-    self.subtitleLabel.font = [UIFont systemFontOfSize:11.5];
-    self.subtitleLabel.textAlignment = NSTextAlignmentCenter;
-    self.subtitleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
-
-    self.highlightButton = [self makeIconButtonWithImage:k93_iconHighlight() action:@selector(handleHighlight) accessibilityLabel:@"Highlight"];
-    self.searchButton = [self makeIconButtonWithImage:k93_iconSearch() action:@selector(handleSearch) accessibilityLabel:@"Search"];
-    self.dictionaryButton = [self makeIconButtonWithImage:k93_iconDictionary() action:@selector(handleDictionary) accessibilityLabel:@"Dictionary Lookup"];
-    self.tocButton = [self makeIconButtonWithImage:k93_iconTOC() action:@selector(handleTOC) accessibilityLabel:@"Contents"];
-    self.bookmarkButton = [self makeIconButtonWithImage:k93_iconBookmark(NO) action:@selector(handleBookmark) accessibilityLabel:@"Bookmark"];
-    self.syncButton = [self makeIconButtonWithImage:k93_iconSync() action:@selector(handleSync) accessibilityLabel:@"Sync"];
-
-    self.audioButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    [self.audioButton setTitle:@"Audio" forState:UIControlStateNormal];
-    self.audioButton.titleLabel.font = [UIFont boldSystemFontOfSize:12.5];
-    self.audioButton.accessibilityLabel = @"Paired Audiobook";
-    self.audioButton.layer.cornerRadius = 6.0;
-    self.audioButton.layer.borderWidth = k93_onePixel();
-    self.audioButton.contentEdgeInsets = UIEdgeInsetsMake(6.0, 6.0, 6.0, 6.0);
-    [self.audioButton addTarget:self action:@selector(handleAudio) forControlEvents:UIControlEventTouchUpInside];
-
-    self.settingsButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    [self.settingsButton setTitle:@"Aa" forState:UIControlStateNormal];
-    UIFont *aaFont = [UIFont fontWithName:@"Georgia-Bold" size:16.5] ?: [UIFont boldSystemFontOfSize:16.5];
-    self.settingsButton.titleLabel.font = aaFont;
-    self.settingsButton.accessibilityLabel = @"Appearance and Layout";
-    self.settingsButton.contentEdgeInsets = UIEdgeInsetsMake(8.0, 8.0, 8.0, 8.0);
-    [self.settingsButton addTarget:self action:@selector(handleSettings) forControlEvents:UIControlEventTouchUpInside];
-
-    [self.topBar addSubview:self.backButton];
-    [self.topBar addSubview:self.titleLabel];
-    [self.topBar addSubview:self.subtitleLabel];
-    [self.topBar addSubview:self.highlightButton];
-    [self.topBar addSubview:self.audioButton];
-    [self.topBar addSubview:self.dictionaryButton];
-    [self.topBar addSubview:self.searchButton];
-    [self.topBar addSubview:self.tocButton];
-    [self.topBar addSubview:self.bookmarkButton];
-    [self.topBar addSubview:self.syncButton];
-    [self.topBar addSubview:self.settingsButton];
+    /* Top Floating Corner Controls Container (transparent, pass-through) */
+    self.topBar = [[K93PassThroughView alloc] initWithFrame:CGRectZero];
+    self.topBar.backgroundColor = [UIColor clearColor];
     self.topBar.alpha = 0.0;
     self.topBar.hidden = YES;
 
-    /* Bottom Scrubber Bar (calibrated 95%-alpha elevated surface + exact 1px hairline) */
-    self.bottomScrubBar = [[UIView alloc] initWithFrame:CGRectZero];
-    self.bottomScrubBar.clipsToBounds = YES;
+    self.closeButton = [self makeCircleGlassButtonWithImage:k93_iconCloseX()
+                                                      title:nil
+                                                     action:@selector(handleBack)
+                                         accessibilityLabel:@"Close book"];
+    self.jumpBackCircleButton = [self makeCircleGlassButtonWithImage:k93_iconJumpBackArrow()
+                                                               title:nil
+                                                              action:@selector(handleJumpBackTapped)
+                                                  accessibilityLabel:@"Return to previous page"];
+    self.jumpBackCircleButton.hidden = YES;
 
-    self.scrubBorder = [[UIView alloc] initWithFrame:CGRectZero];
-    [self.bottomScrubBar addSubview:self.scrubBorder];
+    self.audioButton = [self makeCircleGlassButtonWithImage:k93_iconHeadphones()
+                                                      title:nil
+                                                     action:@selector(handleAudio)
+                                         accessibilityLabel:@"Paired Audiobook"];
+    self.audioButton.hidden = !self.showAudioButton;
+
+    self.bookmarkButton = [self makeCircleGlassButtonWithImage:k93_iconBookmark(self.currentPageBookmarked)
+                                                         title:nil
+                                                        action:@selector(handleBookmark)
+                                            accessibilityLabel:@"Bookmark page"];
+
+    self.moreButton = [self makeCircleGlassButtonWithImage:k93_iconMoreDots()
+                                                     title:nil
+                                                    action:@selector(handleMoreTapped)
+                                        accessibilityLabel:@"More"];
+
+    /* Legacy anchor aliases point safely to moreButton */
+    self.syncButton = self.moreButton;
+    self.dictionaryButton = self.moreButton;
+
+    [self.topBar addSubview:self.closeButton];
+    [self.topBar addSubview:self.jumpBackCircleButton];
+    [self.topBar addSubview:self.audioButton];
+    [self.topBar addSubview:self.bookmarkButton];
+    [self.topBar addSubview:self.moreButton];
+
+    /* Bottom Floating HUD Controls Container (transparent, pass-through) */
+    self.bottomScrubBar = [[K93PassThroughView alloc] initWithFrame:CGRectZero];
+    self.bottomScrubBar.backgroundColor = [UIColor clearColor];
+    self.bottomScrubBar.alpha = 0.0;
+    self.bottomScrubBar.hidden = YES;
+
+    /* Floating 40px Progress Pill ("Ch 3 | p. 42 of 318 | 13%") */
+    self.progressPillButton = [UIButton buttonWithType:UIButtonTypeCustom];
+    self.progressPillButton.titleLabel.font = k93_rcFontMedium(12.5);
+    self.progressPillButton.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    self.progressPillButton.contentEdgeInsets = UIEdgeInsetsMake(0.0, 18.0, 0.0, 18.0);
+    self.progressPillButton.accessibilityLabel = @"Reading progress scrubber";
+    [self.progressPillButton addTarget:self action:@selector(handleProgressPillTapped) forControlEvents:UIControlEventTouchUpInside];
+
+    UISwipeGestureRecognizer *pillSwipeL = [[UISwipeGestureRecognizer alloc] initWithTarget:self action:@selector(handleProgressPillSwipeLeft)];
+    pillSwipeL.direction = UISwipeGestureRecognizerDirectionLeft;
+    [self.progressPillButton addGestureRecognizer:pillSwipeL];
+    UISwipeGestureRecognizer *pillSwipeR = [[UISwipeGestureRecognizer alloc] initWithTarget:self action:@selector(handleProgressPillSwipeRight)];
+    pillSwipeR.direction = UISwipeGestureRecognizerDirectionRight;
+    [self.progressPillButton addGestureRecognizer:pillSwipeR];
+    [self.bottomScrubBar addSubview:self.progressPillButton];
+
+    /* Expanded 542x56px Floating Chapter Scrubber Capsule */
+    self.scrubberCard = [[UIView alloc] initWithFrame:CGRectZero];
+    self.scrubberCard.backgroundColor = [UIColor clearColor];
+    self.scrubberCard.hidden = YES;
+    self.scrubberCard.alpha = 0.0;
+    [self.bottomScrubBar addSubview:self.scrubberCard];
+
+    self.scrubberCardBg = [[UIImageView alloc] initWithFrame:CGRectZero];
+    self.scrubberCardBg.userInteractionEnabled = NO;
+    [self.scrubberCard addSubview:self.scrubberCardBg];
+
+    self.prevChapterButton = [UIButton buttonWithType:UIButtonTypeCustom];
+    [self.prevChapterButton setTitle:@"|<" forState:UIControlStateNormal];
+    self.prevChapterButton.titleLabel.font = k93_rcFontBold(12.5);
+    self.prevChapterButton.accessibilityLabel = @"Previous chapter";
+    [self.prevChapterButton addTarget:self action:@selector(handlePrevChapterTapped) forControlEvents:UIControlEventTouchUpInside];
+    [self.scrubberCard addSubview:self.prevChapterButton];
+
+    self.nextChapterButton = [UIButton buttonWithType:UIButtonTypeCustom];
+    [self.nextChapterButton setTitle:@">|" forState:UIControlStateNormal];
+    self.nextChapterButton.titleLabel.font = k93_rcFontBold(12.5);
+    self.nextChapterButton.accessibilityLabel = @"Next chapter";
+    [self.nextChapterButton addTarget:self action:@selector(handleNextChapterTapped) forControlEvents:UIControlEventTouchUpInside];
+    [self.scrubberCard addSubview:self.nextChapterButton];
 
     self.pageSlider = [[UISlider alloc] initWithFrame:CGRectZero];
     self.pageSlider.minimumValue = 0.0f;
@@ -691,51 +656,48 @@ static UIImage *k93_iconSun(CGFloat size) {
     [self.pageSlider addTarget:self action:@selector(handleSliderChanged:) forControlEvents:UIControlEventValueChanged];
     [self.pageSlider addTarget:self action:@selector(handleSliderFinished:)
               forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
+    [self.scrubberCard addSubview:self.pageSlider];
 
-    self.pageJumpButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    self.pageJumpButton.titleLabel.font = k93_tabularSystemFont(13.0);
+    self.pageJumpButton = [UIButton buttonWithType:UIButtonTypeCustom];
+    self.pageJumpButton.titleLabel.font = k93_tabularSystemFont(12.5);
     self.pageJumpButton.layer.cornerRadius = 10.0;
-    self.pageJumpButton.layer.borderWidth = k93_onePixel();
-    self.pageJumpButton.contentEdgeInsets = UIEdgeInsetsMake(8.0, 10.0, 8.0, 10.0);
+    self.pageJumpButton.layer.borderWidth = 1.0;
+    self.pageJumpButton.contentEdgeInsets = UIEdgeInsetsMake(0.0, 8.0, 0.0, 8.0);
+    self.pageJumpButton.accessibilityLabel = @"Go to page";
     [self.pageJumpButton addTarget:self action:@selector(handleGoToPage) forControlEvents:UIControlEventTouchUpInside];
+    [self.scrubberCard addSubview:self.pageJumpButton];
 
-    [self.bottomScrubBar addSubview:self.pageSlider];
-    [self.bottomScrubBar addSubview:self.pageJumpButton];
+    self.scrubberCloseButton = [UIButton buttonWithType:UIButtonTypeCustom];
+    [self.scrubberCloseButton setImage:k93_iconCloseX() forState:UIControlStateNormal];
+    self.scrubberCloseButton.accessibilityLabel = @"Collapse scrubber";
+    [self.scrubberCloseButton addTarget:self action:@selector(handleScrubberCollapseTapped) forControlEvents:UIControlEventTouchUpInside];
+    [self.scrubberCard addSubview:self.scrubberCloseButton];
 
-    /* 5 Calibrated Theme quick-pills inside bottom HUD bar (>= 44pt height) */
-    [self.themeQuickButtons removeAllObjects];
-    NSArray<K93Theme *> *allThemes = [K93Theme allThemes];
-    for (K93Theme *t in allThemes) {
-        UIButton *pill = [UIButton buttonWithType:UIButtonTypeCustom];
-        pill.tag = (NSInteger)t.mode;
-        [pill setTitle:t.shortDisplayName forState:UIControlStateNormal];
-        [pill setTitleColor:t.inkColor forState:UIControlStateNormal];
-        pill.backgroundColor = t.canvasColor;
-        pill.titleLabel.font = [UIFont boldSystemFontOfSize:12.5];
-        pill.layer.cornerRadius = 10.0;
-        pill.layer.borderWidth = 1.0;
-        [pill addTarget:self action:@selector(handleThemePillTapped:) forControlEvents:UIControlEventTouchUpInside];
-        [self.bottomScrubBar addSubview:pill];
-        [self.themeQuickButtons addObject:pill];
-    }
-
-    self.bottomScrubBar.alpha = 0.0;
-    self.bottomScrubBar.hidden = YES;
+    /* Bottom-right Circular 44x44 Aa Settings Button */
+    self.settingsButton = [self makeCircleGlassButtonWithImage:nil
+                                                         title:@"Aa"
+                                                        action:@selector(handleSettings)
+                                            accessibilityLabel:@"Themes and Settings"];
+    self.settingsButton.titleLabel.font = [UIFont fontWithName:@"Georgia-Bold" size:16.0] ?: k93_rcFontBold(16.0);
+    [self.bottomScrubBar addSubview:self.settingsButton];
 
     /* Live Floating Scrubber Preview Tooltip Pill */
     self.scrubPreviewPill = [[UIView alloc] initWithFrame:CGRectZero];
-    self.scrubPreviewPill.layer.cornerRadius = 4.0;
-    self.scrubPreviewPill.layer.borderWidth = k93_onePixel();
+    self.scrubPreviewPill.backgroundColor = [UIColor clearColor];
     self.scrubPreviewPill.alpha = 0.0;
     self.scrubPreviewPill.userInteractionEnabled = NO;
 
+    self.scrubPreviewBg = [[UIImageView alloc] initWithFrame:CGRectZero];
+    self.scrubPreviewBg.userInteractionEnabled = NO;
+    [self.scrubPreviewPill addSubview:self.scrubPreviewBg];
+
     self.scrubPreviewPageLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-    self.scrubPreviewPageLabel.font = [UIFont boldSystemFontOfSize:13.0];
+    self.scrubPreviewPageLabel.font = k93_rcFontBold(13.0);
     self.scrubPreviewPageLabel.textAlignment = NSTextAlignmentCenter;
     [self.scrubPreviewPill addSubview:self.scrubPreviewPageLabel];
 
     self.scrubPreviewChapterLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-    self.scrubPreviewChapterLabel.font = [UIFont systemFontOfSize:11.0];
+    self.scrubPreviewChapterLabel.font = k93_rcFontRegular(11.0);
     self.scrubPreviewChapterLabel.textAlignment = NSTextAlignmentCenter;
     self.scrubPreviewChapterLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     [self.scrubPreviewPill addSubview:self.scrubPreviewChapterLabel];
@@ -774,7 +736,7 @@ static UIImage *k93_iconSun(CGFloat size) {
     self.pillHUD = [[UILabel alloc] initWithFrame:CGRectZero];
     self.pillHUD.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.90];
     self.pillHUD.textColor = [UIColor whiteColor];
-    self.pillHUD.font = [UIFont boldSystemFontOfSize:13.5];
+    self.pillHUD.font = k93_rcFontBold(13.5);
     self.pillHUD.textAlignment = NSTextAlignmentCenter;
     self.pillHUD.layer.cornerRadius = 17.0;
     self.pillHUD.clipsToBounds = YES;
@@ -785,47 +747,55 @@ static UIImage *k93_iconSun(CGFloat size) {
     self.brightnessOSD = [[K93BrightnessOSDView alloc] initWithFrame:CGRectZero];
     self.brightnessOSD.alpha = 0.0;
 
-    /* v0.6.0 Jump-Back Pill ("< Return to p. X", flat 1px border, zero blur) */
+    /* Compact Jump-Back Return Pill (visible even when HUD is hidden) */
     self.jumpBackPill = [[UIView alloc] initWithFrame:CGRectZero];
-    self.jumpBackPill.layer.cornerRadius = 18.0;
-    self.jumpBackPill.layer.borderWidth = k93_onePixel();
+    self.jumpBackPill.backgroundColor = [UIColor clearColor];
     self.jumpBackPill.alpha = 0.0;
     self.jumpBackPill.hidden = YES;
 
-    self.jumpBackActionButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    self.jumpBackActionButton.titleLabel.font = [UIFont boldSystemFontOfSize:13.0];
-    self.jumpBackActionButton.contentEdgeInsets = UIEdgeInsetsMake(0.0, 12.0, 0.0, 10.0);
+    self.jumpBackPillBg = [[UIImageView alloc] initWithFrame:CGRectZero];
+    self.jumpBackPillBg.userInteractionEnabled = NO;
+    [self.jumpBackPill addSubview:self.jumpBackPillBg];
+
+    self.jumpBackActionButton = [UIButton buttonWithType:UIButtonTypeCustom];
+    self.jumpBackActionButton.titleLabel.font = k93_rcFontBold(13.0);
+    self.jumpBackActionButton.contentEdgeInsets = UIEdgeInsetsMake(0.0, 14.0, 0.0, 10.0);
     [self.jumpBackActionButton addTarget:self action:@selector(handleJumpBackTapped) forControlEvents:UIControlEventTouchUpInside];
     [self.jumpBackPill addSubview:self.jumpBackActionButton];
 
     self.jumpBackDivider = [[UIView alloc] initWithFrame:CGRectZero];
     [self.jumpBackPill addSubview:self.jumpBackDivider];
 
-    self.jumpBackDismissButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.jumpBackDismissButton = [UIButton buttonWithType:UIButtonTypeCustom];
     [self.jumpBackDismissButton setTitle:@"x" forState:UIControlStateNormal];
-    self.jumpBackDismissButton.titleLabel.font = [UIFont boldSystemFontOfSize:13.0];
+    self.jumpBackDismissButton.titleLabel.font = k93_rcFontBold(13.0);
     self.jumpBackDismissButton.accessibilityLabel = @"Dismiss return button";
     [self.jumpBackDismissButton addTarget:self action:@selector(handleJumpBackDismissed) forControlEvents:UIControlEventTouchUpInside];
     [self.jumpBackPill addSubview:self.jumpBackDismissButton];
 
-    /* v0.6.0 Calm Floating Selection Action Bar (flat 1px hairline, 95%-alpha surface) */
+    /* Upgraded Floating Vertical CoreText Selection Action Menu */
     self.selectionBar = [[UIView alloc] initWithFrame:CGRectZero];
-    self.selectionBar.layer.cornerRadius = 6.0;
-    self.selectionBar.layer.borderWidth = k93_onePixel();
+    self.selectionBar.backgroundColor = [UIColor clearColor];
     self.selectionBar.alpha = 0.0;
     self.selectionBar.hidden = YES;
 
+    self.selectionBarBg = [[UIImageView alloc] initWithFrame:CGRectZero];
+    self.selectionBarBg.userInteractionEnabled = NO;
+    [self.selectionBar addSubview:self.selectionBarBg];
+
     [self.selectionSwatchButtons removeAllObjects];
     [self.selectionSwatchDots removeAllObjects];
+    [self.selectionRowDividers removeAllObjects];
+
     for (NSInteger i = 0; i < 4; i++) {
         UIButton *swBtn = [UIButton buttonWithType:UIButtonTypeCustom];
         swBtn.tag = i;
         swBtn.accessibilityLabel = [NSString stringWithFormat:@"Highlight color %ld", (long)(i + 1)];
         [swBtn addTarget:self action:@selector(handleSelectionActionButton:) forControlEvents:UIControlEventTouchUpInside];
 
-        UIView *dot = [[UIView alloc] initWithFrame:CGRectMake(6.0, 11.0, 22.0, 22.0)];
+        UIView *dot = [[UIView alloc] initWithFrame:CGRectMake(11.0, 11.0, 22.0, 22.0)];
         dot.layer.cornerRadius = 11.0;
-        dot.layer.borderWidth = k93_onePixel();
+        dot.layer.borderWidth = 1.0;
         dot.userInteractionEnabled = NO;
         [swBtn addSubview:dot];
 
@@ -837,29 +807,40 @@ static UIImage *k93_iconSun(CGFloat size) {
     self.selectionSwatchDivider = [[UIView alloc] initWithFrame:CGRectZero];
     [self.selectionBar addSubview:self.selectionSwatchDivider];
 
-    self.selectionNoteButton = [self makeSelectionTextButtonWithTitle:@"Note" actionTag:K93SelectionActionNote];
-    self.selectionSentenceButton = [self makeSelectionTextButtonWithTitle:@"Sentence" actionTag:K93SelectionActionSentence];
-    self.selectionRangeButton = [self makeSelectionTextButtonWithTitle:@"Range" actionTag:K93SelectionActionRange];
-    self.selectionDefineButton = [self makeSelectionTextButtonWithTitle:@"Define" actionTag:K93SelectionActionDefine];
-    self.selectionCopyButton = [self makeSelectionTextButtonWithTitle:@"Copy" actionTag:K93SelectionActionCopy];
-    self.selectionDeleteButton = [self makeSelectionTextButtonWithTitle:@"Remove" actionTag:K93SelectionActionDelete];
+    self.selectionNoteButton = [self makeSelectionRowButtonWithTitle:@"Add Note" actionTag:K93SelectionActionNote];
+    self.selectionSentenceButton = [self makeSelectionRowButtonWithTitle:@"Select Sentence" actionTag:K93SelectionActionSentence];
+    self.selectionRangeButton = [self makeSelectionRowButtonWithTitle:@"Extend Range" actionTag:K93SelectionActionRange];
+    self.selectionDefineButton = [self makeSelectionRowButtonWithTitle:@"Define" actionTag:K93SelectionActionDefine];
+    self.selectionCopyButton = [self makeSelectionRowButtonWithTitle:@"Copy" actionTag:K93SelectionActionCopy];
+    self.selectionDeleteButton = [self makeSelectionRowButtonWithTitle:@"Remove Highlight" actionTag:K93SelectionActionDelete];
 
-    [self.selectionBar addSubview:self.selectionNoteButton];
-    [self.selectionBar addSubview:self.selectionSentenceButton];
-    [self.selectionBar addSubview:self.selectionRangeButton];
-    [self.selectionBar addSubview:self.selectionDefineButton];
-    [self.selectionBar addSubview:self.selectionCopyButton];
-    [self.selectionBar addSubview:self.selectionDeleteButton];
+    NSArray<UIButton *> *rows = @[
+        self.selectionNoteButton,
+        self.selectionSentenceButton,
+        self.selectionRangeButton,
+        self.selectionDefineButton,
+        self.selectionCopyButton,
+        self.selectionDeleteButton
+    ];
+    for (NSUInteger i = 0; i < rows.count; i++) {
+        [self.selectionBar addSubview:rows[i]];
+        UIView *div = [[UIView alloc] initWithFrame:CGRectZero];
+        [self.selectionBar addSubview:div];
+        [self.selectionRowDividers addObject:div];
+    }
 
-    /* v0.6.0 Two-Tap Range Selection Banner ("Tap ending word") */
+    /* Two-Tap Range Selection Banner */
     self.rangeBanner = [[UIView alloc] initWithFrame:CGRectZero];
-    self.rangeBanner.layer.cornerRadius = 6.0;
-    self.rangeBanner.layer.borderWidth = k93_onePixel();
+    self.rangeBanner.backgroundColor = [UIColor clearColor];
     self.rangeBanner.alpha = 0.0;
     self.rangeBanner.hidden = YES;
 
+    self.rangeBannerBg = [[UIImageView alloc] initWithFrame:CGRectZero];
+    self.rangeBannerBg.userInteractionEnabled = NO;
+    [self.rangeBanner addSubview:self.rangeBannerBg];
+
     self.rangeBannerLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-    self.rangeBannerLabel.font = [UIFont boldSystemFontOfSize:13.5];
+    self.rangeBannerLabel.font = k93_rcFontBold(13.5);
     self.rangeBannerLabel.textAlignment = NSTextAlignmentCenter;
     self.rangeBannerLabel.text = @"Tap ending word";
     [self.rangeBanner addSubview:self.rangeBannerLabel];
@@ -867,9 +848,9 @@ static UIImage *k93_iconSun(CGFloat size) {
     self.rangeBannerDivider = [[UIView alloc] initWithFrame:CGRectZero];
     [self.rangeBanner addSubview:self.rangeBannerDivider];
 
-    self.rangeBannerCancelButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.rangeBannerCancelButton = [UIButton buttonWithType:UIButtonTypeCustom];
     [self.rangeBannerCancelButton setTitle:@"Cancel" forState:UIControlStateNormal];
-    self.rangeBannerCancelButton.titleLabel.font = [UIFont systemFontOfSize:13.5];
+    self.rangeBannerCancelButton.titleLabel.font = k93_rcFontMedium(13.5);
     [self.rangeBannerCancelButton addTarget:self action:@selector(handleRangeCancelTapped) forControlEvents:UIControlEventTouchUpInside];
     [self.rangeBanner addSubview:self.rangeBannerCancelButton];
 
@@ -883,7 +864,7 @@ static UIImage *k93_iconSun(CGFloat size) {
     [hostView addSubview:self.pillHUD];
     [hostView addSubview:self.brightnessOSD];
 
-    /* Gestures: Tap Zones, Swipes, Left-Edge Brightness Drag */
+    /* Gestures: Tap Zones, Swipes, Left-Edge Brightness Drag, Right-Edge Gesture */
     self.tapRecognizer = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleTap:)];
     self.tapRecognizer.delegate = self;
     [hostView addGestureRecognizer:self.tapRecognizer];
@@ -949,26 +930,20 @@ static UIImage *k93_iconSun(CGFloat size) {
     self.hostView = nil;
 }
 
+#pragma mark - Notifications & State Setters
+
 - (void)handleReduceTransparencyChanged {
-    [self applySurfacePaletteForTheme:self.theme];
+    [self applyTheme:self.theme];
 }
 
 - (void)handleTapProfileDidChange:(NSNotification *)note {
     NSNumber *num = note.userInfo[@"profile"];
-    if (num != nil) {
-        self.tapProfile = k93_tap_profile_normalize((int)num.integerValue);
-    } else {
-        self.tapProfile = [K93ReaderChrome savedTapProfile];
-    }
+    self.tapProfile = num ? k93_tap_profile_normalize((int)num.integerValue) : [K93ReaderChrome savedTapProfile];
 }
 
 - (void)handleRightEdgeGestureDidChange:(NSNotification *)note {
     NSNumber *num = note.userInfo[@"mode"];
-    if (num != nil) {
-        self.rightEdgeGesture = k93_right_edge_gesture_normalize((int)num.integerValue);
-    } else {
-        self.rightEdgeGesture = [K93ReaderChrome savedRightEdgeGesture];
-    }
+    self.rightEdgeGesture = num ? k93_right_edge_gesture_normalize((int)num.integerValue) : [K93ReaderChrome savedRightEdgeGesture];
 }
 
 - (void)setRepaginating:(BOOL)repaginating {
@@ -997,32 +972,22 @@ static UIImage *k93_iconSun(CGFloat size) {
         _footerDisplayMode = K93FooterDisplayModeFull;
     }
     [self updateFooterModeVisibility];
-    if (self.hostView) {
-        [self layoutInBounds:self.hostView.bounds];
-    }
+    if (self.hostView) [self layoutInBounds:self.hostView.bounds];
 }
 
 - (void)setFooterDisplayMode:(K93FooterDisplayMode)footerDisplayMode {
     _footerDisplayMode = footerDisplayMode;
     [self updateFooterModeVisibility];
-    if (self.hostView) {
-        [self layoutInBounds:self.hostView.bounds];
-    }
+    if (self.hostView) [self layoutInBounds:self.hostView.bounds];
 }
 
 - (void)cycleFooterDisplayMode {
     K93FooterDisplayMode nextMode;
     switch (self.footerDisplayMode) {
-        case K93FooterDisplayModeFull:
-            nextMode = K93FooterDisplayModeBarOnly;
-            break;
-        case K93FooterDisplayModeBarOnly:
-            nextMode = K93FooterDisplayModeHidden;
-            break;
+        case K93FooterDisplayModeFull:    nextMode = K93FooterDisplayModeBarOnly; break;
+        case K93FooterDisplayModeBarOnly: nextMode = K93FooterDisplayModeHidden; break;
         case K93FooterDisplayModeHidden:
-        default:
-            nextMode = K93FooterDisplayModeFull;
-            break;
+        default:                          nextMode = K93FooterDisplayModeFull; break;
     }
     self.footerDisplayMode = nextMode;
     if ([self.delegate respondsToSelector:@selector(readerChrome:didChangeFooterDisplayMode:)]) {
@@ -1033,9 +998,7 @@ static UIImage *k93_iconSun(CGFloat size) {
 - (void)setShowProgressBar:(BOOL)showProgressBar {
     _showProgressBar = showProgressBar;
     [self updateFooterModeVisibility];
-    if (self.hostView) {
-        [self layoutInBounds:self.hostView.bounds];
-    }
+    if (self.hostView) [self layoutInBounds:self.hostView.bounds];
 }
 
 - (void)setChapterTickPositions:(nullable NSArray<NSNumber *> *)fractions {
@@ -1056,146 +1019,54 @@ static UIImage *k93_iconSun(CGFloat size) {
 - (void)setFooterColumnHorizontalInset:(CGFloat)inset width:(CGFloat)width {
     self.customColumnInset = MAX(0.0, inset);
     self.customColumnWidth = MAX(0.0, width);
-    if (self.hostView) {
-        [self layoutInBounds:self.hostView.bounds];
-    }
-}
-
-- (void)setShowHighlightButton:(BOOL)showHighlightButton {
-    _showHighlightButton = showHighlightButton;
-    self.highlightButton.hidden = !showHighlightButton;
-    if (self.hostView) {
-        [self layoutInBounds:self.hostView.bounds];
-    }
-}
-
-- (void)setShowSearchButton:(BOOL)showSearchButton {
-    _showSearchButton = showSearchButton;
-    if (self.hostView) {
-        [self layoutInBounds:self.hostView.bounds];
-    }
-}
-
-- (void)setShowDictionaryButton:(BOOL)showDictionaryButton {
-    _showDictionaryButton = showDictionaryButton;
-    self.dictionaryButton.hidden = !showDictionaryButton;
-    if (self.hostView) {
-        [self layoutInBounds:self.hostView.bounds];
-    }
-}
-
-- (void)setShowSyncButton:(BOOL)showSyncButton {
-    _showSyncButton = showSyncButton;
-    self.syncButton.hidden = !showSyncButton;
-    if (self.hostView) {
-        [self layoutInBounds:self.hostView.bounds];
-    }
+    if (self.hostView) [self layoutInBounds:self.hostView.bounds];
 }
 
 - (void)setShowAudioButton:(BOOL)showAudioButton {
     _showAudioButton = showAudioButton;
     self.audioButton.hidden = !showAudioButton;
-    if (self.hostView) {
-        [self layoutInBounds:self.hostView.bounds];
-    }
+    if (self.hostView) [self layoutInBounds:self.hostView.bounds];
 }
 
 - (void)setCurrentPageBookmarked:(BOOL)currentPageBookmarked {
     _currentPageBookmarked = currentPageBookmarked;
     [self.bookmarkButton setImage:k93_iconBookmark(currentPageBookmarked) forState:UIControlStateNormal];
-    self.bookmarkButton.tintColor = currentPageBookmarked ? self.theme.accentColor : self.theme.inkColor;
+    self.bookmarkButton.tintColor = currentPageBookmarked ? self.theme.accentOnGlassColor : self.theme.primaryOnGlassColor;
 }
 
-- (BOOL)effectiveSearchButtonVisible {
-    if (self.showSearchButton) return YES;
-    return [self.delegate respondsToSelector:@selector(readerChromeDidTapSearch:)];
-}
+#pragma mark - Layout (Strict Integer Snapping, Portrait 768x1024 & Landscape 1024x768)
 
 - (void)layoutInBounds:(CGRect)bounds {
-    CGFloat w = CGRectGetWidth(bounds);
-    CGFloat h = CGRectGetHeight(bounds);
-    CGFloat statusInset = 20.0;
-    CGFloat px = k93_onePixel();
+    CGFloat w = floor(CGRectGetWidth(bounds));
+    CGFloat h = floor(CGRectGetHeight(bounds));
+    if (w < 100.0 || h < 100.0) return;
 
-    /* Top HUD Bar */
-    self.topBar.frame = CGRectMake(0.0, 0.0, w, kK93TopBarHeight);
-    self.topBorder.frame = CGRectMake(0.0, kK93TopBarHeight - px, w, px);
+    CGFloat sideM = (w > 800.0) ? 20.0 : 16.0;
+    CGFloat btnSz = kK93CornerButtonSize; /* 44x44 */
+    CGFloat btnGap = 10.0;
 
-    CGFloat btnH = 44.0;
-    CGFloat btnY = statusInset + floor((kK93TopBarHeight - statusInset - btnH) * 0.5);
-    self.backButton.frame = CGRectMake(12.0, btnY, 96.0, btnH);
+    /* Top floating corner cluster container */
+    self.topBar.frame = CGRectMake(0.0, 0.0, w, kK93TopButtonY + btnSz + 8.0);
+    self.closeButton.frame = CGRectMake(sideM, kK93TopButtonY, btnSz, btnSz);
 
-    CGFloat rightX = w - 12.0;
-    CGFloat iconW = 44.0;
-    CGFloat gap = 2.0;
-
-    /* Right-to-left: [Aa] [Sync?] [Bookmark] [TOC] [Search?] [Dictionary?] [Highlight?] */
-    CGFloat aaW = 44.0;
-    rightX -= aaW;
-    self.settingsButton.frame = CGRectMake(rightX, btnY, aaW, btnH);
-
-    self.syncButton.hidden = !self.showSyncButton;
-    if (self.showSyncButton) {
-        rightX -= (iconW + gap);
-        self.syncButton.frame = CGRectMake(rightX, btnY, iconW, btnH);
-    }
-
-    rightX -= (iconW + gap);
-    self.bookmarkButton.frame = CGRectMake(rightX, btnY, iconW, btnH);
-
-    rightX -= (iconW + gap);
-    self.tocButton.frame = CGRectMake(rightX, btnY, iconW, btnH);
-
-    BOOL showSearch = [self effectiveSearchButtonVisible];
-    self.searchButton.hidden = !showSearch;
-    if (showSearch) {
-        rightX -= (iconW + gap);
-        self.searchButton.frame = CGRectMake(rightX, btnY, iconW, btnH);
-    }
-
-    self.dictionaryButton.hidden = !self.showDictionaryButton;
-    if (self.showDictionaryButton) {
-        rightX -= (iconW + gap);
-        self.dictionaryButton.frame = CGRectMake(rightX, btnY, iconW, btnH);
-    }
-
-    self.highlightButton.hidden = !self.showHighlightButton;
-    if (self.showHighlightButton) {
-        rightX -= (iconW + gap);
-        self.highlightButton.frame = CGRectMake(rightX, btnY, iconW, btnH);
-    }
+    CGFloat rx = w - sideM - btnSz;
+    self.moreButton.frame = CGRectMake(rx, kK93TopButtonY, btnSz, btnSz);
+    rx -= (btnSz + btnGap);
+    self.bookmarkButton.frame = CGRectMake(rx, kK93TopButtonY, btnSz, btnSz);
 
     self.audioButton.hidden = !self.showAudioButton;
     if (self.showAudioButton) {
-        CGFloat audioW = 52.0;
-        rightX -= (audioW + gap + 2.0);
-        self.audioButton.frame = CGRectMake(rightX, btnY, audioW, btnH);
+        rx -= (btnSz + btnGap);
+        self.audioButton.frame = CGRectMake(rx, kK93TopButtonY, btnSz, btnSz);
     }
 
-    /* Centered book title + subtle chapter subtitle */
-    CGFloat leftLimit = CGRectGetMaxX(self.backButton.frame) + 10.0;
-    CGFloat rightLimit = rightX - 10.0;
-    CGFloat availW = MAX(40.0, rightLimit - leftLimit);
-    CGFloat maxSymHalf = MIN(w * 0.5 - leftLimit, rightLimit - w * 0.5);
-    CGFloat titleX = leftLimit;
-    CGFloat titleW = availW;
-    if (maxSymHalf >= 120.0) {
-        titleW = maxSymHalf * 2.0;
-        titleX = w * 0.5 - maxSymHalf;
+    self.jumpBackCircleButton.hidden = !self.jumpBackPillVisible;
+    if (self.jumpBackPillVisible) {
+        rx -= (btnSz + btnGap);
+        self.jumpBackCircleButton.frame = CGRectMake(rx, kK93TopButtonY, btnSz, btnSz);
     }
 
-    BOOL hasSubtitle = (self.currentChapterTitle.length > 0 &&
-                        ![self.currentChapterTitle isEqualToString:self.bookTitleString]);
-    self.subtitleLabel.hidden = !hasSubtitle;
-    if (hasSubtitle) {
-        self.titleLabel.frame = CGRectMake(titleX, statusInset + 5.0, titleW, 20.0);
-        self.subtitleLabel.frame = CGRectMake(titleX, statusInset + 25.0, titleW, 16.0);
-    } else {
-        self.titleLabel.frame = CGRectMake(titleX, btnY, titleW, btnH);
-        self.subtitleLabel.frame = CGRectZero;
-    }
-
-    /* Fixed-Width 24pt Chapter-Tick Reading Footer aligned to text column */
+    /* Fixed-Width 24pt Chapter-Tick Reading Footer */
     self.footerBar.frame = CGRectMake(0.0, h - kK93FooterHeight, w, kK93FooterHeight);
 
     CGFloat colX;
@@ -1204,11 +1075,9 @@ static UIImage *k93_iconSun(CGFloat size) {
         colX = MAX(8.0, MIN(round(self.customColumnInset), w - 60.0));
         colW = MAX(120.0, MIN(round(self.customColumnWidth), w - colX - 8.0));
     } else if (w > 800.0) {
-        /* Landscape 2-col alignment: x=56 .. 968 => 912pt on 1024pt iPad 2 */
         colX = 56.0;
         colW = MAX(200.0, w - 112.0);
     } else {
-        /* Portrait alignment: x=72 .. 696 => 624pt exact on 768pt iPad 2 */
         colX = 72.0;
         colW = MAX(200.0, w - 144.0);
     }
@@ -1222,15 +1091,12 @@ static UIImage *k93_iconSun(CGFloat size) {
     self.chapterProgressView.frame = CGRectMake(colX, trackViewY, colW, trackViewH);
     [self updateProgressBarFill];
 
-    /* Tabular 11pt metadata row below track, separated purely by 12pt whitespace */
     CGFloat textY = 7.0;
     CGFloat textH = 15.0;
     CGFloat sepGap = 12.0;
-
     CGFloat clockW = ceil([self.footerClockBatteryLabel sizeThatFits:CGSizeMake(140.0, textH)].width);
     CGFloat pageW = ceil([self.footerPagePercentLabel sizeThatFits:CGSizeMake(200.0, textH)].width);
     CGFloat colRight = colX + colW;
-
     CGFloat clockX = colRight - clockW;
     CGFloat pageX = clockX - (clockW > 0.0 ? sepGap : 0.0) - pageW;
     CGFloat chapterMaxW = MAX(40.0, pageX - sepGap - colX);
@@ -1239,39 +1105,69 @@ static UIImage *k93_iconSun(CGFloat size) {
     self.footerPagePercentLabel.frame = CGRectMake(pageX, textY, pageW, textH);
     self.footerChapterLabel.frame = CGRectMake(colX, textY, chapterMaxW, textH);
 
-    /* Bottom Scrubber Bar */
-    CGFloat scrubBottom = self.footerVisible ? (h - kK93FooterHeight) : h;
-    self.bottomScrubBar.frame = CGRectMake(0.0, scrubBottom - kK93ScrubBarHeight, w, kK93ScrubBarHeight);
-    self.scrubBorder.frame = CGRectMake(0.0, 0.0, w, px);
+    /* Bottom Floating HUD Container (floating Progress Pill / 542px Scrubber + bottom-right Aa circle) */
+    CGFloat bottomMargin = self.footerVisible ? (kK93FooterHeight + 12.0) : 16.0;
+    CGFloat containerH = kK93ScrubberCardH + 16.0;
+    CGFloat containerY = floor(h - bottomMargin - containerH);
+    self.bottomScrubBar.frame = CGRectMake(0.0, containerY, w, containerH);
 
-    CGFloat jumpW = 112.0;
-    self.pageJumpButton.frame = CGRectMake(w - jumpW - 18.0, 8.0, jumpW, 44.0);
-    self.pageSlider.frame = CGRectMake(20.0, 8.0, MAX(80.0, w - jumpW - 52.0), 44.0);
+    /* Bottom-right circular 44x44 Aa button */
+    CGFloat aaY = floor(containerH - btnSz);
+    self.settingsButton.frame = CGRectMake(w - sideM - btnSz, aaY, btnSz, btnSz);
 
-    /* 5 Theme quick-pills centered in row 2 (>= 44pt touch height) */
-    NSUInteger pillCount = self.themeQuickButtons.count;
-    if (pillCount > 0) {
-        CGFloat pillGap = 8.0;
-        CGFloat maxRowW = MIN(w - 36.0, 440.0);
-        CGFloat pillW = floor((maxRowW - pillGap * (CGFloat)(pillCount - 1)) / (CGFloat)pillCount);
-        CGFloat totalRowW = pillW * (CGFloat)pillCount + pillGap * (CGFloat)(pillCount - 1);
-        CGFloat startX = floor((w - totalRowW) * 0.5);
-        for (NSUInteger i = 0; i < pillCount; i++) {
-            self.themeQuickButtons[i].frame = CGRectMake(startX + (CGFloat)i * (pillW + pillGap), 58.0, pillW, 44.0);
-        }
+    /* Floating 40px Progress Pill centered horizontally */
+    CGSize pillFit = [self.progressPillButton sizeThatFits:CGSizeMake(w - 156.0, kK93ProgressPillH)];
+    CGFloat pillW = floor(MAX(160.0, MIN(pillFit.width, w - (sideM + btnSz + 16.0) * 2.0)));
+    CGFloat pillX = floor((w - pillW) * 0.5);
+    CGFloat pillY = floor(containerH - kK93ProgressPillH - 2.0);
+    self.progressPillButton.frame = CGRectMake(pillX, pillY, pillW, kK93ProgressPillH);
+
+    /* Expanded 542x56px Floating Chapter Scrubber Capsule */
+    CGFloat maxScrubW = w - (sideM + btnSz + 14.0) - sideM;
+    CGFloat scrubW = floor(MIN(kK93ScrubberCardW, MAX(280.0, maxScrubW)));
+    CGFloat scrubX = floor((w - scrubW) * 0.5);
+    if (scrubX + scrubW > CGRectGetMinX(self.settingsButton.frame) - 10.0) {
+        scrubX = floor(MAX(sideM, CGRectGetMinX(self.settingsButton.frame) - 10.0 - scrubW));
     }
+    CGFloat scrubY = floor(containerH - kK93ScrubberCardH);
+    self.scrubberCard.frame = CGRectMake(scrubX, scrubY, scrubW, kK93ScrubberCardH);
+    self.scrubberCardBg.frame = self.scrubberCard.bounds;
+
+    BOOL showChapBtns = ([self.delegate respondsToSelector:@selector(readerChromeDidRequestPreviousChapter:)] ||
+                         [self.delegate respondsToSelector:@selector(readerChromeDidRequestNextChapter:)]);
+    self.prevChapterButton.hidden = !showChapBtns;
+    self.nextChapterButton.hidden = !showChapBtns;
+
+    CGFloat sx = 10.0;
+    if (showChapBtns) {
+        self.prevChapterButton.frame = CGRectMake(sx, 6.0, 34.0, 44.0);
+        sx += 36.0;
+    }
+    CGFloat closeW = 36.0;
+    CGFloat jumpW = 86.0;
+    CGFloat nextW = showChapBtns ? 34.0 : 0.0;
+    CGFloat rightEdge = scrubW - 8.0 - closeW;
+    self.scrubberCloseButton.frame = CGRectMake(rightEdge, 6.0, closeW, 44.0);
+    rightEdge -= (jumpW + 6.0);
+    self.pageJumpButton.frame = CGRectMake(rightEdge, 10.0, jumpW, 36.0);
+    if (showChapBtns) {
+        rightEdge -= (nextW + 4.0);
+        self.nextChapterButton.frame = CGRectMake(rightEdge, 6.0, nextW, 44.0);
+    }
+    CGFloat sliderW = MAX(60.0, rightEdge - sx - 8.0);
+    self.pageSlider.frame = CGRectMake(sx, 6.0, sliderW, 44.0);
 
     [self positionScrubPreviewPill];
 
     /* Centered Status Toast Pill */
-    CGFloat pillW = MIN(260.0, w - 40.0);
-    CGFloat pillH = 34.0;
-    self.pillHUD.frame = CGRectMake((w - pillW) * 0.5, kK93TopBarHeight + 16.0, pillW, pillH);
+    CGFloat toastW = floor(MIN(280.0, w - 40.0));
+    CGFloat toastH = 34.0;
+    self.pillHUD.frame = CGRectMake(floor((w - toastW) * 0.5), kK93TopButtonY + btnSz + 12.0, toastW, toastH);
 
     /* Brightness OSD Pill */
     CGFloat osdW = 224.0;
     CGFloat osdH = 44.0;
-    self.brightnessOSD.frame = CGRectMake((w - osdW) * 0.5, kK93TopBarHeight + 16.0, osdW, osdH);
+    self.brightnessOSD.frame = CGRectMake(floor((w - osdW) * 0.5), kK93TopButtonY + btnSz + 12.0, osdW, osdH);
 
     [self layoutJumpBackPillInBounds:bounds];
     [self layoutSelectionBarInBounds:bounds];
@@ -1279,55 +1175,52 @@ static UIImage *k93_iconSun(CGFloat size) {
 }
 
 - (void)layoutJumpBackPillInBounds:(CGRect)bounds {
-    CGFloat w = CGRectGetWidth(bounds);
-    CGFloat h = CGRectGetHeight(bounds);
-    CGFloat px = k93_onePixel();
-    CGFloat pillH = 38.0;
+    CGFloat w = floor(CGRectGetWidth(bounds));
+    CGFloat h = floor(CGRectGetHeight(bounds));
+    CGFloat pillH = 40.0;
     CGFloat dismissW = 36.0;
     NSString *title = [self.jumpBackActionButton titleForState:UIControlStateNormal] ?: @"< Return";
     CGSize titleSz = [title sizeWithAttributes:@{NSFontAttributeName: self.jumpBackActionButton.titleLabel.font}];
-    CGFloat actionW = ceil(titleSz.width) + 24.0;
-    CGFloat pillW = MIN(MAX(140.0, actionW + px + dismissW), MAX(140.0, w - 32.0));
-    actionW = MAX(80.0, pillW - px - dismissW);
+    CGFloat actionW = ceil(titleSz.width) + 26.0;
+    CGFloat pillW = floor(MIN(MAX(140.0, actionW + 1.0 + dismissW), MAX(140.0, w - 32.0)));
+    actionW = MAX(80.0, pillW - 1.0 - dismissW);
 
     CGFloat bottomAnchor = self.hudVisible
-        ? CGRectGetMinY(self.bottomScrubBar.frame)
-        : (self.footerVisible ? (h - kK93FooterHeight) : h);
-    CGFloat pillX = MAX(16.0, self.footerColumnInset);
-    if (pillX + pillW > w - 16.0) {
-        pillX = MAX(16.0, w - pillW - 16.0);
-    }
-    CGFloat pillY = MAX(kK93TopBarHeight + 12.0, bottomAnchor - pillH - 12.0);
-    self.jumpBackPill.frame = CGRectMake(floor(pillX), floor(pillY), pillW, pillH);
+        ? (CGRectGetMinY(self.bottomScrubBar.frame) - 8.0)
+        : (self.footerVisible ? (h - kK93FooterHeight - 12.0) : (h - 16.0));
+    CGFloat sideM = (w > 800.0) ? 20.0 : 16.0;
+    CGFloat pillY = floor(MAX(kK93TopButtonY + kK93CornerButtonSize + 12.0, bottomAnchor - pillH));
+    self.jumpBackPill.frame = CGRectMake(sideM, pillY, pillW, pillH);
+    self.jumpBackPillBg.frame = self.jumpBackPill.bounds;
     self.jumpBackActionButton.frame = CGRectMake(0.0, 0.0, actionW, pillH);
-    self.jumpBackDivider.frame = CGRectMake(actionW, 7.0, px, pillH - 14.0);
-    self.jumpBackDismissButton.frame = CGRectMake(actionW + px, 0.0, dismissW, pillH);
+    self.jumpBackDivider.frame = CGRectMake(actionW, 8.0, 1.0, pillH - 16.0);
+    self.jumpBackDismissButton.frame = CGRectMake(actionW + 1.0, 0.0, dismissW, pillH);
 }
 
 - (void)layoutSelectionBarInBounds:(CGRect)bounds {
-    CGFloat w = CGRectGetWidth(bounds);
-    CGFloat h = CGRectGetHeight(bounds);
-    CGFloat px = k93_onePixel();
-    CGFloat barH = 44.0;
-    CGFloat x = 8.0;
-
-    for (NSUInteger i = 0; i < self.selectionSwatchButtons.count; i++) {
-        UIButton *sw = self.selectionSwatchButtons[i];
-        sw.frame = CGRectMake(x, 0.0, 34.0, barH);
-        if (i < self.selectionSwatchDots.count) {
-            self.selectionSwatchDots[i].frame = CGRectMake(6.0, floor((barH - 22.0) * 0.5), 22.0, 22.0);
-        }
-        x += 34.0;
-    }
-
-    x += 4.0;
-    self.selectionSwatchDivider.frame = CGRectMake(x, 9.0, px, barH - 18.0);
-    x += px + 4.0;
+    /* Upgraded Floating Vertical CoreText Selection Action Menu (Sheet 06 style) */
+    CGFloat w = floor(CGRectGetWidth(bounds));
+    CGFloat h = floor(CGRectGetHeight(bounds));
+    CGFloat menuW = 216.0;
+    CGFloat swatchRowH = 48.0;
+    CGFloat rowH = 42.0;
 
     self.selectionDefineButton.hidden = !self.selectionShowDefine;
     self.selectionDeleteButton.hidden = !self.selectionExistingHighlight;
+    [self.selectionNoteButton setTitle:(self.selectionExistingHighlight ? @"Edit Note" : @"Add Note")
+                              forState:UIControlStateNormal];
 
-    NSArray<UIButton *> *textButtons = @[
+    CGFloat swW = floor((menuW - 16.0) / 4.0);
+    for (NSUInteger i = 0; i < self.selectionSwatchButtons.count; i++) {
+        UIButton *sw = self.selectionSwatchButtons[i];
+        sw.frame = CGRectMake(8.0 + (CGFloat)i * swW, 2.0, swW, 44.0);
+        if (i < self.selectionSwatchDots.count) {
+            self.selectionSwatchDots[i].frame = CGRectMake(floor((swW - 22.0) * 0.5), 11.0, 22.0, 22.0);
+        }
+    }
+    self.selectionSwatchDivider.frame = CGRectMake(0.0, swatchRowH, menuW, 1.0);
+
+    NSArray<UIButton *> *rows = @[
         self.selectionNoteButton,
         self.selectionSentenceButton,
         self.selectionRangeButton,
@@ -1335,56 +1228,77 @@ static UIImage *k93_iconSun(CGFloat size) {
         self.selectionCopyButton,
         self.selectionDeleteButton
     ];
-    for (UIButton *btn in textButtons) {
+    CGFloat y = swatchRowH + 1.0;
+    NSUInteger visibleRemaining = 0;
+    for (UIButton *b in rows) {
+        if (!b.hidden) visibleRemaining++;
+    }
+    for (NSUInteger i = 0; i < rows.count; i++) {
+        UIButton *btn = rows[i];
+        UIView *div = (i < self.selectionRowDividers.count) ? self.selectionRowDividers[i] : nil;
         if (btn.hidden) {
             btn.frame = CGRectZero;
+            div.hidden = YES;
             continue;
         }
-        CGSize fit = [btn sizeThatFits:CGSizeMake(140.0, barH)];
-        CGFloat bw = MAX(46.0, ceil(fit.width));
-        btn.frame = CGRectMake(x, 0.0, bw, barH);
-        x += bw;
+        visibleRemaining--;
+        btn.frame = CGRectMake(0.0, y, menuW, rowH);
+        y += rowH;
+        if (div) {
+            div.hidden = (visibleRemaining == 0);
+            div.frame = CGRectMake(14.0, y, menuW - 28.0, 1.0);
+            if (visibleRemaining > 0) y += 1.0;
+        }
     }
+    CGFloat menuH = y + 4.0;
 
-    CGFloat barW = MIN(x + 8.0, MAX(200.0, w - 24.0));
     CGFloat anchorMidX = CGRectIsEmpty(self.selectionAnchorRect)
         ? (w * 0.5)
         : CGRectGetMidX(self.selectionAnchorRect);
-    CGFloat barX = floor(anchorMidX - barW * 0.5);
-    barX = MAX(12.0, MIN(barX, w - barW - 12.0));
+    CGFloat menuX = floor(anchorMidX - menuW * 0.5);
+    menuX = MAX(12.0, MIN(menuX, w - menuW - 12.0));
 
-    CGFloat topLimit = self.hudVisible ? (kK93TopBarHeight + 10.0) : 28.0;
+    CGFloat topLimit = self.hudVisible ? (kK93TopButtonY + kK93CornerButtonSize + 12.0) : 28.0;
     CGFloat footerSpace = self.footerVisible ? kK93FooterHeight : 0.0;
-    CGFloat bottomLimit = h - footerSpace - barH - 12.0;
+    CGFloat bottomLimit = h - footerSpace - menuH - 12.0;
 
-    CGFloat barY;
+    CGFloat menuY;
     if (CGRectIsEmpty(self.selectionAnchorRect)) {
-        barY = topLimit + 16.0;
-    } else if (CGRectGetMinY(self.selectionAnchorRect) - barH - 10.0 >= topLimit) {
-        barY = CGRectGetMinY(self.selectionAnchorRect) - barH - 10.0;
+        menuY = floor((h - menuH) * 0.5);
+    } else if (CGRectGetMaxY(self.selectionAnchorRect) + 14.0 + menuH <= h - footerSpace - 12.0) {
+        menuY = CGRectGetMaxY(self.selectionAnchorRect) + 14.0;
+    } else if (CGRectGetMinY(self.selectionAnchorRect) - 14.0 - menuH >= topLimit) {
+        menuY = CGRectGetMinY(self.selectionAnchorRect) - 14.0 - menuH;
     } else {
-        barY = CGRectGetMaxY(self.selectionAnchorRect) + 10.0;
+        /* Place to right or left of selection if vertical space is tight */
+        menuY = MAX(topLimit, MIN(floor(CGRectGetMidY(self.selectionAnchorRect) - menuH * 0.5), bottomLimit));
+        if (CGRectGetMaxX(self.selectionAnchorRect) + 16.0 + menuW <= w - 12.0) {
+            menuX = floor(CGRectGetMaxX(self.selectionAnchorRect) + 16.0);
+        } else if (CGRectGetMinX(self.selectionAnchorRect) - 16.0 - menuW >= 12.0) {
+            menuX = floor(CGRectGetMinX(self.selectionAnchorRect) - 16.0 - menuW);
+        }
     }
-    barY = MAX(topLimit, MIN(barY, bottomLimit));
-    self.selectionBar.frame = CGRectMake(barX, floor(barY), barW, barH);
+    menuY = MAX(topLimit, MIN(floor(menuY), MAX(topLimit, bottomLimit)));
+    self.selectionBar.frame = CGRectMake(menuX, menuY, menuW, menuH);
+    self.selectionBarBg.frame = self.selectionBar.bounds;
 }
 
 - (void)layoutRangeBannerInBounds:(CGRect)bounds {
-    CGFloat w = CGRectGetWidth(bounds);
-    CGFloat px = k93_onePixel();
+    CGFloat w = floor(CGRectGetWidth(bounds));
     CGFloat bannerH = 44.0;
-    CGFloat cancelW = 74.0;
+    CGFloat cancelW = 78.0;
     NSString *msg = self.rangeBannerLabel.text ?: @"Tap ending word";
     CGSize msgSz = [msg sizeWithAttributes:@{NSFontAttributeName: self.rangeBannerLabel.font}];
-    CGFloat labelW = MAX(140.0, ceil(msgSz.width) + 28.0);
-    CGFloat bannerW = MIN(labelW + px + cancelW, MAX(220.0, w - 32.0));
-    labelW = MAX(100.0, bannerW - px - cancelW);
+    CGFloat labelW = MAX(150.0, ceil(msgSz.width) + 28.0);
+    CGFloat bannerW = floor(MIN(labelW + 1.0 + cancelW, MAX(220.0, w - 32.0)));
+    labelW = MAX(100.0, bannerW - 1.0 - cancelW);
 
-    CGFloat bannerY = self.hudVisible ? (kK93TopBarHeight + 12.0) : 28.0;
+    CGFloat bannerY = self.hudVisible ? (kK93TopButtonY + kK93CornerButtonSize + 12.0) : 28.0;
     self.rangeBanner.frame = CGRectMake(floor((w - bannerW) * 0.5), bannerY, bannerW, bannerH);
+    self.rangeBannerBg.frame = self.rangeBanner.bounds;
     self.rangeBannerLabel.frame = CGRectMake(0.0, 0.0, labelW, bannerH);
-    self.rangeBannerDivider.frame = CGRectMake(labelW, 8.0, px, bannerH - 16.0);
-    self.rangeBannerCancelButton.frame = CGRectMake(labelW + px, 0.0, cancelW, bannerH);
+    self.rangeBannerDivider.frame = CGRectMake(labelW, 8.0, 1.0, bannerH - 16.0);
+    self.rangeBannerCancelButton.frame = CGRectMake(labelW + 1.0, 0.0, cancelW, bannerH);
 }
 
 - (void)updateProgressBarFill {
@@ -1398,99 +1312,107 @@ static UIImage *k93_iconSun(CGFloat size) {
 
 - (void)positionScrubPreviewPill {
     if (!self.hostView) return;
-    CGFloat w = CGRectGetWidth(self.hostView.bounds);
-    CGFloat pillW = MIN(250.0, w - 32.0);
+    CGFloat w = floor(CGRectGetWidth(self.hostView.bounds));
+    CGFloat pillW = floor(MIN(260.0, w - 32.0));
     BOOL hasSub = (self.scrubPreviewChapterLabel.text.length > 0);
-    CGFloat pillH = hasSub ? 48.0 : 32.0;
+    CGFloat pillH = hasSub ? 50.0 : 36.0;
 
-    CGRect sliderFrame = self.pageSlider.frame;
+    CGRect sliderInHost = [self.scrubberCard convertRect:self.pageSlider.frame toView:self.hostView];
     CGFloat frac = 0.0;
     if (self.pageSlider.maximumValue > self.pageSlider.minimumValue) {
         frac = (self.pageSlider.value - self.pageSlider.minimumValue) /
                (self.pageSlider.maximumValue - self.pageSlider.minimumValue);
     }
-    CGFloat thumbX = CGRectGetMinX(sliderFrame) + 14.0 + frac * MAX(0.0, CGRectGetWidth(sliderFrame) - 28.0);
-    CGFloat pillX = thumbX - pillW * 0.5;
-    pillX = MAX(16.0, MIN(pillX, w - pillW - 16.0));
-    CGFloat pillY = CGRectGetMinY(self.bottomScrubBar.frame) - pillH - 10.0;
+    CGFloat thumbX = CGRectGetMinX(sliderInHost) + 14.0 + frac * MAX(0.0, CGRectGetWidth(sliderInHost) - 28.0);
+    CGFloat pillX = floor(MAX(16.0, MIN(thumbX - pillW * 0.5, w - pillW - 16.0)));
+    CGFloat pillY = floor(CGRectGetMinY(self.bottomScrubBar.frame) - pillH - 8.0);
 
     self.scrubPreviewPill.frame = CGRectMake(pillX, pillY, pillW, pillH);
+    self.scrubPreviewBg.frame = self.scrubPreviewPill.bounds;
     if (hasSub) {
-        self.scrubPreviewPageLabel.frame = CGRectMake(12.0, 6.0, pillW - 24.0, 18.0);
-        self.scrubPreviewChapterLabel.frame = CGRectMake(12.0, 25.0, pillW - 24.0, 16.0);
+        self.scrubPreviewPageLabel.frame = CGRectMake(12.0, 7.0, pillW - 24.0, 18.0);
+        self.scrubPreviewChapterLabel.frame = CGRectMake(12.0, 26.0, pillW - 24.0, 16.0);
     } else {
         self.scrubPreviewPageLabel.frame = CGRectMake(12.0, 0.0, pillW - 24.0, pillH);
         self.scrubPreviewChapterLabel.frame = CGRectZero;
     }
 }
 
+#pragma mark - Theme Styling (Pre-Baked 9-Slice Specular Glass)
+
 - (void)applyTheme:(K93Theme *)theme {
+    if (!theme) return;
     self.theme = theme;
-    [self applySurfacePaletteForTheme:theme];
 
-    self.topBorder.backgroundColor = theme.hairlineColor;
-    self.scrubBorder.backgroundColor = theme.hairlineColor;
+    UIImage *circleBg = [K93GlassAssetFactory circleButtonImageForTheme:theme];
+    UIImage *capsuleBg = [K93GlassAssetFactory capsulePillImageForTheme:theme];
+    UIImage *popoverBg = [K93GlassAssetFactory popoverCardImageForTheme:theme];
 
+    NSArray *circleButtons = @[
+        self.closeButton ?: [NSNull null],
+        self.jumpBackCircleButton ?: [NSNull null],
+        self.audioButton ?: [NSNull null],
+        self.bookmarkButton ?: [NSNull null],
+        self.moreButton ?: [NSNull null],
+        self.settingsButton ?: [NSNull null]
+    ];
+    for (id obj in circleButtons) {
+        if ([obj isKindOfClass:[UIButton class]]) {
+            UIButton *b = (UIButton *)obj;
+            [b setBackgroundImage:circleBg forState:UIControlStateNormal];
+            b.tintColor = theme.primaryOnGlassColor;
+            [b setTitleColor:theme.primaryOnGlassColor forState:UIControlStateNormal];
+        }
+    }
+    self.bookmarkButton.tintColor = self.currentPageBookmarked ? theme.accentOnGlassColor : theme.primaryOnGlassColor;
+    self.jumpBackCircleButton.tintColor = theme.accentOnGlassColor;
+    self.audioButton.tintColor = theme.accentOnGlassColor;
+
+    /* Progress Pill & Expanded Scrubber Capsule */
+    [self.progressPillButton setBackgroundImage:capsuleBg forState:UIControlStateNormal];
+    [self.progressPillButton setTitleColor:theme.primaryOnGlassColor forState:UIControlStateNormal];
+
+    self.scrubberCardBg.image = capsuleBg;
+    [self.prevChapterButton setTitleColor:theme.primaryOnGlassColor forState:UIControlStateNormal];
+    [self.nextChapterButton setTitleColor:theme.primaryOnGlassColor forState:UIControlStateNormal];
+    self.scrubberCloseButton.tintColor = theme.secondaryOnGlassColor;
+
+    self.pageSlider.minimumTrackTintColor = theme.accentOnGlassColor;
+    self.pageSlider.maximumTrackTintColor = theme.outerBorderColor;
+
+    self.pageJumpButton.backgroundColor = theme.activePillFillColor;
+    self.pageJumpButton.layer.borderColor = theme.outerBorderColor.CGColor;
+    [self.pageJumpButton setTitleColor:theme.primaryOnGlassColor forState:UIControlStateNormal];
+
+    /* Scrub Preview Tooltip */
+    self.scrubPreviewBg.image = popoverBg;
+    self.scrubPreviewPageLabel.textColor = theme.primaryOnGlassColor;
+    self.scrubPreviewChapterLabel.textColor = theme.secondaryOnGlassColor;
+
+    /* 24pt Reading Footer */
     self.chapterProgressView.trackColor = theme.hairlineColor;
     self.chapterProgressView.fillColor = theme.accentColor;
     self.chapterProgressView.passedTickColor = theme.canvasColor;
     self.chapterProgressView.unpassedTickColor = theme.mutedColor;
     [self.chapterProgressView setNeedsDisplay];
-
     [self updateFooterModeVisibility];
 
-    self.titleLabel.textColor = theme.inkColor;
-    self.subtitleLabel.textColor = theme.mutedColor;
     self.footerChapterLabel.textColor = theme.mutedColor;
     self.footerPagePercentLabel.textColor = theme.mutedColor;
     self.footerClockBatteryLabel.textColor = theme.mutedColor;
 
-    self.backButton.tintColor = theme.accentColor;
-    [self.backButton setTitleColor:theme.accentColor forState:UIControlStateNormal];
+    /* Jump-Back Return Pill */
+    self.jumpBackPillBg.image = capsuleBg;
+    self.jumpBackDivider.backgroundColor = theme.outerBorderColor;
+    [self.jumpBackActionButton setTitleColor:theme.accentOnGlassColor forState:UIControlStateNormal];
+    [self.jumpBackDismissButton setTitleColor:theme.secondaryOnGlassColor forState:UIControlStateNormal];
 
-    self.settingsButton.tintColor = theme.inkColor;
-    [self.settingsButton setTitleColor:theme.inkColor forState:UIControlStateNormal];
-
-    self.audioButton.tintColor = theme.accentColor;
-    [self.audioButton setTitleColor:theme.accentColor forState:UIControlStateNormal];
-    self.audioButton.backgroundColor = theme.canvasColor;
-    self.audioButton.layer.borderColor = theme.hairlineColor.CGColor;
-
-    NSArray<UIButton *> *iconButtons = @[
-        self.highlightButton, self.dictionaryButton, self.searchButton, self.tocButton, self.syncButton
-    ];
-    for (UIButton *b in iconButtons) {
-        b.tintColor = theme.inkColor;
+    /* Vertical Selection Menu */
+    self.selectionBarBg.image = popoverBg;
+    self.selectionSwatchDivider.backgroundColor = theme.outerBorderColor;
+    for (UIView *div in self.selectionRowDividers) {
+        div.backgroundColor = theme.outerBorderColor;
     }
-    self.bookmarkButton.tintColor = self.currentPageBookmarked ? theme.accentColor : theme.inkColor;
-
-    self.pageSlider.minimumTrackTintColor = theme.accentColor;
-    self.pageSlider.maximumTrackTintColor = theme.hairlineColor;
-
-    self.pageJumpButton.backgroundColor = theme.canvasColor;
-    self.pageJumpButton.layer.borderColor = theme.hairlineColor.CGColor;
-    [self.pageJumpButton setTitleColor:theme.inkColor forState:UIControlStateNormal];
-
-    for (UIButton *pill in self.themeQuickButtons) {
-        BOOL sel = (pill.tag == (NSInteger)theme.mode);
-        pill.layer.borderWidth = sel ? 2.0 : k93_onePixel();
-        pill.layer.borderColor = sel ? theme.accentColor.CGColor : theme.hairlineColor.CGColor;
-    }
-
-    self.scrubPreviewPill.backgroundColor = theme.elevatedColor;
-    self.scrubPreviewPill.layer.borderColor = theme.hairlineColor.CGColor;
-    self.scrubPreviewPageLabel.textColor = theme.inkColor;
-    self.scrubPreviewChapterLabel.textColor = theme.mutedColor;
-
-    /* v0.6.0 Jump-Back Pill */
-    self.jumpBackPill.layer.borderColor = theme.hairlineColor.CGColor;
-    self.jumpBackDivider.backgroundColor = theme.hairlineColor;
-    [self.jumpBackActionButton setTitleColor:theme.accentColor forState:UIControlStateNormal];
-    [self.jumpBackDismissButton setTitleColor:theme.mutedColor forState:UIControlStateNormal];
-
-    /* v0.6.0 Selection Action Bar */
-    self.selectionBar.layer.borderColor = theme.hairlineColor.CGColor;
-    self.selectionSwatchDivider.backgroundColor = theme.hairlineColor;
     [self updateSelectionSwatchStylesForTheme:theme];
     NSArray<UIButton *> *selBtns = @[
         self.selectionNoteButton,
@@ -1500,18 +1422,15 @@ static UIImage *k93_iconSun(CGFloat size) {
         self.selectionCopyButton
     ];
     for (UIButton *b in selBtns) {
-        [b setTitleColor:theme.inkColor forState:UIControlStateNormal];
+        [b setTitleColor:theme.primaryOnGlassColor forState:UIControlStateNormal];
     }
-    UIColor *deleteCol = theme.isDark
-        ? [UIColor colorWithRed:0.86 green:0.46 blue:0.46 alpha:1.0]
-        : [UIColor colorWithRed:0.68 green:0.22 blue:0.22 alpha:1.0];
-    [self.selectionDeleteButton setTitleColor:deleteCol forState:UIControlStateNormal];
+    [self.selectionDeleteButton setTitleColor:theme.destructiveOnGlassColor forState:UIControlStateNormal];
 
-    /* v0.6.0 Range Selection Banner */
-    self.rangeBanner.layer.borderColor = theme.hairlineColor.CGColor;
-    self.rangeBannerLabel.textColor = theme.inkColor;
-    self.rangeBannerDivider.backgroundColor = theme.hairlineColor;
-    [self.rangeBannerCancelButton setTitleColor:theme.accentColor forState:UIControlStateNormal];
+    /* Range Selection Banner */
+    self.rangeBannerBg.image = capsuleBg;
+    self.rangeBannerLabel.textColor = theme.primaryOnGlassColor;
+    self.rangeBannerDivider.backgroundColor = theme.outerBorderColor;
+    [self.rangeBannerCancelButton setTitleColor:theme.accentOnGlassColor forState:UIControlStateNormal];
 }
 
 - (void)updateSelectionSwatchStylesForTheme:(K93Theme *)theme {
@@ -1520,17 +1439,15 @@ static UIImage *k93_iconSun(CGFloat size) {
         UIView *dot = self.selectionSwatchDots[i];
         dot.backgroundColor = (i < colors.count) ? colors[i] : theme.highlightColor;
         BOOL selected = ((NSInteger)i == self.selectionActiveColorIndex);
-        dot.layer.borderWidth = selected ? 2.0 : k93_onePixel();
-        dot.layer.borderColor = selected ? theme.inkColor.CGColor : theme.hairlineColor.CGColor;
+        dot.layer.borderWidth = selected ? 2.0 : 1.0;
+        dot.layer.borderColor = selected ? theme.primaryOnGlassColor.CGColor : theme.outerBorderColor.CGColor;
     }
 }
 
+#pragma mark - Page & Progress Formatting (Plain ASCII '|')
+
 - (void)setBookTitle:(NSString *)title {
     self.bookTitleString = title ?: @"";
-    self.titleLabel.text = self.bookTitleString;
-    if (self.hostView) {
-        [self layoutInBounds:self.hostView.bounds];
-    }
 }
 
 - (NSString *)formattedPageRatioForIndex:(NSInteger)idx {
@@ -1540,12 +1457,25 @@ static UIImage *k93_iconSun(CGFloat size) {
     return [NSString stringWithFormat:@"%ld / %ld", (long)(idx + 1), (long)self.totalPageCount];
 }
 
+- (NSString *)formattedProgressPillText {
+    NSInteger dispPage = MIN(self.currentPageIndex + 1, MAX(1, self.totalPageCount));
+    double pct = (self.totalPageCount > 0) ? ((double)dispPage * 100.0 / (double)self.totalPageCount) : 0.0;
+    NSString *approx = self.totalPagesApproximate ? @"~" : @"";
+    if (self.currentChapterNumber > 0) {
+        return [NSString stringWithFormat:@"Ch %ld | p. %ld of %@%ld | %.0f%%",
+                (long)self.currentChapterNumber, (long)dispPage, approx, (long)self.totalPageCount, pct];
+    }
+    return [NSString stringWithFormat:@"p. %ld of %@%ld | %.0f%%",
+            (long)dispPage, approx, (long)self.totalPageCount, pct];
+}
+
 - (void)updatePageIndex:(NSInteger)pageIndex
              totalPages:(NSInteger)totalPages
            chapterTitle:(nullable NSString *)chapterTitle {
     [self updatePageIndex:pageIndex
                totalPages:totalPages
             isApproximate:self.totalPagesApproximate
+            chapterNumber:self.currentChapterNumber
              chapterTitle:chapterTitle];
 }
 
@@ -1553,9 +1483,22 @@ static UIImage *k93_iconSun(CGFloat size) {
              totalPages:(NSInteger)totalPages
           isApproximate:(BOOL)approximate
            chapterTitle:(nullable NSString *)chapterTitle {
+    [self updatePageIndex:pageIndex
+               totalPages:totalPages
+            isApproximate:approximate
+            chapterNumber:self.currentChapterNumber
+             chapterTitle:chapterTitle];
+}
+
+- (void)updatePageIndex:(NSInteger)pageIndex
+             totalPages:(NSInteger)totalPages
+          isApproximate:(BOOL)approximate
+          chapterNumber:(NSInteger)chapterNumber
+           chapterTitle:(nullable NSString *)chapterTitle {
     self.currentPageIndex = MAX(0, pageIndex);
     self.totalPageCount = MAX(1, totalPages);
     self.totalPagesApproximate = approximate;
+    self.currentChapterNumber = chapterNumber;
     self.currentChapterTitle = chapterTitle ?: @"";
 
     self.pageSlider.minimumValue = 0.0f;
@@ -1566,7 +1509,9 @@ static UIImage *k93_iconSun(CGFloat size) {
 
     [self.pageJumpButton setTitle:[self formattedPageRatioForIndex:self.currentPageIndex]
                          forState:UIControlStateNormal];
-    self.subtitleLabel.text = self.currentChapterTitle;
+    [self.progressPillButton setTitle:[self formattedProgressPillText]
+                             forState:UIControlStateNormal];
+
     self.footerChapterLabel.text = self.currentChapterTitle;
     [self updateProgressBarFill];
     [self refreshFooterStatusText];
@@ -1582,13 +1527,10 @@ static UIImage *k93_iconSun(CGFloat size) {
         NSInteger dispPage = MIN(self.currentPageIndex + 1, self.totalPageCount);
         double pct = (self.totalPageCount > 0) ? ((double)dispPage * 100.0 / (double)self.totalPageCount) : 0.0;
         NSString *totalPrefix = self.totalPagesApproximate ? @"~" : @"";
-
-        /* Center-right tabular metadata: "142 / 380  37%" (pure whitespace, zero decorative dots/dashes) */
         self.footerPagePercentLabel.text = [NSString stringWithFormat:@"%ld / %@%ld  %.0f%%",
                                             (long)dispPage, totalPrefix, (long)self.totalPageCount, pct];
     }
 
-    /* Far-right tabular metadata: "19:42  84%" */
     NSString *clock = [self.timeFormatter stringFromDate:[NSDate date]] ?: @"";
     float bat = [UIDevice currentDevice].batteryLevel;
     if (bat >= 0.0f) {
@@ -1603,12 +1545,48 @@ static UIImage *k93_iconSun(CGFloat size) {
     }
 }
 
+#pragma mark - HUD & Scrubber Expansion
+
 - (CGRect)settingsButtonRectInHostView {
     if (!self.hostView || !self.settingsButton) {
         CGFloat w = self.hostView ? CGRectGetWidth(self.hostView.bounds) : 768.0;
-        return CGRectMake(w - 56.0, 22.0, 44.0, 44.0);
+        CGFloat h = self.hostView ? CGRectGetHeight(self.hostView.bounds) : 1024.0;
+        return CGRectMake(w - 60.0, h - 72.0, 44.0, 44.0);
     }
-    return [self.topBar convertRect:self.settingsButton.frame toView:self.hostView];
+    return [self.bottomScrubBar convertRect:self.settingsButton.frame toView:self.hostView];
+}
+
+- (CGRect)moreButtonRectInHostView {
+    if (!self.hostView || !self.moreButton) {
+        CGFloat w = self.hostView ? CGRectGetWidth(self.hostView.bounds) : 768.0;
+        return CGRectMake(w - 60.0, kK93TopButtonY, 44.0, 44.0);
+    }
+    return [self.topBar convertRect:self.moreButton.frame toView:self.hostView];
+}
+
+- (void)setScrubberExpanded:(BOOL)expanded animated:(BOOL)animated {
+    _scrubberExpanded = expanded;
+    if (expanded) {
+        self.scrubberCard.hidden = NO;
+    } else {
+        self.progressPillButton.hidden = NO;
+        self.scrubPreviewPill.alpha = 0.0;
+    }
+    void (^changes)(void) = ^{
+        self.scrubberCard.alpha = expanded ? 1.0 : 0.0;
+        self.progressPillButton.alpha = expanded ? 0.0 : 1.0;
+    };
+    void (^done)(BOOL) = ^(BOOL finished) {
+        (void)finished;
+        self.scrubberCard.hidden = !self.scrubberExpanded;
+        self.progressPillButton.hidden = self.scrubberExpanded;
+    };
+    if (animated) {
+        [UIView animateWithDuration:0.18 animations:changes completion:done];
+    } else {
+        changes();
+        done(YES);
+    }
 }
 
 - (void)setHUDVisible:(BOOL)visible animated:(BOOL)animated {
@@ -1627,6 +1605,9 @@ static UIImage *k93_iconSun(CGFloat size) {
         [self.hostView bringSubviewToFront:self.brightnessOSD];
     } else {
         self.scrubPreviewPill.alpha = 0.0;
+        if (self.scrubberExpanded) {
+            [self setScrubberExpanded:NO animated:NO];
+        }
     }
 
     void (^changes)(void) = ^{
@@ -1647,7 +1628,7 @@ static UIImage *k93_iconSun(CGFloat size) {
     };
 
     if (animated) {
-        [UIView animateWithDuration:0.2 animations:changes completion:done];
+        [UIView animateWithDuration:0.18 animations:changes completion:done];
     } else {
         changes();
         done(YES);
@@ -1661,6 +1642,134 @@ static UIImage *k93_iconSun(CGFloat size) {
 - (void)toggleHUDAnimated:(BOOL)animated {
     [self setHUDVisible:!self.hudVisible animated:animated];
 }
+
+#pragma mark - Built-In More Menu (K93ThemedMenuController)
+
+- (void)handleMoreTapped {
+    if ([self.delegate respondsToSelector:@selector(readerChromeDidTapMore:)]) {
+        [self.delegate readerChromeDidTapMore:self];
+        return;
+    }
+    UIViewController *presenter = self.presenterViewController;
+    if (!presenter) {
+        /* Fallback to TOC if presenter not configured */
+        [self.delegate readerChromeDidTapTOC:self];
+        return;
+    }
+
+    NSMutableArray<K93MenuAction *> *actions = [NSMutableArray array];
+    __weak typeof(self) weakSelf = self;
+
+    [actions addObject:[K93MenuAction actionWithTitle:@"Contents & Bookmarks"
+                                                style:K93MenuActionStyleDefault
+                                              handler:^{
+        __strong typeof(weakSelf) s = weakSelf;
+        if (s) [s.delegate readerChromeDidTapTOC:s];
+    }]];
+
+    if (self.showSearchButton || [self.delegate respondsToSelector:@selector(readerChromeDidTapSearch:)]) {
+        [actions addObject:[K93MenuAction actionWithTitle:@"Search in Book"
+                                                    style:K93MenuActionStyleDefault
+                                                  handler:^{
+            __strong typeof(weakSelf) s = weakSelf;
+            if (s && [s.delegate respondsToSelector:@selector(readerChromeDidTapSearch:)]) {
+                [s.delegate readerChromeDidTapSearch:s];
+            }
+        }]];
+    }
+
+    if (self.showHighlightButton || [self.delegate respondsToSelector:@selector(readerChromeDidTapHighlightsList:)]) {
+        [actions addObject:[K93MenuAction actionWithTitle:@"Highlights & Notes"
+                                                    style:K93MenuActionStyleDefault
+                                                  handler:^{
+            __strong typeof(weakSelf) s = weakSelf;
+            if (!s) return;
+            if ([s.delegate respondsToSelector:@selector(readerChromeDidTapHighlightsList:)]) {
+                [s.delegate readerChromeDidTapHighlightsList:s];
+            } else if ([s.delegate respondsToSelector:@selector(readerChromeDidTapHighlight:)]) {
+                [s.delegate readerChromeDidTapHighlight:s];
+            }
+        }]];
+    }
+
+    if ([self.delegate respondsToSelector:@selector(readerChromeDidTapLineGuide:)]) {
+        NSString *lgSub = [K93LineGuideOverlayView displayNameForLevel:self.lineGuideLevel];
+        [actions addObject:[K93MenuAction actionWithTitle:@"Line Guide"
+                                                 subtitle:nil
+                                               detailText:lgSub
+                                                    style:K93MenuActionStyleDefault
+                                                  checked:(self.lineGuideLevel != K93LineGuideLevelOff)
+                                                  handler:^{
+            __strong typeof(weakSelf) s = weakSelf;
+            if (s) [s.delegate readerChromeDidTapLineGuide:s];
+        }]];
+    }
+
+    if ([self.delegate respondsToSelector:@selector(readerChromeDidTapBookDetails:)]) {
+        [actions addObject:[K93MenuAction actionWithTitle:@"Book Details"
+                                                    style:K93MenuActionStyleDefault
+                                                  handler:^{
+            __strong typeof(weakSelf) s = weakSelf;
+            if (s) [s.delegate readerChromeDidTapBookDetails:s];
+        }]];
+    }
+
+    if (self.showDictionaryButton && [self.delegate respondsToSelector:@selector(readerChromeDidTapDictionary:)]) {
+        [actions addObject:[K93MenuAction actionWithTitle:@"Dictionaries (WikDict)"
+                                                    style:K93MenuActionStyleDefault
+                                                  handler:^{
+            __strong typeof(weakSelf) s = weakSelf;
+            if (s) [s.delegate readerChromeDidTapDictionary:s];
+        }]];
+    }
+
+    if (self.showDocumentTools) {
+        if ([self.delegate respondsToSelector:@selector(readerChromeDidTapManualCrop:)]) {
+            [actions addObject:[K93MenuAction actionWithTitle:@"Manual Crop"
+                                                        style:K93MenuActionStyleDefault
+                                                      handler:^{
+                __strong typeof(weakSelf) s = weakSelf;
+                if (s) [s.delegate readerChromeDidTapManualCrop:s];
+            }]];
+        }
+        if ([self.delegate respondsToSelector:@selector(readerChromeDidTapArticleFlow:)]) {
+            [actions addObject:[K93MenuAction actionWithTitle:@"Article Flow"
+                                                        style:K93MenuActionStyleDefault
+                                                      handler:^{
+                __strong typeof(weakSelf) s = weakSelf;
+                if (s) [s.delegate readerChromeDidTapArticleFlow:s];
+            }]];
+        }
+        if ([self.delegate respondsToSelector:@selector(readerChromeDidTapScanEnhance:)]) {
+            [actions addObject:[K93MenuAction actionWithTitle:@"Scan Enhance"
+                                                        style:K93MenuActionStyleDefault
+                                                      handler:^{
+                __strong typeof(weakSelf) s = weakSelf;
+                if (s) [s.delegate readerChromeDidTapScanEnhance:s];
+            }]];
+        }
+    }
+
+    if (self.showSyncButton) {
+        [actions addObject:[K93MenuAction actionWithTitle:@"KOReader Sync"
+                                                    style:K93MenuActionStyleDefault
+                                                  handler:^{
+            __strong typeof(weakSelf) s = weakSelf;
+            if (s) [s.delegate readerChromeDidTapSync:s];
+        }]];
+    }
+
+    CGRect anchor = [self moreButtonRectInHostView];
+    [K93ThemedMenuController presentMenuFrom:presenter
+                                       title:(self.bookTitleString.length > 0 ? self.bookTitleString : @"Reader Menu")
+                                     message:(self.currentChapterTitle.length > 0 ? self.currentChapterTitle : nil)
+                                     actions:actions
+                                  sourceView:self.hostView
+                                  sourceRect:anchor
+                                       theme:self.theme];
+}
+
+#pragma mark - Toast & Brightness OSD
 
 - (void)showToastMessage:(NSString *)message {
     self.pillHUD.text = message;
@@ -1702,7 +1811,7 @@ static UIImage *k93_iconSun(CGFloat size) {
     }];
 }
 
-#pragma mark - v0.6.0 Jump-Back Pill, Selection Bar & Range Banner
+#pragma mark - Jump-Back, Selection Menu & Range Banner
 
 - (void)showJumpBackPillForPageIndex:(NSInteger)pageIndex {
     [self showJumpBackPillForPageIndex:pageIndex customTitle:nil actionHandler:nil];
@@ -1724,8 +1833,9 @@ static UIImage *k93_iconSun(CGFloat size) {
 
     self.jumpBackPillVisible = YES;
     self.jumpBackPill.hidden = NO;
+    self.jumpBackCircleButton.hidden = NO;
     if (self.hostView) {
-        [self layoutJumpBackPillInBounds:self.hostView.bounds];
+        [self layoutInBounds:self.hostView.bounds];
         [self.hostView bringSubviewToFront:self.jumpBackPill];
     }
     [UIView animateWithDuration:0.16 animations:^{
@@ -1737,6 +1847,7 @@ static UIImage *k93_iconSun(CGFloat size) {
     self.jumpBackPillVisible = NO;
     self.jumpBackTargetPageIndex = -1;
     self.jumpBackActionHandler = nil;
+    self.jumpBackCircleButton.hidden = YES;
     if (animated) {
         [UIView animateWithDuration:0.16 animations:^{
             self.jumpBackPill.alpha = 0.0;
@@ -1750,6 +1861,7 @@ static UIImage *k93_iconSun(CGFloat size) {
         self.jumpBackPill.alpha = 0.0;
         self.jumpBackPill.hidden = YES;
     }
+    if (self.hostView) [self layoutInBounds:self.hostView.bounds];
 }
 
 - (void)showSelectionBarAnchoredToRect:(CGRect)anchorRectInHostView
@@ -1824,9 +1936,7 @@ static UIImage *k93_iconSun(CGFloat size) {
 - (void)handleJumpBackTapped {
     void (^handler)(void) = self.jumpBackActionHandler;
     [self hideJumpBackPillAnimated:YES];
-    if (handler) {
-        handler();
-    }
+    if (handler) handler();
     if ([self.delegate respondsToSelector:@selector(readerChromeDidTapJumpBack:)]) {
         [self.delegate readerChromeDidTapJumpBack:self];
     }
@@ -1853,33 +1963,31 @@ static UIImage *k93_iconSun(CGFloat size) {
     }
 }
 
-+ (UIAlertController *)goToPageAlertWithCurrentPage:(NSInteger)currentPage
-                                         totalPages:(NSInteger)totalPages
-                                          onConfirm:(void (^)(NSInteger pageIndex))onConfirm {
+#pragma mark - Themed Go-to-Page Prompt (K93ThemedPromptController)
+
++ (K93ThemedPromptController *)presentGoToPagePromptFrom:(UIViewController *)presenter
+                                             currentPage:(NSInteger)currentPage
+                                              totalPages:(NSInteger)totalPages
+                                                   theme:(nullable K93Theme *)theme
+                                               onConfirm:(void (^)(NSInteger pageIndex))onConfirm {
     NSInteger safeTotal = MAX(1, totalPages);
     NSString *msg = [NSString stringWithFormat:@"Enter a page number between 1 and %ld.", (long)safeTotal];
-    UIAlertController *alert =
-        [UIAlertController alertControllerWithTitle:@"Go to Page"
-                                            message:msg
-                                     preferredStyle:UIAlertControllerStyleAlert];
-    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-        tf.keyboardType = UIKeyboardTypeNumberPad;
-        tf.clearButtonMode = UITextFieldViewModeWhileEditing;
-        tf.placeholder = [NSString stringWithFormat:@"%ld", (long)(currentPage + 1)];
-    }];
-    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"Jump" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        (void)a;
-        NSString *raw = alert.textFields.firstObject.text ?: @"";
-        NSInteger entered = [raw integerValue];
+    NSString *placeholder = [NSString stringWithFormat:@"%ld", (long)(currentPage + 1)];
+    return [K93ThemedPromptController presentPromptFrom:presenter
+                                                  title:@"Go to Page"
+                                                message:msg
+                                            placeholder:placeholder
+                                            initialText:nil
+                                           keyboardType:UIKeyboardTypeNumberPad
+                                           confirmTitle:@"Jump"
+                                                  theme:(theme ?: [K93Theme currentGlobalTheme])
+                                               onSubmit:^(NSString *value) {
+        NSInteger entered = [value integerValue];
         if (entered >= 1) {
             NSInteger idx = MAX(0, MIN(entered - 1, safeTotal - 1));
-            if (onConfirm) {
-                onConfirm(idx);
-            }
+            if (onConfirm) onConfirm(idx);
         }
-    }]];
-    return alert;
+    }];
 }
 
 #pragma mark - Gestures
@@ -1897,6 +2005,10 @@ static UIImage *k93_iconSun(CGFloat size) {
 }
 
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer {
+    if ((gestureRecognizer == self.swipeLeftRecognizer || gestureRecognizer == self.swipeRightRecognizer) &&
+        !self.horizontalSwipesEnabled) {
+        return NO;
+    }
     if ([self.delegate respondsToSelector:@selector(readerChromeShouldHandleGestures:)]) {
         if (![self.delegate readerChromeShouldHandleGestures:self]) {
             return (gestureRecognizer == self.tapRecognizer);
@@ -1905,48 +2017,35 @@ static UIImage *k93_iconSun(CGFloat size) {
 
     CGPoint pt = [gestureRecognizer locationInView:self.hostView];
     if (self.hudVisible) {
-        if (CGRectContainsPoint(self.topBar.frame, pt) ||
-            CGRectContainsPoint(self.bottomScrubBar.frame, pt)) {
+        CGRect scrubFrame = [self.bottomScrubBar convertRect:(self.scrubberExpanded ? self.scrubberCard.frame : self.progressPillButton.frame)
+                                                      toView:self.hostView];
+        CGRect aaFrame = [self.bottomScrubBar convertRect:self.settingsButton.frame toView:self.hostView];
+        if (CGRectContainsPoint(scrubFrame, pt) || CGRectContainsPoint(aaFrame, pt)) {
             return NO;
         }
     }
-    if (self.jumpBackPillVisible && CGRectContainsPoint(self.jumpBackPill.frame, pt)) {
-        return NO;
-    }
-    if (self.selectionBarVisible && CGRectContainsPoint(self.selectionBar.frame, pt)) {
-        return NO;
-    }
-    if (self.rangeBannerVisible && CGRectContainsPoint(self.rangeBanner.frame, pt)) {
-        return NO;
-    }
+    if (self.jumpBackPillVisible && CGRectContainsPoint(self.jumpBackPill.frame, pt)) return NO;
+    if (self.selectionBarVisible && CGRectContainsPoint(self.selectionBar.frame, pt)) return NO;
+    if (self.rangeBannerVisible && CGRectContainsPoint(self.rangeBanner.frame, pt)) return NO;
     if (self.selectionBarVisible || self.rangeBannerVisible) {
-        if (gestureRecognizer != self.tapRecognizer) {
-            return NO;
-        }
+        if (gestureRecognizer != self.tapRecognizer) return NO;
     }
 
     if (gestureRecognizer == self.brightnessPanRecognizer) {
         CGFloat edgeWidth = CGRectGetWidth(self.hostView.bounds) * kK93LeftEdgeFraction;
-        if (pt.x > edgeWidth) {
-            return NO;
-        }
+        if (pt.x > edgeWidth) return NO;
         CGPoint vel = [self.brightnessPanRecognizer velocityInView:self.hostView];
         return fabs(vel.y) > fabs(vel.x) * 1.2;
     }
 
     if (gestureRecognizer == self.rightEdgePanRecognizer) {
-        if (self.rightEdgeGesture == K93RightEdgeGestureOff) {
-            return NO;
-        }
+        if (self.rightEdgeGesture == K93RightEdgeGestureOff) return NO;
         if (self.rightEdgeGesture == K93RightEdgeGestureFontSize &&
             ![self.delegate respondsToSelector:@selector(readerChrome:didStepFontSize:)]) {
             return NO;
         }
         CGFloat w = CGRectGetWidth(self.hostView.bounds);
-        CGFloat edgeStart = w * (1.0 - kK93LeftEdgeFraction);
-        if (pt.x < edgeStart) {
-            return NO;
-        }
+        if (pt.x < w * (1.0 - kK93LeftEdgeFraction)) return NO;
         CGPoint vel = [self.rightEdgePanRecognizer velocityInView:self.hostView];
         return fabs(vel.y) > fabs(vel.x) * 1.2;
     }
@@ -1956,10 +2055,7 @@ static UIImage *k93_iconSun(CGFloat size) {
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
 shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
-    if (gestureRecognizer == self.brightnessPanRecognizer ||
-        gestureRecognizer == self.rightEdgePanRecognizer) {
-        return NO;
-    }
+    (void)gestureRecognizer;
     (void)otherGestureRecognizer;
     return NO;
 }
@@ -2027,10 +2123,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     } else if (gr.state == UIGestureRecognizerStateChanged) {
         CGPoint trans = [gr translationInView:self.hostView];
         CGFloat span = MAX(220.0, CGRectGetHeight(self.hostView.bounds) * 0.55);
-        CGFloat delta = -trans.y / span;
-        CGFloat nextVal = self.brightnessStartValue + delta;
-        if (nextVal < 0.02) nextVal = 0.02;
-        if (nextVal > 1.0) nextVal = 1.0;
+        CGFloat nextVal = MAX(0.02, MIN(1.0, self.brightnessStartValue - trans.y / span));
         [UIScreen mainScreen].brightness = nextVal;
         [self showBrightnessOSD:nextVal];
     } else if (gr.state == UIGestureRecognizerStateEnded ||
@@ -2071,9 +2164,10 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
             CGFloat pillW = CGRectGetWidth(self.scrubPreviewPill.frame);
             CGFloat pillH = CGRectGetHeight(self.scrubPreviewPill.frame);
             self.scrubPreviewPill.frame = CGRectMake(floor((w - pillW) * 0.5),
-                                                     kK93TopBarHeight + 16.0,
+                                                     kK93TopButtonY + kK93CornerButtonSize + 12.0,
                                                      pillW,
                                                      pillH);
+            self.scrubPreviewBg.frame = self.scrubPreviewPill.bounds;
             [self.hostView bringSubviewToFront:self.scrubPreviewPill];
             [UIView animateWithDuration:0.12 animations:^{
                 self.scrubPreviewPill.alpha = 1.0;
@@ -2090,9 +2184,10 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
             CGFloat pillW = CGRectGetWidth(self.scrubPreviewPill.frame);
             CGFloat pillH = CGRectGetHeight(self.scrubPreviewPill.frame);
             self.scrubPreviewPill.frame = CGRectMake(floor((w - pillW) * 0.5),
-                                                     kK93TopBarHeight + 16.0,
+                                                     kK93TopButtonY + kK93CornerButtonSize + 12.0,
                                                      pillW,
                                                      pillH);
+            self.scrubPreviewBg.frame = self.scrubPreviewPill.bounds;
         } else if (gr.state == UIGestureRecognizerStateEnded) {
             BOOL active = self.isRightEdgeScrubbing;
             NSInteger target = self.rightEdgeTargetPage;
@@ -2113,49 +2208,55 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     }
 }
 
-#pragma mark - Button, Theme Pill & Slider Actions
+#pragma mark - Button & Scrubber Actions
 
 - (void)handleBack {
     [self.delegate readerChromeDidTapBack:self];
-}
-
-- (void)handleHighlight {
-    if ([self.delegate respondsToSelector:@selector(readerChromeDidTapHighlight:)]) {
-        [self.delegate readerChromeDidTapHighlight:self];
-    }
-}
-
-- (void)handleSearch {
-    if ([self.delegate respondsToSelector:@selector(readerChromeDidTapSearch:)]) {
-        [self.delegate readerChromeDidTapSearch:self];
-    }
-}
-
-- (void)handleDictionary {
-    if ([self.delegate respondsToSelector:@selector(readerChromeDidTapDictionary:)]) {
-        [self.delegate readerChromeDidTapDictionary:self];
-    }
 }
 
 - (void)handleBookmark {
     [self.delegate readerChromeDidTapBookmark:self];
 }
 
-- (void)handleTOC {
-    [self.delegate readerChromeDidTapTOC:self];
-}
-
 - (void)handleSettings {
     [self.delegate readerChromeDidTapSettings:self];
-}
-
-- (void)handleSync {
-    [self.delegate readerChromeDidTapSync:self];
 }
 
 - (void)handleAudio {
     if ([self.delegate respondsToSelector:@selector(readerChromeDidTapAudio:)]) {
         [self.delegate readerChromeDidTapAudio:self];
+    }
+}
+
+- (void)handleProgressPillTapped {
+    [self setScrubberExpanded:YES animated:YES];
+}
+
+- (void)handleScrubberCollapseTapped {
+    [self setScrubberExpanded:NO animated:YES];
+}
+
+- (void)handleProgressPillSwipeLeft {
+    if ([self.delegate respondsToSelector:@selector(readerChromeDidRequestNextChapter:)]) {
+        [self.delegate readerChromeDidRequestNextChapter:self];
+    }
+}
+
+- (void)handleProgressPillSwipeRight {
+    if ([self.delegate respondsToSelector:@selector(readerChromeDidRequestPreviousChapter:)]) {
+        [self.delegate readerChromeDidRequestPreviousChapter:self];
+    }
+}
+
+- (void)handlePrevChapterTapped {
+    if ([self.delegate respondsToSelector:@selector(readerChromeDidRequestPreviousChapter:)]) {
+        [self.delegate readerChromeDidRequestPreviousChapter:self];
+    }
+}
+
+- (void)handleNextChapterTapped {
+    if ([self.delegate respondsToSelector:@selector(readerChromeDidRequestNextChapter:)]) {
+        [self.delegate readerChromeDidRequestNextChapter:self];
     }
 }
 
@@ -2165,18 +2266,11 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     }
 }
 
-- (void)handleThemePillTapped:(UIButton *)sender {
-    K93ThemeMode mode = (K93ThemeMode)sender.tag;
-    if ([self.delegate respondsToSelector:@selector(readerChrome:didSelectThemeMode:)]) {
-        [self.delegate readerChrome:self didSelectThemeMode:mode];
-    }
-}
-
 - (void)updateScrubPreviewForPageIndex:(NSInteger)idx {
     NSInteger clamped = MAX(0, MIN(idx, MAX(0, self.totalPageCount - 1)));
     double pct = (self.totalPageCount > 0) ? ((double)(clamped + 1) * 100.0 / (double)self.totalPageCount) : 0.0;
     NSString *approx = self.totalPagesApproximate ? @"~" : @"";
-    self.scrubPreviewPageLabel.text = [NSString stringWithFormat:@"Page %ld of %@%ld (%.0f%%)",
+    self.scrubPreviewPageLabel.text = [NSString stringWithFormat:@"Page %ld of %@%ld | %.0f%%",
                                        (long)(clamped + 1), approx, (long)self.totalPageCount, pct];
 
     NSString *sub = nil;

@@ -4,6 +4,7 @@
 #import "K93ReadingStatsTracker.h"
 #import "K93FontManager.h"
 #import "K93ScanEnhancer.h"
+#import "K93GlassAssetFactory.h"
 
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
@@ -12,10 +13,17 @@
 
 NSString * const K93MemoryCoordinatorDidTriggerTierNotification = @"K93MemoryCoordinatorDidTriggerTierNotification";
 NSString * const K93MemoryCoordinatorTierKey                    = @"tier";
+NSString * const K93MemoryCoordinatorTrimCoversOnlyKey          = @"trimCoversOnly";
+NSString * const K93MemoryCoordinatorCoverBudgetBytesKey        = @"coverBudgetBytes";
 NSString * const K93MemoryCoordinatorEvictPageCacheNotification = @"K93MemoryCoordinatorEvictPageCacheNotification";
 NSString * const K93MemoryCoordinatorResetTiledZoomNotification = @"K93MemoryCoordinatorResetTiledZoomNotification";
 
 static const double kK93MemoryEscalationWindowSec = 30.0;
+static const NSUInteger kK93ReaderCoverTrimBudgetBytes = 1024u * 1024u; /* 1 MB */
+
+@interface K93LibraryManager (K93MemoryCoordinatorCoverTrim)
+- (void)trimMemoryCacheToBytes:(NSUInteger)maxBytes;
+@end
 
 @interface K93MemoryTierHandlerEntry : NSObject
 @property (nonatomic, copy) NSString *key;
@@ -58,6 +66,12 @@ static const double kK93MemoryEscalationWindowSec = 30.0;
         _totalDispatchCount = 0;
         _lastWarningTime = 0.0;
         _handlers = [NSMutableDictionary dictionary];
+
+        /* Zero shared NSURLCache RAM & disk buffers on init to prevent silent RSS creep. */
+        NSURLCache *sharedCache = [NSURLCache sharedURLCache];
+        sharedCache.memoryCapacity = 0;
+        sharedCache.diskCapacity = 0;
+        [sharedCache removeAllCachedResponses];
     }
     return self;
 }
@@ -146,11 +160,23 @@ static const double kK93MemoryEscalationWindowSec = 30.0;
 }
 
 - (void)notifyDidEnterReader {
-    [self handleMemoryTier:K93MemoryTier1];
+    /* Heavy document reader (PDF/DjVu/EPUB/CBZ): trim cover cache to 1 MB instead of full clear. */
+    [self handleMemoryTier:K93MemoryTier1 trimCoversOnly:YES];
+}
+
+- (void)notifyDidPresentLightweightModal {
+    /*
+     * Lightweight modal sheets over the visible Library (e.g. Audiobook Player, Book Details):
+     * flush pending reading stats & freeable SQLite scratch, but DO NOT flush or trim
+     * K93LibraryManager.coverCache so visible Library covers never blank-blink!
+     */
+    [K93ReadingStatsTracker flushSharedTrackerIfInitialized];
+    [[NSURLCache sharedURLCache] removeAllCachedResponses];
+    (void)sqlite3_release_memory(INT_MAX);
 }
 
 - (void)notifyDidEnterBackground {
-    [self handleMemoryTier:K93MemoryTier1];
+    [self handleMemoryTier:K93MemoryTier1 trimCoversOnly:NO];
 }
 
 - (void)resetWarningEscalation {
@@ -176,7 +202,7 @@ static const double kK93MemoryEscalationWindowSec = 30.0;
     }
     [_lock unlock];
 
-    [self handleMemoryTier:targetTier];
+    [self handleMemoryTier:targetTier trimCoversOnly:NO];
 }
 
 - (void)registerHandler:(K93MemoryTierHandlerBlock)handler
@@ -205,9 +231,16 @@ static const double kK93MemoryEscalationWindowSec = 30.0;
 }
 
 - (void)handleMemoryTier:(K93MemoryTier)tier {
+    [self handleMemoryTier:tier trimCoversOnly:NO];
+}
+
+- (void)handleMemoryTier:(K93MemoryTier)tier trimCoversOnly:(BOOL)trimCoversOnly {
     if (tier < K93MemoryTier1 || tier > K93MemoryTier3) {
         return;
     }
+
+    /* Full clear is always enforced on Tier 2 / Tier 3. */
+    BOOL useTrimOnly = (trimCoversOnly && tier == K93MemoryTier1);
 
     NSArray<K93MemoryTierHandlerEntry *> *matchingHandlers = nil;
     [_lock lock];
@@ -224,18 +257,26 @@ static const double kK93MemoryEscalationWindowSec = 30.0;
     }
     [_lock unlock];
 
-    /* Tier 1: Flush pending reading stats, Bookshelf cover LRU, NSURLCache, SQLite page/lookaside release. */
+    /* Tier 1: Flush pending reading stats, trim or clear cover LRU, clear NSURLCache, release SQLite memory. */
     [K93ReadingStatsTracker flushSharedTrackerIfInitialized];
-    [[K93LibraryManager sharedManager] clearMemoryCache];
+    K93LibraryManager *libMgr = [K93LibraryManager sharedManager];
+    if (useTrimOnly) {
+        if ([libMgr respondsToSelector:@selector(trimMemoryCacheToBytes:)]) {
+            [libMgr trimMemoryCacheToBytes:kK93ReaderCoverTrimBudgetBytes];
+        }
+    } else {
+        [libMgr clearMemoryCache];
+    }
     [[NSURLCache sharedURLCache] removeAllCachedResponses];
     [[K93Database sharedDatabase] releaseMemory];
     (void)sqlite3_release_memory(INT_MAX);
 
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
 
-    /* Tier 2: PDF/DjVu page+/-1 cache eviction, ScanEnhancer scratch release, active_book_fts purge. */
+    /* Tier 2: PDF/DjVu page+/-1 cache eviction, ScanEnhancer scratch release, active_book_fts purge, glass cache clear. */
     if (tier >= K93MemoryTier2) {
         [K93ScanEnhancer releaseScratchBuffers];
+        [K93GlassAssetFactory clearCache];
         [[K93Database sharedDatabase] purgeActiveBookFTS];
         [nc postNotificationName:K93MemoryCoordinatorEvictPageCacheNotification
                           object:self
@@ -257,9 +298,14 @@ static const double kK93MemoryEscalationWindowSec = 30.0;
         }
     }
 
+    NSDictionary *info = @{
+        K93MemoryCoordinatorTierKey: @(tier),
+        K93MemoryCoordinatorTrimCoversOnlyKey: @(useTrimOnly),
+        K93MemoryCoordinatorCoverBudgetBytesKey: @(useTrimOnly ? kK93ReaderCoverTrimBudgetBytes : 0u)
+    };
     [nc postNotificationName:K93MemoryCoordinatorDidTriggerTierNotification
                       object:self
-                    userInfo:@{K93MemoryCoordinatorTierKey: @(tier)}];
+                    userInfo:info];
 }
 
 @end

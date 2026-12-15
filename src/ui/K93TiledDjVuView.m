@@ -1,4 +1,5 @@
 #import "K93TiledDjVuView.h"
+#import "K93TiledPDFView.h"
 #import <QuartzCore/QuartzCore.h>
 #import <math.h>
 
@@ -17,7 +18,7 @@
 @implementation K93TiledDjVuView
 
 + (Class)layerClass {
-    return [CATiledLayer class];
+    return [K93FastTiledLayer class];
 }
 
 - (void)commonInit {
@@ -39,10 +40,10 @@
         scale = 1.0;
     }
 
-    CATiledLayer *tiledLayer = (CATiledLayer *)self.layer;
+    K93FastTiledLayer *tiledLayer = (K93FastTiledLayer *)self.layer;
     tiledLayer.levelsOfDetail = 4;
     tiledLayer.levelsOfDetailBias = 3;
-    tiledLayer.tileSize = CGSizeMake(512.0, 512.0);
+    tiledLayer.tileSize = CGSizeMake(256.0f, 256.0f);
     tiledLayer.contentsScale = scale;
     self.contentScaleFactor = scale;
 }

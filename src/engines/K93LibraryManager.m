@@ -16,14 +16,18 @@
 #import "K93MemoryCoordinator.h"
 #import "K93PartialMD5.h"
 #import "K93BookCoverGenerator.h"
+#import "K93Theme.h"
 
 #import <ImageIO/ImageIO.h>
 #import <math.h>
 
-static const CGFloat kK93DiskCoverMaxWidth    = 336.0;
-static const CGFloat kK93DiskCoverMaxHeight   = 504.0;
-static const CGFloat kK93MemoryCoverMinMaxDim = 360.0;
-static const CGFloat kK93MemoryCoverMaxDim    = 504.0;
+static const CGFloat kK93DiskCoverMaxWidth      = 336.0;
+static const CGFloat kK93DiskCoverMaxHeight     = 504.0;
+static const CGFloat kK93MemoryCoverMaxDim      = 264.0;
+static const CGFloat kK93DefaultCoverCornerRad  = 4.0;
+static const NSUInteger kK93CoverCacheCountMax  = 40;
+static const NSUInteger kK93CoverCacheByteMax   = 3 * 1024 * 1024;
+static const NSUInteger kK93CoverCacheTrimBytes = 1 * 1024 * 1024;
 
 extern NSDictionary<NSString *, id> *K93CBZExtractComicInfoMetadata(NSString *filePath);
 
@@ -36,6 +40,7 @@ NSString *const K93DefaultLibraryDirectory      = @"/var/mobile/Documents/K93Rea
 @property (nonatomic, readwrite, strong) K93Database *database;
 @property (nonatomic, strong) NSCache *coverCache;
 @property (nonatomic, strong) NSMutableSet<NSString *> *coverMissPaths;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableSet<NSString *> *> *coverKeysByPath;
 @property (nonatomic, strong) dispatch_queue_t scanQueue;
 @property (nonatomic, strong) dispatch_queue_t coverQueue;
 @end
@@ -66,9 +71,10 @@ NSString *const K93DefaultLibraryDirectory      = @"/var/mobile/Documents/K93Rea
     }
 
     _coverCache = [[NSCache alloc] init];
-    _coverCache.countLimit = 24;
-    _coverCache.totalCostLimit = 4 * 1024 * 1024; /* Strict 4 MB RAM cap for iPad 2 */
+    _coverCache.countLimit = kK93CoverCacheCountMax;
+    _coverCache.totalCostLimit = kK93CoverCacheByteMax; /* Strict 3 MB / 40-item RAM cap for iPad 2 */
     _coverMissPaths = [NSMutableSet set];
+    _coverKeysByPath = [NSMutableDictionary dictionary];
 
     _scanQueue = dispatch_queue_create("org.olekkut.k93reader.library", DISPATCH_QUEUE_SERIAL);
     _coverQueue = dispatch_queue_create("org.olekkut.k93reader.covers", DISPATCH_QUEUE_SERIAL);
@@ -88,6 +94,10 @@ NSString *const K93DefaultLibraryDirectory      = @"/var/mobile/Documents/K93Rea
                                              selector:@selector(handleModuleRegistryChange:)
                                                  name:K93ModuleRegistryDidChangeNotification
                                                object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(handleThemeDidChange:)
+                                                 name:K93ThemeDidChangeNotification
+                                               object:nil];
     return self;
 }
 
@@ -102,9 +112,35 @@ NSString *const K93DefaultLibraryDirectory      = @"/var/mobile/Documents/K93Rea
 
 - (void)handleMemoryCoordinatorTier:(NSNotification *)note {
     NSNumber *tierNum = note.userInfo[K93MemoryCoordinatorTierKey];
-    if (tierNum.integerValue >= K93MemoryTier1) {
+    NSInteger tier = tierNum.integerValue;
+    BOOL trimOnly = [note.userInfo[K93MemoryCoordinatorTrimCoversOnlyKey] boolValue];
+    if (tier == K93MemoryTier1 && trimOnly) {
+        NSUInteger budget = [note.userInfo[K93MemoryCoordinatorCoverBudgetBytesKey] unsignedIntegerValue];
+        if (budget == 0) budget = kK93CoverCacheTrimBytes;
+        [self trimMemoryCacheToBytes:budget];
+    } else if (tier >= K93MemoryTier1) {
         [self clearMemoryCache];
     }
+}
+
+- (void)handleThemeDidChange:(NSNotification *)note {
+    (void)note;
+    /* Pre-clipped opaque corners are baked onto theme background color; drop RAM cache on theme switch. */
+    [self.coverCache removeAllObjects];
+    @synchronized(self.coverMissPaths) {
+        [self.coverKeysByPath removeAllObjects];
+    }
+}
+
+- (void)trimMemoryCacheToBytes:(NSUInteger)maxBytes {
+    NSUInteger clamped = (maxBytes > kK93CoverCacheByteMax) ? kK93CoverCacheByteMax : maxBytes;
+    self.coverCache.totalCostLimit = clamped;
+    self.coverCache.countLimit = (clamped <= kK93CoverCacheTrimBytes) ? 8 : kK93CoverCacheCountMax;
+}
+
+- (void)restoreDefaultMemoryCacheLimit {
+    self.coverCache.countLimit = kK93CoverCacheCountMax;
+    self.coverCache.totalCostLimit = kK93CoverCacheByteMax;
 }
 
 - (void)handleModuleRegistryChange:(NSNotification *)note {
@@ -125,6 +161,7 @@ NSString *const K93DefaultLibraryDirectory      = @"/var/mobile/Documents/K93Rea
     [self.coverCache removeAllObjects];
     @synchronized(self.coverMissPaths) {
         [self.coverMissPaths removeAllObjects];
+        [self.coverKeysByPath removeAllObjects];
     }
     [[K93BookCoverGenerator sharedGenerator] clearCache];
 }
@@ -198,13 +235,30 @@ NSString *const K93DefaultLibraryDirectory      = @"/var/mobile/Documents/K93Rea
 
 #pragma mark - Thumbnail Helpers
 
-static UIImage *K93DecodeCoverImageData(NSData *data, CGFloat maxPixelDim) {
-    if (data.length == 0) return nil;
-    CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
-    if (src == NULL) return nil;
+static uint32_t K93ColorRGB24(UIColor *color) {
+    if (!color) return 0;
+    CGFloat r = 0.0, g = 0.0, b = 0.0, a = 1.0;
+    if (![color getRed:&r green:&g blue:&b alpha:&a]) {
+        CGFloat w = 0.0;
+        if ([color getWhite:&w alpha:&a]) {
+            r = g = b = w;
+        }
+    }
+    uint32_t ri = (uint32_t)lround(fmax(0.0, fmin(1.0, (double)r)) * 255.0);
+    uint32_t gi = (uint32_t)lround(fmax(0.0, fmin(1.0, (double)g)) * 255.0);
+    uint32_t bi = (uint32_t)lround(fmax(0.0, fmin(1.0, (double)b)) * 255.0);
+    return (ri << 16) | (gi << 8) | bi;
+}
+
+static CGImageRef K93CreateDownsampledCGImage(NSData *data, CGFloat maxPixelDim) {
+    if (data.length == 0) return NULL;
+    NSDictionary *srcOpts = @{ (id)kCGImageSourceShouldCache: @NO };
+    CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)data,
+                                                       (__bridge CFDictionaryRef)srcOpts);
+    if (src == NULL) return NULL;
 
     CGFloat desiredMax = maxPixelDim;
-    if (desiredMax < 64.0) desiredMax = kK93MemoryCoverMinMaxDim;
+    if (desiredMax < 48.0) desiredMax = kK93MemoryCoverMaxDim;
 
     /* Inspect native pixel dimensions without decoding so we NEVER upscale tiny thumbnails. */
     CGFloat srcMax = 0.0;
@@ -220,6 +274,7 @@ static UIImage *K93DecodeCoverImageData(NSData *data, CGFloat maxPixelDim) {
 
     CGFloat finalMax = (srcMax > 0.0 && srcMax < desiredMax) ? srcMax : desiredMax;
     NSDictionary *opts = @{
+        (id)kCGImageSourceShouldCache: @NO,
         (id)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
         (id)kCGImageSourceShouldCacheImmediately: @YES,
         (id)kCGImageSourceCreateThumbnailWithTransform: @YES,
@@ -227,22 +282,126 @@ static UIImage *K93DecodeCoverImageData(NSData *data, CGFloat maxPixelDim) {
     };
     CGImageRef cgImg = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)opts);
     CFRelease(src);
-    if (cgImg == NULL) return nil;
+    return cgImg;
+}
 
+static UIImage *K93DecodeCoverImageData(NSData *data, CGFloat maxPixelDim) {
+    CGImageRef cgImg = K93CreateDownsampledCGImage(data, maxPixelDim);
+    if (cgImg == NULL) return nil;
     UIImage *img = [UIImage imageWithCGImage:cgImg scale:1.0 orientation:UIImageOrientationUp];
     CGImageRelease(cgImg);
     return img;
 }
 
+static UIImage *K93RenderOpaqueRoundedCGImage(CGImageRef srcImg,
+                                              CGSize targetSize,
+                                              UIColor *bgColor,
+                                              CGFloat cornerRadius) {
+    if (srcImg == NULL) return nil;
+    size_t srcW = CGImageGetWidth(srcImg);
+    size_t srcH = CGImageGetHeight(srcImg);
+    if (srcW == 0 || srcH == 0) return nil;
+
+    CGFloat cw = floorf((float)targetSize.width);
+    CGFloat ch = floorf((float)targetSize.height);
+    if (cw < 16.0f || ch < 16.0f) {
+        cw = 176.0f;
+        ch = 264.0f;
+    }
+    if (cw > kK93MemoryCoverMaxDim || ch > kK93MemoryCoverMaxDim) {
+        CGFloat scale = (CGFloat)fmin((double)kK93MemoryCoverMaxDim / (double)cw,
+                                      (double)kK93MemoryCoverMaxDim / (double)ch);
+        cw = floorf((float)(cw * scale));
+        ch = floorf((float)(ch * scale));
+    }
+
+    size_t w = (size_t)fmax(16.0, (double)cw);
+    size_t h = (size_t)fmax(16.0, (double)ch);
+    size_t rowBytes = ((w * 4 + 15) & ~((size_t)15));
+
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGBitmapInfo bi = (CGBitmapInfo)(kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst);
+    CGContextRef ctx = CGBitmapContextCreate(NULL, w, h, 8, rowBytes, cs, bi);
+    CGColorSpaceRelease(cs);
+    if (ctx == NULL) return nil;
+
+    CGRect bounds = CGRectMake(0.0f, 0.0f, (CGFloat)w, (CGFloat)h);
+    UIColor *fillBg = bgColor ?: [K93Theme currentGlobalTheme].libraryBackgroundColor;
+    CGContextSetFillColorWithColor(ctx, fillBg.CGColor);
+    CGContextFillRect(ctx, bounds);
+
+    CGFloat r = floorf((float)fmax(0.0, fmin((double)cornerRadius, fmin((double)w, (double)h) * 0.25)));
+    if (r > 0.0f) {
+        CGPathRef clipPath = CGPathCreateWithRoundedRect(bounds, r, r, NULL);
+        if (clipPath != NULL) {
+            CGContextAddPath(ctx, clipPath);
+            CGContextClip(ctx);
+            CGPathRelease(clipPath);
+        }
+    }
+
+    CGFloat scaleX = (CGFloat)w / (CGFloat)srcW;
+    CGFloat scaleY = (CGFloat)h / (CGFloat)srcH;
+    CGFloat scale = (scaleX > scaleY) ? scaleX : scaleY;
+    CGFloat drawW = (CGFloat)srcW * scale;
+    CGFloat drawH = (CGFloat)srcH * scale;
+    CGFloat drawX = floorf(((CGFloat)w - drawW) * 0.5f);
+    CGFloat drawY = floorf(((CGFloat)h - drawH) * 0.5f);
+
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationMedium);
+    CGContextDrawImage(ctx, CGRectMake(drawX, drawY, drawW, drawH), srcImg);
+
+    CGImageRef outCG = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    if (outCG == NULL) return nil;
+
+    UIImage *result = [UIImage imageWithCGImage:outCG scale:1.0f orientation:UIImageOrientationUp];
+    CGImageRelease(outCG);
+    return result;
+}
+
 static UIImage *K93DownsampleImageData(NSData *data, CGSize maxSize) {
     CGFloat maxDim = (CGFloat)fmax(maxSize.width, maxSize.height);
-    if (maxDim < kK93MemoryCoverMinMaxDim) {
-        maxDim = kK93MemoryCoverMinMaxDim;
-    }
-    if (maxDim > kK93MemoryCoverMaxDim) {
+    if (maxDim < kK93MemoryCoverMaxDim) {
         maxDim = kK93MemoryCoverMaxDim;
     }
+    if (maxDim > kK93DiskCoverMaxHeight) {
+        maxDim = kK93DiskCoverMaxHeight;
+    }
     return K93DecodeCoverImageData(data, maxDim);
+}
+
++ (UIImage *)preclipImage:(UIImage *)image
+                   toSize:(CGSize)size
+          backgroundColor:(UIColor *)bgColor
+             cornerRadius:(CGFloat)cornerRadius {
+    if (!image || !image.CGImage) return image;
+    UIImage *clipped = K93RenderOpaqueRoundedCGImage(image.CGImage, size, bgColor, cornerRadius);
+    return clipped ?: image;
+}
+
+- (NSString *)cacheKeyForFilePath:(NSString *)filePath
+                  backgroundColor:(UIColor *)bgColor
+                     cornerRadius:(CGFloat)cornerRadius {
+    K93Theme *theme = [K93Theme currentGlobalTheme];
+    UIColor *effectiveBg = bgColor ?: theme.libraryBackgroundColor;
+    uint32_t rgb = K93ColorRGB24(effectiveBg);
+    NSInteger rad = (NSInteger)llround(fmax(0.0, (double)cornerRadius));
+    return [NSString stringWithFormat:@"%ld:%06X:%ld:%@",
+            (long)theme.mode, (unsigned)rgb, (long)rad, filePath ?: @""];
+}
+
+- (void)evictCachedKeysForFilePath:(NSString *)filePath {
+    if (filePath.length == 0) return;
+    NSSet<NSString *> *keys = nil;
+    @synchronized(self.coverMissPaths) {
+        keys = [self.coverKeysByPath[filePath] copy];
+        [self.coverKeysByPath removeObjectForKey:filePath];
+    }
+    for (NSString *k in keys) {
+        [self.coverCache removeObjectForKey:k];
+    }
+    [self.coverCache removeObjectForKey:filePath];
 }
 
 - (NSString *)writeCoverThumbnailImage:(UIImage *)image forMD5:(NSString *)md5 {
@@ -469,7 +628,7 @@ static UIImage *K93DownsampleImageData(NSData *data, CGSize maxSize) {
     @synchronized(self.coverMissPaths) {
         [self.coverMissPaths removeObject:filePath];
     }
-    [self.coverCache removeObjectForKey:filePath];
+    [self evictCachedKeysForFilePath:filePath];
     if (existing != nil && existing.bookId > 0) {
         [self.database invalidateChapterCacheForBookId:existing.bookId];
     }
@@ -665,7 +824,7 @@ static UIImage *K93DownsampleImageData(NSData *data, CGSize maxSize) {
         [fm removeItemAtPath:book.coverCachePath error:nil];
     }
     if (book.filePath.length > 0) {
-        [self.coverCache removeObjectForKey:book.filePath];
+        [self evictCachedKeysForFilePath:book.filePath];
     }
 
     BOOL ok = (book.bookId > 0)
@@ -722,7 +881,7 @@ static UIImage *K93DownsampleImageData(NSData *data, CGSize maxSize) {
 - (void)invalidateCoverCacheForBook:(K93Book *)book removeDiskFile:(BOOL)removeDisk {
     if (book == nil) return;
     if (book.filePath.length > 0) {
-        [self.coverCache removeObjectForKey:book.filePath];
+        [self evictCachedKeysForFilePath:book.filePath];
         @synchronized(self.coverMissPaths) {
             [self.coverMissPaths removeObject:book.filePath];
         }
@@ -844,20 +1003,36 @@ static UIImage *K93DownsampleImageData(NSData *data, CGSize maxSize) {
 }
 
 - (UIImage *)coverImageForBook:(K93Book *)book targetSize:(CGSize)targetSize {
+    UIColor *bgColor = [K93Theme currentGlobalTheme].libraryBackgroundColor;
+    return [self coverImageForBook:book
+                        targetSize:targetSize
+                   backgroundColor:bgColor
+                      cornerRadius:kK93DefaultCoverCornerRad];
+}
+
+- (UIImage *)coverImageForBook:(K93Book *)book
+                    targetSize:(CGSize)targetSize
+               backgroundColor:(UIColor *)bgColor
+                  cornerRadius:(CGFloat)cornerRadius {
     if (book == nil || book.filePath.length == 0) return nil;
 
-    CGFloat screenScale = [UIScreen mainScreen].scale;
-    if (screenScale < 1.0) screenScale = 1.0;
-    if (screenScale > 2.0) screenScale = 2.0;
-    CGFloat desiredMaxDim = ceil(fmax(targetSize.width, targetSize.height) * screenScale);
-    if (desiredMaxDim < kK93MemoryCoverMinMaxDim) desiredMaxDim = kK93MemoryCoverMinMaxDim;
-    if (desiredMaxDim > kK93MemoryCoverMaxDim) desiredMaxDim = kK93MemoryCoverMaxDim;
-
-    NSString *cacheKey = book.filePath;
+    UIColor *effectiveBg = bgColor ?: [K93Theme currentGlobalTheme].libraryBackgroundColor;
+    NSString *cacheKey = [self cacheKeyForFilePath:book.filePath
+                                   backgroundColor:effectiveBg
+                                      cornerRadius:cornerRadius];
     UIImage *cached = [self.coverCache objectForKey:cacheKey];
     if (cached != nil) {
         return cached;
     }
+
+    /* Strict 1x iPad 2 cover cap: maxPixelSize = 264 (176x264 Landscape cover). */
+    CGSize renderSize = targetSize;
+    if (renderSize.width < 16.0 || renderSize.height < 16.0) {
+        renderSize = CGSizeMake(176.0, 264.0);
+    }
+    CGFloat maxDim = (CGFloat)fmin((double)kK93MemoryCoverMaxDim,
+                                   fmax((double)renderSize.width, (double)renderSize.height));
+    if (maxDim < 64.0) maxDim = kK93MemoryCoverMaxDim;
 
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *diskPath = book.coverCachePath;
@@ -866,15 +1041,15 @@ static UIImage *K93DownsampleImageData(NSData *data, CGSize maxSize) {
                     [NSString stringWithFormat:@"%@.jpg", book.partialMD5]];
     }
 
-    UIImage *img = nil;
+    UIImage *rawImg = nil;
     if (diskPath.length > 0 && [fm fileExistsAtPath:diskPath]) {
         NSData *jpeg = [NSData dataWithContentsOfFile:diskPath];
         if (jpeg.length > 0) {
-            img = K93DecodeCoverImageData(jpeg, desiredMaxDim);
+            rawImg = K93DecodeCoverImageData(jpeg, maxDim);
         }
     }
 
-    if (img == nil) {
+    if (rawImg == nil) {
         if (![[K93ModuleRegistry sharedRegistry] isBookFormatEnabled:book.format]) {
             return nil;
         }
@@ -885,68 +1060,94 @@ static UIImage *K93DownsampleImageData(NSData *data, CGSize maxSize) {
                 NSData *coverData = nil;
                 [K93EPUBParser extractMetadataAtPath:book.filePath coverData:&coverData];
                 if (coverData.length > 0) {
-                    img = K93DownsampleImageData(coverData, thumbSize);
+                    rawImg = K93DownsampleImageData(coverData, thumbSize);
                 }
             } else if (book.format == K93BookFormatPDF) {
                 K93PDFDocument *pdf = [[K93PDFDocument alloc] initWithFilePath:book.filePath];
-                img = [pdf thumbnailForCoverSize:thumbSize];
+                rawImg = [pdf thumbnailForCoverSize:thumbSize];
             } else if (book.format == K93BookFormatDjVu) {
 #if defined(HAVE_DJVULIBRE) && HAVE_DJVULIBRE
                 K93DjVuDocument *djvu = [[K93DjVuDocument alloc] initWithFilePath:book.filePath];
-                img = [djvu thumbnailForCoverSize:thumbSize];
+                rawImg = [djvu thumbnailForCoverSize:thumbSize];
 #endif
             } else if (book.format == K93BookFormatFB2) {
                 NSData *coverData = nil;
                 [K93FB2Parser extractMetadataAtPath:book.filePath coverData:&coverData];
                 if (coverData.length > 0) {
-                    img = K93DownsampleImageData(coverData, thumbSize);
+                    rawImg = K93DownsampleImageData(coverData, thumbSize);
                 }
             } else if (book.format == K93BookFormatMOBI) {
                 NSData *coverData = nil;
                 [K93MOBIParser extractMetadataAtPath:book.filePath coverData:&coverData];
                 if (coverData.length > 0) {
-                    img = K93DownsampleImageData(coverData, thumbSize);
+                    rawImg = K93DownsampleImageData(coverData, thumbSize);
                 }
             } else if (book.format == K93BookFormatDOCX) {
                 NSData *coverData = nil;
                 [K93DOCXParser extractMetadataAtPath:book.filePath coverData:&coverData];
                 if (coverData.length > 0) {
-                    img = K93DownsampleImageData(coverData, thumbSize);
+                    rawImg = K93DownsampleImageData(coverData, thumbSize);
                 }
             } else if (book.format == K93BookFormatCBZ) {
                 K93CBZDocument *cbz = [[K93CBZDocument alloc] initWithFilePath:book.filePath];
-                img = [cbz thumbnailForCoverSize:thumbSize];
+                rawImg = [cbz thumbnailForCoverSize:thumbSize];
             } else if (K93BookFormatIsAudiobook(book.format)) {
                 NSData *artworkData = nil;
                 [K93AudiobookDocument extractMetadataAtPath:book.filePath artworkData:&artworkData];
                 if (artworkData.length > 0) {
-                    img = K93DownsampleImageData(artworkData, thumbSize);
+                    rawImg = K93DownsampleImageData(artworkData, thumbSize);
                 }
             }
         }
 
-        if (img != nil && book.partialMD5.length > 0) {
-            NSString *written = [self writeCoverThumbnailImage:img forMD5:book.partialMD5];
+        if (rawImg != nil && book.partialMD5.length > 0) {
+            NSString *written = [self writeCoverThumbnailImage:rawImg forMD5:book.partialMD5];
             if (written.length > 0 && book.bookId > 0) {
                 [self.database updateCoverCachePath:written forBookId:book.bookId];
             }
         }
     }
 
-    if (img != nil) {
-        NSUInteger cost = (NSUInteger)(img.size.width * img.scale * img.size.height * img.scale * 4.0);
-        [self.coverCache setObject:img forKey:cacheKey cost:cost];
-    } else {
-        @synchronized(self.coverMissPaths) {
-            [self.coverMissPaths addObject:cacheKey];
+    UIImage *finalImg = nil;
+    if (rawImg != nil && rawImg.CGImage != NULL) {
+        finalImg = K93RenderOpaqueRoundedCGImage(rawImg.CGImage, renderSize, effectiveBg, cornerRadius);
+        if (finalImg == nil) {
+            finalImg = rawImg;
         }
     }
-    return img;
+
+    if (finalImg != nil) {
+        NSUInteger cost = (NSUInteger)(finalImg.size.width * finalImg.scale * finalImg.size.height * finalImg.scale * 4.0);
+        [self.coverCache setObject:finalImg forKey:cacheKey cost:cost];
+        @synchronized(self.coverMissPaths) {
+            NSMutableSet<NSString *> *set = self.coverKeysByPath[book.filePath];
+            if (!set) {
+                set = [NSMutableSet set];
+                self.coverKeysByPath[book.filePath] = set;
+            }
+            [set addObject:cacheKey];
+        }
+    } else {
+        @synchronized(self.coverMissPaths) {
+            [self.coverMissPaths addObject:book.filePath];
+        }
+    }
+    return finalImg;
 }
 
 - (UIImage *)cachedCoverImageForBook:(K93Book *)book {
+    UIColor *bgColor = [K93Theme currentGlobalTheme].libraryBackgroundColor;
+    return [self cachedCoverImageForBook:book backgroundColor:bgColor cornerRadius:kK93DefaultCoverCornerRad];
+}
+
+- (UIImage *)cachedCoverImageForBook:(K93Book *)book
+                     backgroundColor:(UIColor *)bgColor
+                        cornerRadius:(CGFloat)cornerRadius {
     if (book == nil || book.filePath.length == 0) return nil;
-    return [self.coverCache objectForKey:book.filePath];
+    NSString *cacheKey = [self cacheKeyForFilePath:book.filePath
+                                   backgroundColor:bgColor
+                                      cornerRadius:cornerRadius];
+    return [self.coverCache objectForKey:cacheKey];
 }
 
 - (BOOL)isKnownCoverMissForBook:(K93Book *)book {
@@ -959,6 +1160,19 @@ static UIImage *K93DownsampleImageData(NSData *data, CGSize maxSize) {
 - (void)coverImageForBook:(K93Book *)book
                targetSize:(CGSize)targetSize
                completion:(void (^)(UIImage *image))completion {
+    UIColor *bgColor = [K93Theme currentGlobalTheme].libraryBackgroundColor;
+    [self coverImageForBook:book
+                 targetSize:targetSize
+            backgroundColor:bgColor
+               cornerRadius:kK93DefaultCoverCornerRad
+                 completion:completion];
+}
+
+- (void)coverImageForBook:(K93Book *)book
+               targetSize:(CGSize)targetSize
+          backgroundColor:(UIColor *)bgColor
+             cornerRadius:(CGFloat)cornerRadius
+               completion:(void (^)(UIImage *image))completion {
     if (!completion) return;
     if (book == nil || book.filePath.length == 0) {
         if ([NSThread isMainThread]) {
@@ -969,7 +1183,10 @@ static UIImage *K93DownsampleImageData(NSData *data, CGSize maxSize) {
         return;
     }
 
-    NSString *cacheKey = book.filePath;
+    UIColor *effectiveBg = bgColor ?: [K93Theme currentGlobalTheme].libraryBackgroundColor;
+    NSString *cacheKey = [self cacheKeyForFilePath:book.filePath
+                                   backgroundColor:effectiveBg
+                                      cornerRadius:cornerRadius];
     UIImage *cached = [self.coverCache objectForKey:cacheKey];
     if (cached != nil) {
         if ([NSThread isMainThread]) {
@@ -982,7 +1199,7 @@ static UIImage *K93DownsampleImageData(NSData *data, CGSize maxSize) {
 
     BOOL knownMiss = NO;
     @synchronized(self.coverMissPaths) {
-        knownMiss = [self.coverMissPaths containsObject:cacheKey];
+        knownMiss = [self.coverMissPaths containsObject:book.filePath];
     }
     if (knownMiss) {
         if ([NSThread isMainThread]) {
@@ -996,7 +1213,10 @@ static UIImage *K93DownsampleImageData(NSData *data, CGSize maxSize) {
     K93Book *bookCopy = [book copy];
     dispatch_async(self.coverQueue, ^{
         @autoreleasepool {
-            UIImage *img = [self coverImageForBook:bookCopy targetSize:targetSize];
+            UIImage *img = [self coverImageForBook:bookCopy
+                                        targetSize:targetSize
+                                   backgroundColor:effectiveBg
+                                      cornerRadius:cornerRadius];
             dispatch_async(dispatch_get_main_queue(), ^{
                 completion(img);
             });

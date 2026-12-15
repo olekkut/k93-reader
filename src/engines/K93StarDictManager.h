@@ -103,7 +103,27 @@ FOUNDATION_EXPORT NSString * const K93StarDictDidChangeNotification;
 + (nullable NSString *)wikDictURLStringForPair:(NSString *)pair;
 
 /*
- * Downloads a curated WikDict StarDict zip bundle via K93HTTPClient (64 KB streaming to temp .zip),
+ * Live 452-entry WikDict Autoindex (backed by pure C99 K93WikDictIndex <= 16 KB RAM
+ * and cached to Library/Caches/wikdict_index.bin with a 24-hour TTL).
+ * Each dictionary entry contains:
+ *   @"pair", @"src", @"dst", @"title", @"nativeTitle", @"date", @"sizeStr", @"sizeKB", @"url", @"installed"
+ */
++ (NSString *)wikDictIndexCachePath;
+- (NSUInteger)cachedWikDictIndexCount;
+- (NSUInteger)wikDictIndexResidentBytes;
+- (NSArray<NSDictionary<NSString *, id> *> *)cachedWikDictAllEntriesWithQuery:(nullable NSString *)query;
+
+/* Fetches live index via Mbed TLS K93HTTPClient (or returns fresh 24h binary cache). Completion runs on main queue. */
+- (void)fetchWikDictIndexForceRefresh:(BOOL)forceRefresh
+                           completion:(void (^)(NSArray<NSDictionary<NSString *, id> *> *entries,
+                                              BOOL fromCache,
+                                              NSError * _Nullable error))completion;
+
+/* Synchronous live Mbed TLS fetch + streaming C99 parse + binary cache save (for self-test). Returns entry count or < 0 on error. */
+- (NSInteger)fetchWikDictIndexSyncWithError:(NSError * _Nullable * _Nullable)error;
+
+/*
+ * Downloads any valid WikDict StarDict zip bundle (xx-yy) via K93HTTPClient (64 KB streaming to temp .zip),
  * extracts allowed StarDict files (.ifo/.idx/.idx.gz/.dict/.dict.dz/.syn) via miniz into
  * dictionariesDirectory, and runs background Stride-64 indexing.
  * progress (optional) and completion run on main queue.

@@ -263,6 +263,7 @@ static UIImage *k93_tocEmptyIcon(NSInteger segmentIndex) {
     }
 
     self.searchBar.barStyle = theme.isDark ? UIBarStyleBlack : UIBarStyleDefault;
+    self.searchBar.keyboardAppearance = theme.isDark ? UIKeyboardAppearanceDark : UIKeyboardAppearanceDefault;
     self.searchBar.tintColor = theme.accentColor;
     self.searchBar.backgroundColor = theme.elevatedColor;
 
@@ -333,7 +334,7 @@ static UIImage *k93_tocEmptyIcon(NSInteger segmentIndex) {
                 self.emptySubtitleLabel.text = @"Tap + MM:SS in the audio player to save a timestamped note.";
             } else {
                 self.emptyTitleLabel.text = @"No Highlights Yet";
-                self.emptySubtitleLabel.text = @"Tap the marker icon while reading to save passages and notes.";
+                self.emptySubtitleLabel.text = @"Long-press any word while reading to save passages and notes.";
             }
             break;
         case 3: {

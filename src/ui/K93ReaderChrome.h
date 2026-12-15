@@ -1,6 +1,8 @@
 #import <UIKit/UIKit.h>
 #import "K93Theme.h"
 #import "K93TapZoneConfig.h"
+#import "K93LineGuideOverlayView.h"
+#import "K93OverlayViewController.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -54,7 +56,7 @@ typedef NS_ENUM(NSInteger, K93SelectionAction) {
 /* v0.5.0 optional callbacks */
 - (void)readerChrome:(K93ReaderChrome *)chrome didChangeFooterDisplayMode:(K93FooterDisplayMode)mode;
 
-/* v0.6.0 optional callbacks (Jump-Back Pill + Selection Action Bar) */
+/* v0.6.0 optional callbacks (Jump-Back + Selection Action Menu) */
 - (void)readerChromeDidTapJumpBack:(K93ReaderChrome *)chrome;
 - (void)readerChromeDidDismissJumpBack:(K93ReaderChrome *)chrome;
 - (void)readerChrome:(K93ReaderChrome *)chrome didSelectTextAction:(K93SelectionAction)action;
@@ -66,12 +68,27 @@ typedef NS_ENUM(NSInteger, K93SelectionAction) {
 /* v0.8.0 optional callbacks (Right-Edge Gesture & Tap Notification) */
 - (void)readerChrome:(K93ReaderChrome *)chrome didStepFontSize:(NSInteger)stepDelta;
 - (void)readerChromeDidTapPage:(K93ReaderChrome *)chrome;
+
+/* v0.9.0 Whisper-Quiet Floating HUD optional callbacks */
+- (void)readerChromeDidTapMore:(K93ReaderChrome *)chrome;
+- (void)readerChromeDidTapHighlightsList:(K93ReaderChrome *)chrome;
+- (void)readerChromeDidTapLineGuide:(K93ReaderChrome *)chrome;
+- (void)readerChromeDidTapBookDetails:(K93ReaderChrome *)chrome;
+- (void)readerChromeDidTapManualCrop:(K93ReaderChrome *)chrome;
+- (void)readerChromeDidTapArticleFlow:(K93ReaderChrome *)chrome;
+- (void)readerChromeDidTapScanEnhance:(K93ReaderChrome *)chrome;
+- (void)readerChromeDidRequestPreviousChapter:(K93ReaderChrome *)chrome;
+- (void)readerChromeDidRequestNextChapter:(K93ReaderChrome *)chrome;
 @end
 
 @interface K93ReaderChrome : NSObject <UIGestureRecognizerDelegate>
 
 @property (nonatomic, weak, nullable) id<K93ReaderChromeDelegate> delegate;
+/* Optional presenter VC used to display the built-in More K93ThemedMenuController automatically. */
+@property (nonatomic, weak, nullable) UIViewController *presenterViewController;
+
 @property (nonatomic, assign, readonly, getter=isHUDVisible) BOOL hudVisible;
+@property (nonatomic, assign, readonly, getter=isScrubberExpanded) BOOL scrubberExpanded;
 @property (nonatomic, assign) BOOL footerVisible;
 @property (nonatomic, assign) K93FooterDisplayMode footerDisplayMode;
 @property (nonatomic, assign) BOOL showProgressBar;
@@ -81,16 +98,21 @@ typedef NS_ENUM(NSInteger, K93SelectionAction) {
 @property (nonatomic, assign) BOOL showDictionaryButton;
 @property (nonatomic, assign) BOOL showSyncButton;
 @property (nonatomic, assign) BOOL showAudioButton;
+@property (nonatomic, assign) BOOL showDocumentTools; /* YES on PDF/DjVu to show Crop/Flow/Scan in More menu */
+@property (nonatomic, assign) BOOL horizontalSwipesEnabled; /* default YES; set NO when Slide/Scroll handles horizontal pan */
+@property (nonatomic, assign) K93LineGuideLevel lineGuideLevel;
 @property (nonatomic, assign) K93TapProfile tapProfile;
 @property (nonatomic, assign) K93RightEdgeGesture rightEdgeGesture;
 @property (nonatomic, assign) BOOL currentPageBookmarked;
 @property (nonatomic, assign) BOOL totalPagesApproximate;
 @property (nonatomic, assign) BOOL repaginating;
 
+/* Transparent floating HUD containers (no full-width solid top/bottom bars in v0.9.0). */
 @property (nonatomic, strong, readonly) UIView *topBar;
 @property (nonatomic, strong, readonly) UIView *bottomScrubBar;
 @property (nonatomic, strong, readonly) UIView *footerBar;
 @property (nonatomic, strong, readonly, nullable) UIButton *settingsButton;
+@property (nonatomic, strong, readonly, nullable) UIButton *moreButton;
 @property (nonatomic, strong, readonly, nullable) UIButton *syncButton;
 @property (nonatomic, strong, readonly, nullable) UIButton *dictionaryButton;
 @property (nonatomic, strong, readonly, nullable) UIButton *audioButton;
@@ -101,12 +123,12 @@ typedef NS_ENUM(NSInteger, K93SelectionAction) {
 + (K93RightEdgeGesture)savedRightEdgeGesture;
 + (void)setSavedRightEdgeGesture:(K93RightEdgeGesture)mode;
 
-/* v0.5.0 chapter-tick footer state */
+/* Chapter-tick footer state */
 @property (nonatomic, copy, readonly) NSArray<NSNumber *> *chapterTickPositions;
 @property (nonatomic, assign, readonly) CGFloat footerColumnInset;
 @property (nonatomic, assign, readonly) CGFloat footerColumnWidth;
 
-/* Attach chrome subviews and tap/swipe/left-edge-brightness gesture recognizers to hostView. */
+/* Attach chrome subviews and tap/swipe/edge gesture recognizers to hostView. */
 - (void)attachToView:(UIView *)hostView;
 - (void)detach;
 
@@ -122,18 +144,16 @@ typedef NS_ENUM(NSInteger, K93SelectionAction) {
              totalPages:(NSInteger)totalPages
           isApproximate:(BOOL)approximate
            chapterTitle:(nullable NSString *)chapterTitle;
+- (void)updatePageIndex:(NSInteger)pageIndex
+             totalPages:(NSInteger)totalPages
+          isApproximate:(BOOL)approximate
+          chapterNumber:(NSInteger)chapterNumber /* 1-based, <= 0 to omit "Ch N | " */
+           chapterTitle:(nullable NSString *)chapterTitle;
 
-/*
- * Set Level-1 TOC chapter tick fractions in 0.0..1.0 for the fixed-width 24pt chapter-tick footer.
- * Passed ticks (tick_x < filled) automatically invert to the active theme canvas color.
- */
+/* Level-1 TOC chapter tick fractions in 0.0..1.0 for the 24pt chapter-tick footer. */
 - (void)setChapterTickPositions:(nullable NSArray<NSNumber *> *)fractions;
 
-/*
- * Align the footer progress track and tabular metadata strictly to the active text column
- * (e.g., inset=72, width=624 in Portrait, or inset=56, width=912 in Landscape 2-col).
- * Pass width <= 0 to restore responsive defaults (624pt Portrait / 912pt Landscape).
- */
+/* Align footer track & metadata strictly to active text column. */
 - (void)setFooterColumnHorizontalInset:(CGFloat)inset width:(CGFloat)width;
 
 /* Cycles footer display mode: Full -> Bar Only -> Hidden -> Full. */
@@ -141,22 +161,29 @@ typedef NS_ENUM(NSInteger, K93SelectionAction) {
 
 - (void)setHUDVisible:(BOOL)visible animated:(BOOL)animated;
 - (void)toggleHUDAnimated:(BOOL)animated;
+- (void)setScrubberExpanded:(BOOL)expanded animated:(BOOL)animated;
 
-/* Anchor rect of the top-right Aa button in hostView coordinates (for K93SettingsPanel popover). */
+/* Anchor rect of the bottom-right circular Aa button in hostView coordinates. */
 - (CGRect)settingsButtonRectInHostView;
+- (CGRect)moreButtonRectInHostView;
 
 /* Show a brief translucent status toast pill (e.g., "Bookmark added", "Synced 42%"). */
 - (void)showToastMessage:(NSString *)message;
 
-/* Helper to build a standard Quick Jump ("Go to Page...") alert for any reader VC. */
-+ (UIAlertController *)goToPageAlertWithCurrentPage:(NSInteger)currentPage
-                                         totalPages:(NSInteger)totalPages
-                                          onConfirm:(void (^)(NSInteger pageIndex))onConfirm;
+/*
+ * Themed Go-to-Page prompt (replaces legacy system alert).
+ * Presents K93ThemedPromptController with UIKeyboardTypeNumberPad and dark keyboard in dark themes.
+ */
++ (K93ThemedPromptController *)presentGoToPagePromptFrom:(UIViewController *)presenter
+                                             currentPage:(NSInteger)currentPage
+                                              totalPages:(NSInteger)totalPages
+                                                   theme:(nullable K93Theme *)theme
+                                               onConfirm:(void (^)(NSInteger pageIndex))onConfirm;
 
 /* Expose tap gesture so scrollView double-tap zoom can require it to fail cleanly. */
 @property (nonatomic, strong, readonly, nullable) UITapGestureRecognizer *tapRecognizer;
 
-/* v0.6.0 Jump-Back Pill ("< Return to p. X") reusable by Text, PDF, and DjVu readers */
+/* Jump-Back state (circular top-right HUD button + optional compact return pill) */
 @property (nonatomic, assign, readonly, getter=isJumpBackPillVisible) BOOL jumpBackPillVisible;
 @property (nonatomic, assign, readonly) NSInteger jumpBackTargetPageIndex;
 
@@ -166,7 +193,7 @@ typedef NS_ENUM(NSInteger, K93SelectionAction) {
                        actionHandler:(nullable void (^)(void))actionHandler;
 - (void)hideJumpBackPillAnimated:(BOOL)animated;
 
-/* v0.6.0 Calm Selection Action Bar & Two-Tap Range Selection Banner */
+/* Upgraded Floating Vertical Selection Action Menu & Two-Tap Range Selection Banner */
 @property (nonatomic, assign, readonly, getter=isSelectionBarVisible) BOOL selectionBarVisible;
 @property (nonatomic, assign, readonly, getter=isRangeBannerVisible) BOOL rangeBannerVisible;
 

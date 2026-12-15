@@ -19,9 +19,15 @@ NS_ASSUME_NONNULL_BEGIN
 @interface K93WiFiTransferViewController : UIViewController
 
 @property (nonatomic, strong, readonly, nullable) K93WiFiServer *wifiServer;
+@property (nonatomic, assign, readonly) BOOL isServerRunning;
 @property (nonatomic, assign) uint16_t preferredPort; /* Defaults to 8080 */
 @property (nonatomic, assign) K93ThemeMode themeMode;
+@property (nonatomic, assign) BOOL embeddedInShell;
+@property (nonatomic, assign) CGFloat bottomContentInset;
 @property (nonatomic, weak, nullable) id<K93WiFiTransferViewControllerDelegate> delegate;
+
+/* Quick toggle between Off and saved/Full Control mode (for floating shell left pill). */
+- (void)toggleServerQuick;
 
 /* Pass an existing K93WiFiServer to keep sharing its lifecycle, or nil to create & start one
  * targeting K93LibraryManager.sharedManager.rootDirectory automatically on viewDidLoad. */

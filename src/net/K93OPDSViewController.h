@@ -6,6 +6,12 @@ NS_ASSUME_NONNULL_BEGIN
 @interface K93OPDSViewController : UITableViewController
 
 @property (nonatomic, assign) K93ThemeMode themeMode;
+@property (nonatomic, assign) BOOL embeddedInShell;
+@property (nonatomic, assign) CGFloat bottomContentInset;
+
+/* Shell helpers for floating top-left Catalogs pill */
+- (void)promptAddCustomCatalog;
+- (void)presentCatalogsMenuFromSourceView:(nullable UIView *)sourceView rect:(CGRect)rect;
 
 /* Initialize showing saved root OPDS catalogs. */
 - (instancetype)initWithCatalogList;

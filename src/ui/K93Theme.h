@@ -1,6 +1,7 @@
 #import <UIKit/UIKit.h>
 #import "K93BookModel.h"
 #import "K93CoreTextPaginator.h"
+#import "K93ThemeTokens.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -11,8 +12,9 @@ FOUNDATION_EXPORT NSString * const K93ThemeDidChangeNotification;
 @property (nonatomic, assign, readonly) K93ThemeMode mode;
 @property (nonatomic, copy, readonly) NSString *displayName;
 @property (nonatomic, copy, readonly) NSString *shortDisplayName;
+@property (nonatomic, assign, readonly) K93ThemeTokenSpec tokenSpec;
 
-/* Calibrated WCAG 2.1 IPS LCD semantic palette (v0.5.0) */
+/* Calibrated WCAG 2.1 IPS LCD semantic palette */
 @property (nonatomic, strong, readonly) UIColor *canvasColor;
 @property (nonatomic, strong, readonly) UIColor *elevatedColor;
 @property (nonatomic, strong, readonly) UIColor *elevatedSurface95Color;
@@ -23,7 +25,23 @@ FOUNDATION_EXPORT NSString * const K93ThemeDidChangeNotification;
 @property (nonatomic, copy, readonly) NSArray<UIColor *> *highlightColors;
 @property (nonatomic, copy, readonly) NSArray<NSString *> *highlightColorHexes;
 
-/* Backwards-compatible aliases backed by the calibrated v0.5.0 palette */
+/* v0.9.0 WCAG 2.1 AA/AAA Specular Glass & Overlay tokens */
+@property (nonatomic, strong, readonly) UIColor *capsuleFillColor;
+@property (nonatomic, strong, readonly) UIColor *sheetFillColor;
+@property (nonatomic, strong, readonly) UIColor *reduceTransparencyFillColor;
+@property (nonatomic, strong, readonly) UIColor *specularTopColor;
+@property (nonatomic, strong, readonly) UIColor *specularBottomColor;
+@property (nonatomic, strong, readonly) UIColor *outerBorderColor;
+@property (nonatomic, strong, readonly) UIColor *primaryOnGlassColor;
+@property (nonatomic, strong, readonly) UIColor *secondaryOnGlassColor;
+@property (nonatomic, strong, readonly) UIColor *accentOnGlassColor;
+@property (nonatomic, strong, readonly) UIColor *onAccentButtonColor;
+@property (nonatomic, strong, readonly) UIColor *destructiveOnGlassColor;
+@property (nonatomic, strong, readonly) UIColor *activePillFillColor;
+@property (nonatomic, strong, readonly) UIColor *frostedBackdropTintColor;
+@property (nonatomic, assign, readonly) K93RGB8 lineGuideMaskRGB;
+
+/* Backwards-compatible aliases backed by the calibrated palette */
 @property (nonatomic, strong, readonly) UIColor *backgroundColor;
 @property (nonatomic, strong, readonly) UIColor *surfaceColor;
 @property (nonatomic, strong, readonly) UIColor *textColor;
@@ -44,6 +62,8 @@ FOUNDATION_EXPORT NSString * const K93ThemeDidChangeNotification;
 @property (nonatomic, assign, readonly) UIStatusBarStyle statusBarStyle;
 @property (nonatomic, assign, readonly) BOOL isDark;
 @property (nonatomic, assign, readonly) BOOL isLightTheme;
+@property (nonatomic, assign, readonly) BOOL isEInk;
+@property (nonatomic, assign, readonly) BOOL prefersOpaqueChrome;
 
 + (instancetype)themeForMode:(K93ThemeMode)mode;
 + (NSArray<K93Theme *> *)allThemes;
@@ -52,6 +72,7 @@ FOUNDATION_EXPORT NSString * const K93ThemeDidChangeNotification;
 + (instancetype)currentGlobalTheme;
 
 - (UIColor *)elevatedColorWithAlpha:(CGFloat)alpha;
+- (UIColor *)lineGuideMaskColorWithAlpha:(CGFloat)alpha;
 - (void)applyToTextLayoutConfig:(K93TextLayoutConfig *)config;
 
 @end

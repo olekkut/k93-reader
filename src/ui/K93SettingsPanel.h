@@ -1,25 +1,25 @@
 #import <UIKit/UIKit.h>
+#import "K93OverlayViewController.h"
+#import "K93CustomizeSheetViewController.h"
+#import "K93LineGuideOverlayView.h"
 #import "K93BookModel.h"
 #import "K93TapZoneConfig.h"
+#import "K93PageStageMath.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
-typedef NS_ENUM(NSInteger, K93SettingsPanelMode) {
-    K93SettingsPanelModeText = 0,
-    K93SettingsPanelModePDF  = 1,
-    K93SettingsPanelModeCBZ  = 2
-};
-
-typedef void (^K93SettingsChangedBlock)(K93BookSettings *settings);
-
 /*
- * Refined 320 x 396pt Aa Popover (UIPopoverPresentationController with theme-matched
- * arrow backgroundColor, calibrated elevated surface, 1px hairline divider, ZERO blur).
- * Tab 1 "Type": Brightness, 5 Theme swatches, Font picker (K93FontManager), A-/pt/A+, Line Height.
- * Tab 2 "Page": Margins (48/72/96pt), Columns (Auto/1/2), Alignment, Remember Per-Book, Footer.
- * All interactive controls enforce >= 44 x 44pt touch targets.
+ * Primary Reader Sheet: Themes & Settings (Blueprint Section 2.4 & 3.1).
+ * 542 x 268 px bottom floating specular glass card, centered 16 px above bottom edge,
+ * backed by a one-shot K93FrostedBackdrop freed immediately on dismiss or rotation.
+ *
+ * Row 1 (44 px): [ A- | A+ ] stepper (or [ Fit Width | Fit Page ] on PDF/DjVu/CBZ),
+ *                quick pills [ Scroll ] & [ Night ], circular Close button.
+ * Row 2 (36 px): Full-width brightness slider (UIScreen.mainScreen.brightness) + sun glyphs.
+ * Row 3 (68 px): Five integer-snapped 94 x 68 px visual Aa theme preview cards.
+ * Row 4 (44 px): [ Line Guide: Off/Low/Med/High ] trigger + wide [ Customize ] button.
  */
-@interface K93SettingsPanel : UIViewController <UIPopoverPresentationControllerDelegate>
+@interface K93SettingsPanel : K93OverlayViewController
 
 @property (nonatomic, copy, nullable) K93SettingsChangedBlock onSettingsChanged;
 
@@ -27,33 +27,36 @@ typedef void (^K93SettingsChangedBlock)(K93BookSettings *settings);
 @property (nonatomic, assign) BOOL showProgressBar;
 @property (nonatomic, copy, nullable) void (^onProgressBarChanged)(BOOL showProgressBar);
 
-/* v0.5.0 Remember Per-Book toggle state & callback (synchronized with settings.rememberPerBook). */
+/* Remember Per-Book toggle state & callback (forwarded to Customize sheet). */
 @property (nonatomic, assign) BOOL rememberPerBook;
 @property (nonatomic, copy, nullable) void (^onRememberPerBookChanged)(BOOL rememberPerBook);
 
-/* v0.6.0 PDF/DjVu manual crop editor & study settings reset callbacks. */
+/* PDF/DjVu manual crop editor & study settings reset callbacks. */
 @property (nonatomic, copy, nullable) void (^onRequestManualCrop)(void);
 @property (nonatomic, copy, nullable) void (^onResetStudySettings)(void);
 
-/* v0.7.0 Tap-Zone profile state & callback (persisted globally in NSUserDefaults). */
+/* Tap-Zone profile state & callback (forwarded to Customize sheet). */
 @property (nonatomic, assign) K93TapProfile tapProfile;
 @property (nonatomic, copy, nullable) void (^onTapProfileChanged)(K93TapProfile profile);
 
-/* v0.8.0 Optional Right Screen-Edge Gesture preference (Off default / Font Size / Page Scrub). */
+/* Right Screen-Edge Gesture preference (forwarded to Customize sheet). */
 @property (nonatomic, assign) K93RightEdgeGesture rightEdgeGesture;
 @property (nonatomic, copy, nullable) void (^onRightEdgeGestureChanged)(K93RightEdgeGesture mode);
 
+/* v0.9.0 Page Turn Mode (Instant / Slide / Scroll) & Line Guide dimming level. */
+@property (nonatomic, assign) K93PageTurnMode pageTurnMode;
+@property (nonatomic, copy, nullable) void (^onPageTurnModeChanged)(K93PageTurnMode mode);
+
+@property (nonatomic, assign) K93LineGuideLevel lineGuideLevel;
+@property (nonatomic, copy, nullable) void (^onLineGuideLevelChanged)(K93LineGuideLevel level);
+
 - (instancetype)initWithSettings:(K93BookSettings *)settings mode:(K93SettingsPanelMode)mode;
 
-/*
- * Present as a 320 x 396pt iOS 8 UIPopoverPresentationController anchored to sourceRect in
- * sourceView, with popoverPresentationController.backgroundColor matched to active theme.
- */
+/* Presents the 542 x 268 px bottom floating glass sheet (backwards-compatible entry points). */
 - (void)presentAsPopoverFromViewController:(UIViewController *)presenter
                                 sourceView:(UIView *)sourceView
                                 sourceRect:(CGRect)sourceRect;
 
-/* Backwards-compatible convenience wrapper presenting the 320 x 396pt popover from presenter.view. */
 - (void)presentAsFloatingCardFromViewController:(UIViewController *)presenter
                                      anchorRect:(CGRect)anchorRect;
 

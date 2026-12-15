@@ -3,6 +3,14 @@
 #import <stdlib.h>
 #import <string.h>
 
+@implementation K93FastTiledLayer
+
++ (CFTimeInterval)fadeDuration {
+    return 0.0;
+}
+
+@end
+
 @interface K93TiledPDFView () {
     NSLock *_stateLock;
     K93PDFDocument *_pdfDoc;
@@ -18,7 +26,7 @@
 @implementation K93TiledPDFView
 
 + (Class)layerClass {
-    return [CATiledLayer class];
+    return [K93FastTiledLayer class];
 }
 
 - (void)commonInit {
@@ -40,10 +48,10 @@
         screenScale = 1.0;
     }
 
-    CATiledLayer *tiledLayer = (CATiledLayer *)self.layer;
+    K93FastTiledLayer *tiledLayer = (K93FastTiledLayer *)self.layer;
     tiledLayer.levelsOfDetail = 4;
     tiledLayer.levelsOfDetailBias = 3;
-    tiledLayer.tileSize = CGSizeMake(512.0, 512.0);
+    tiledLayer.tileSize = CGSizeMake(256.0f, 256.0f);
     tiledLayer.contentsScale = screenScale;
     self.contentScaleFactor = screenScale;
 }
@@ -433,16 +441,17 @@ static K93TileSharpnessMetrics k93_measure_tile_metrics(const uint8_t *rgba, siz
         return NO;
     }
 
-    /* Verify CATiledLayer configuration on a real K93TiledPDFView instance */
+    /* Verify K93FastTiledLayer configuration on a real K93TiledPDFView instance */
     K93TiledPDFView *tiledView = [[K93TiledPDFView alloc] initWithFrame:CGRectMake(0.0, 0.0, 768.0, 1024.0)];
-    BOOL isTiledLayer = ([[K93TiledPDFView layerClass] isEqual:[CATiledLayer class]] &&
-                         [tiledView.layer isKindOfClass:[CATiledLayer class]]);
-    CATiledLayer *tl = isTiledLayer ? (CATiledLayer *)tiledView.layer : nil;
+    BOOL isTiledLayer = ([[K93TiledPDFView layerClass] isEqual:[K93FastTiledLayer class]] &&
+                         [tiledView.layer isKindOfClass:[K93FastTiledLayer class]]);
+    K93FastTiledLayer *tl = isTiledLayer ? (K93FastTiledLayer *)tiledView.layer : nil;
     BOOL layerConfigOK = (tl != nil &&
+                          [K93FastTiledLayer fadeDuration] == 0.0 &&
                           tl.levelsOfDetail == 4 &&
                           tl.levelsOfDetailBias == 3 &&
-                          fabs(tl.tileSize.width - 512.0) < 0.5 &&
-                          fabs(tl.tileSize.height - 512.0) < 0.5);
+                          fabs(tl.tileSize.width - 256.0) < 0.5 &&
+                          fabs(tl.tileSize.height - 256.0) < 0.5);
 
     const size_t tilePx = 512;
     const CGFloat zoomScale = 4.0;

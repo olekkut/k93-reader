@@ -6,10 +6,10 @@
 NS_ASSUME_NONNULL_BEGIN
 
 /*
- * Hardware-accelerated CATiledLayer view for crisp 1.0x -> 8.0x DjVu zoom.
+ * Hardware-accelerated K93FastTiledLayer view for crisp 1.0x -> 8.0x DjVu zoom.
  * Calls K93DjVuDocument::createTileImageForPage: on background tile threads
- * so only visible 512x512 tiles are decoded at zoomed resolution with generation
- * cancellation and safe tiledLayer.delegate = nil teardown.
+ * so only visible 256x256 tiles are decoded at zoomed resolution with fadeDuration = 0.0,
+ * generation cancellation, and safe tiledLayer.delegate = nil teardown.
  */
 @interface K93TiledDjVuView : UIView
 

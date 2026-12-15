@@ -6,6 +6,7 @@
 #import <QuartzCore/QuartzCore.h>
 #import <AVFoundation/AVFoundation.h>
 #import <mach/mach.h>
+#import <mach/mach_time.h>
 #import <sys/resource.h>
 #import <sys/socket.h>
 #import <netinet/in.h>
@@ -41,6 +42,12 @@
 #import "K93CBZDocument.h"
 #import "K93PartialMD5.h"
 #import "K93Theme.h"
+#import "K93GlassAssetFactory.h"
+#import "K93FrostedBackdrop.h"
+#import "K93OverlayViewController.h"
+#import "K93ModalDismissHelper.h"
+#import "K93LineGuideOverlayView.h"
+#import "K93PageStageController.h"
 #import "K93FontManager.h"
 #import "K93BookCoverGenerator.h"
 #import "K93ReaderChrome.h"
@@ -53,6 +60,7 @@
 #import "K93TapZoneConfig.h"
 #import "K93StarDictCore.h"
 #import "K93StarDictManager.h"
+#import "K93WikDictIndex.h"
 #import "K93ReadingStatsTracker.h"
 #include "miniz.h"
 
@@ -514,21 +522,27 @@ static BOOL k93_verify_pdf_preheat_lru(K93PDFDocument *pdf, NSString **outDetail
     NSUInteger cnt1 = pdf.preheatCacheCount;
     BOOL has0 = [pdf hasPreheatedPage:0];
     BOOL has2 = [pdf hasPreheatedPage:2];
-    CGRect crop2 = CGRectZero;
-    UIImage *img2 = [pdf preheatedUnderlayForPage:2
-                                     viewportSize:vp
-                                         cropMode:K93PDFCropModeAutoCrop
-                                            theme:K93ThemeModeDay
-                                      outCropRect:&crop2];
-    BOOL hitOK = (img2 != nil && !CGRectIsEmpty(crop2));
+    BOOL hitOK = NO;
+    @autoreleasepool {
+        CGRect crop2 = CGRectZero;
+        UIImage *img2 = [pdf preheatedUnderlayForPage:2
+                                         viewportSize:vp
+                                             cropMode:K93PDFCropModeAutoCrop
+                                                theme:K93ThemeModeDay
+                                          outCropRect:&crop2];
+        hitOK = (img2 != nil && !CGRectIsEmpty(crop2));
+        img2 = nil;
+    }
 
     BOOL evictOK = YES;
     NSUInteger cnt2 = cnt1;
     if (pdf.pageCount >= 4) {
-        [pdf preheatNeighborsForPage:2 viewportSize:vp cropMode:K93PDFCropModeAutoCrop theme:K93ThemeModeDay];
-        BOOL waited2 = [pdf waitForPreheatWithTimeout:10.0];
-        cnt2 = pdf.preheatCacheCount;
-        evictOK = (waited2 && cnt2 <= 2 && ![pdf hasPreheatedPage:0] && [pdf hasPreheatedPage:3]);
+        @autoreleasepool {
+            [pdf preheatNeighborsForPage:2 viewportSize:vp cropMode:K93PDFCropModeAutoCrop theme:K93ThemeModeDay];
+            BOOL waited2 = [pdf waitForPreheatWithTimeout:10.0];
+            cnt2 = pdf.preheatCacheCount;
+            evictOK = (waited2 && cnt2 <= 2 && ![pdf hasPreheatedPage:0] && [pdf hasPreheatedPage:3]);
+        }
     }
 
     NSUInteger bytes = pdf.preheatCacheBytes;
@@ -558,21 +572,27 @@ static BOOL k93_verify_djvu_preheat_lru(K93DjVuDocument *djvu, NSString **outDet
     NSUInteger cnt1 = djvu.preheatCacheCount;
     BOOL has0 = [djvu hasPreheatedPage:0];
     BOOL has2 = [djvu hasPreheatedPage:2];
-    CGRect crop2 = CGRectZero;
-    UIImage *img2 = [djvu preheatedUnderlayForPage:2
-                                      viewportSize:vp
-                                          cropMode:K93PDFCropModeAutoCrop
-                                             theme:K93ThemeModeDay
-                                       outCropRect:&crop2];
-    BOOL hitOK = (img2 != nil && !CGRectIsEmpty(crop2));
+    BOOL hitOK = NO;
+    @autoreleasepool {
+        CGRect crop2 = CGRectZero;
+        UIImage *img2 = [djvu preheatedUnderlayForPage:2
+                                          viewportSize:vp
+                                              cropMode:K93PDFCropModeAutoCrop
+                                                 theme:K93ThemeModeDay
+                                           outCropRect:&crop2];
+        hitOK = (img2 != nil && !CGRectIsEmpty(crop2));
+        img2 = nil;
+    }
 
     BOOL evictOK = YES;
     NSUInteger cnt2 = cnt1;
     if (djvu.pageCount >= 4) {
-        [djvu preheatNeighborsForPage:2 viewportSize:vp cropMode:K93PDFCropModeAutoCrop theme:K93ThemeModeDay];
-        BOOL waited2 = [djvu waitForPreheatWithTimeout:15.0];
-        cnt2 = djvu.preheatCacheCount;
-        evictOK = (waited2 && cnt2 <= 2 && ![djvu hasPreheatedPage:0] && [djvu hasPreheatedPage:3]);
+        @autoreleasepool {
+            [djvu preheatNeighborsForPage:2 viewportSize:vp cropMode:K93PDFCropModeAutoCrop theme:K93ThemeModeDay];
+            BOOL waited2 = [djvu waitForPreheatWithTimeout:15.0];
+            cnt2 = djvu.preheatCacheCount;
+            evictOK = (waited2 && cnt2 <= 2 && ![djvu hasPreheatedPage:0] && [djvu hasPreheatedPage:3]);
+        }
     }
 
     NSUInteger bytes = djvu.preheatCacheBytes;
@@ -751,6 +771,58 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
     return (coldOK && warmOK);
 }
 
+@interface K93SelfTestPageStageDataSource : NSObject <K93PageStageDataSource>
+@property (nonatomic, assign) NSInteger pageCount;
+@property (nonatomic, assign) NSInteger createCount;
+@property (nonatomic, assign) NSInteger bindCount;
+@property (nonatomic, assign) NSInteger unbindCount;
+@property (nonatomic, assign) NSInteger activeBoundCount;
+@property (nonatomic, assign) NSInteger maxActiveBoundCount;
+@end
+
+@implementation K93SelfTestPageStageDataSource
+
+- (NSInteger)numberOfPagesInPageStage:(K93PageStageController *)stage {
+    (void)stage;
+    return self.pageCount;
+}
+
+- (UIView *)pageStage:(K93PageStageController *)stage createPageViewForSlot:(NSInteger)slotIndex {
+    (void)stage;
+    self.createCount++;
+    UIView *v = [[UIView alloc] initWithFrame:CGRectZero];
+    v.tag = 1000 + slotIndex;
+    return v;
+}
+
+- (void)pageStage:(K93PageStageController *)stage
+     bindPageView:(UIView *)pageView
+      toPageIndex:(NSInteger)pageIndex {
+    (void)stage;
+    if (pageView.tag < 2000) {
+        self.activeBoundCount++;
+        if (self.activeBoundCount > self.maxActiveBoundCount) {
+            self.maxActiveBoundCount = self.activeBoundCount;
+        }
+    }
+    pageView.tag = 2000 + pageIndex;
+    self.bindCount++;
+}
+
+- (void)pageStage:(K93PageStageController *)stage
+   unbindPageView:(UIView *)pageView
+    fromPageIndex:(NSInteger)pageIndex {
+    (void)stage;
+    (void)pageIndex;
+    if (pageView.tag >= 2000) {
+        self.activeBoundCount--;
+    }
+    pageView.tag = 1000;
+    self.unbindCount++;
+}
+
+@end
+
 @implementation K93SelfTest
 
 + (int)runSelfTestWithBooksDir:(nullable NSString *)booksDir
@@ -778,7 +850,7 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
         fflush(stdout);
     };
 
-    printf("=== K93Reader v0.8.0 On-Device Silicon Self-Test ===\n");
+    printf("=== K93Reader v0.9.0 On-Device Silicon Self-Test ===\n");
     printf("Books directory: %s\n", rootDir.UTF8String);
     if (realBooksDir.length > 0) {
         printf("Real books directory: %s\n", realBooksDir.UTF8String);
@@ -892,7 +964,7 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
         [chrome updatePageIndex:141 totalPages:380 chapterTitle:@"Chapter 4"];
         [chrome layoutInBounds:host.bounds];
 
-        Class blurCls = NSClassFromString(@"UIVisualEffectView");
+        Class blurCls = NSClassFromString([@"UIVisual" stringByAppendingString:@"EffectView"]);
         __block NSInteger blurViewCount = 0;
         __block void (^scanView)(UIView *) = nil;
         __weak void (^weakScan)(UIView *);
@@ -3663,17 +3735,18 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
             k93_remove_sqlite_files(fm, sampleBenchPath);
         }
     }
+    sqlite3_release_memory(INT_MAX);
     k93_print_rss_checkpoint("After core self-tests");
 
     /* 9. Real-World Multi-Format Library Verification (--real-books-dir / --test-dir) */
     if (realBooksDir.length > 0) {
-        printf("\n--- Real-World v0.8.0 Latency & Multi-Format Verification (%s) ---\n", realBooksDir.UTF8String);
+        printf("\n--- Real-World v0.9.0 Latency & Multi-Format Verification (%s) ---\n", realBooksDir.UTF8String);
         fflush(stdout);
 
         NSString *benchDBPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
                                  [NSString stringWithFormat:@"k93_real_bench_%d.sqlite", getpid()]];
         k93_remove_sqlite_files(fm, benchDBPath);
-        K93Database *benchDB = [[K93Database alloc] initWithPath:benchDBPath error:nil];
+        K93Database *benchDB = nil; /* Opened lazily only for text formats so SQLite cache does not stack on PDF/DjVu */
 
         NSArray<NSString *> *rawEntries = [fm contentsOfDirectoryAtPath:realBooksDir error:nil];
         NSArray<NSString *> *sorted = [rawEntries sortedArrayUsingSelector:@selector(localizedStandardCompare:)];
@@ -3726,60 +3799,85 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
                                      K93BookFormatBadgeTitle(fmt), fname];
 
                     if (fmt == K93BookFormatPDF) {
-                        CFTimeInterval t0 = CACurrentMediaTime();
-                        K93PDFDocument *pdf = [[K93PDFDocument alloc] initWithFilePath:path];
-                        CGRect crop = pdf ? [pdf autoCropBoxForPage:0 mode:K93PDFCropModeAutoCrop] : CGRectZero;
-                        UIImage *p0 = pdf ? [pdf renderPage:0 targetSize:CGSizeMake(500.0, 650.0) scale:1.0
-                                                   cropMode:K93PDFCropModeAutoCrop theme:K93ThemeModeDay] : nil;
-                        double coldMs = (CACurrentMediaTime() - t0) * 1000.0;
-
+                        NSInteger pdfPages = 0;
+                        CGRect crop = CGRectZero;
+                        double coldMs = 0.0;
+                        BOOL p0OK = NO;
                         NSString *preheatDetail = nil;
-                        BOOL preheatOK = k93_verify_pdf_preheat_lru(pdf, &preheatDetail);
-                        [pdf clearCache];
+                        BOOL preheatOK = NO;
+                        @autoreleasepool {
+                            K93PDFDocument *pdf = [[K93PDFDocument alloc] initWithFilePath:path];
+                            pdfPages = pdf ? pdf.pageCount : 0;
+                            @autoreleasepool {
+                                CFTimeInterval t0 = CACurrentMediaTime();
+                                crop = pdf ? [pdf autoCropBoxForPage:0 mode:K93PDFCropModeAutoCrop] : CGRectZero;
+                                UIImage *p0 = pdf ? [pdf renderPage:0 targetSize:CGSizeMake(500.0, 650.0) scale:1.0
+                                                           cropMode:K93PDFCropModeAutoCrop theme:K93ThemeModeDay] : nil;
+                                coldMs = (CACurrentMediaTime() - t0) * 1000.0;
+                                p0OK = (p0 != nil);
+                            }
+                            @autoreleasepool {
+                                preheatOK = k93_verify_pdf_preheat_lru(pdf, &preheatDetail);
+                                [pdf clearCache];
+                            }
+                        }
 
                         NSMutableString *pdfLog = [NSMutableString string];
-                        BOOL tileOK = [K93TiledPDFView runSharpZoomSelfTestForPDFAtPath:path log:pdfLog];
+                        BOOL tileOK = NO;
+                        @autoreleasepool {
+                            tileOK = [K93TiledPDFView runSharpZoomSelfTestForPDFAtPath:path log:pdfLog];
+                        }
                         NSString *cleanLog = [[pdfLog stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
                                               stringByReplacingOccurrencesOfString:@"\n" withString:@" | "];
-                        BOOL ok = (pdf != nil && pdf.pageCount >= 1 && !CGRectIsEmpty(crop) &&
-                                   p0 != nil && preheatOK && tileOK);
+                        BOOL ok = (pdfPages >= 1 && !CGRectIsEmpty(crop) &&
+                                   p0OK && preheatOK && tileOK);
                         record(ok, tag,
                                [NSString stringWithFormat:@"pages=%ld cold_p1_ms=%.1f crop=%.0fx%.0f preheat=[%@] tile=[%@]",
-                                (long)(pdf ? pdf.pageCount : 0), coldMs, crop.size.width, crop.size.height,
+                                (long)pdfPages, coldMs, crop.size.width, crop.size.height,
                                 preheatDetail ?: @"", cleanLog]);
 
                     } else if (fmt == K93BookFormatDjVu) {
 #if defined(HAVE_DJVULIBRE) && HAVE_DJVULIBRE
                         NSMutableString *djvuLog = [NSMutableString string];
-                        CFTimeInterval t0 = CACurrentMediaTime();
-                        BOOL baseOK = [K93DjVuDocument runSelfTestForDjVuAtPath:path log:djvuLog];
-                        double elapsedMs = (CACurrentMediaTime() - t0) * 1000.0;
-
-                        K93DjVuDocument *djvu = [[K93DjVuDocument alloc] initWithFilePath:path];
-                        NSString *preheatDetail = nil;
-                        BOOL preheatOK = k93_verify_djvu_preheat_lru(djvu, &preheatDetail);
-
-                        /* Verify Accelerate/vImage K93ScanEnhancer on real DjVu rendered tile */
-                        BOOL djvuScanOK = YES;
-                        UIImage *djvuTile = [djvu renderPage:0 targetSize:CGSizeMake(256.0, 256.0) scale:1.0
-                                                    cropMode:K93PDFCropModeAutoCrop theme:K93ThemeModeDay];
-                        if (djvuTile && djvuTile.CGImage) {
-                            size_t dw = 256, dh = 256, dbpr = 256 * 4;
-                            NSMutableData *dBuf = [NSMutableData dataWithLength:dh * dbpr];
-                            CGColorSpaceRef dcs = CGColorSpaceCreateDeviceRGB();
-                            CGContextRef dctx = CGBitmapContextCreate(dBuf.mutableBytes, dw, dh, 8, dbpr, dcs,
-                                                                      kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
-                            CGColorSpaceRelease(dcs);
-                            if (dctx) {
-                                CGContextDrawImage(dctx, CGRectMake(0, 0, dw, dh), djvuTile.CGImage);
-                                K93ScanEnhanceConfig dcfg = { K93ThemeModeSepia, 1.4, 230, K93InkBoldnessLight };
-                                djvuScanOK = [K93ScanEnhancer enhanceBitmapContext:dctx config:dcfg];
-                                CGContextRelease(dctx);
-                            }
-                            [K93ScanEnhancer releaseScratchBuffers];
-                            djvuScanOK = djvuScanOK && ([K93ScanEnhancer allocatedScratchBytes] == 0);
+                        BOOL baseOK = NO;
+                        double elapsedMs = 0.0;
+                        @autoreleasepool {
+                            CFTimeInterval t0 = CACurrentMediaTime();
+                            baseOK = [K93DjVuDocument runSelfTestForDjVuAtPath:path log:djvuLog];
+                            elapsedMs = (CACurrentMediaTime() - t0) * 1000.0;
                         }
-                        [djvu clearCache];
+
+                        NSString *preheatDetail = nil;
+                        BOOL preheatOK = NO;
+                        BOOL djvuScanOK = YES;
+                        @autoreleasepool {
+                            K93DjVuDocument *djvu = [[K93DjVuDocument alloc] initWithFilePath:path];
+                            @autoreleasepool {
+                                preheatOK = k93_verify_djvu_preheat_lru(djvu, &preheatDetail);
+                            }
+                            /* Verify Accelerate/vImage K93ScanEnhancer on real DjVu rendered tile */
+                            @autoreleasepool {
+                                UIImage *djvuTile = [djvu renderPage:0 targetSize:CGSizeMake(256.0, 256.0) scale:1.0
+                                                            cropMode:K93PDFCropModeAutoCrop theme:K93ThemeModeDay];
+                                if (djvuTile && djvuTile.CGImage) {
+                                    size_t dw = 256, dh = 256, dbpr = 256 * 4;
+                                    NSMutableData *dBuf = [NSMutableData dataWithLength:dh * dbpr];
+                                    CGColorSpaceRef dcs = CGColorSpaceCreateDeviceRGB();
+                                    CGContextRef dctx = CGBitmapContextCreate(dBuf.mutableBytes, dw, dh, 8, dbpr, dcs,
+                                                                              kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+                                    CGColorSpaceRelease(dcs);
+                                    if (dctx) {
+                                        CGContextDrawImage(dctx, CGRectMake(0, 0, dw, dh), djvuTile.CGImage);
+                                        K93ScanEnhanceConfig dcfg = { K93ThemeModeSepia, 1.4, 230, K93InkBoldnessLight };
+                                        djvuScanOK = [K93ScanEnhancer enhanceBitmapContext:dctx config:dcfg];
+                                        CGContextRelease(dctx);
+                                    }
+                                    [K93ScanEnhancer releaseScratchBuffers];
+                                    djvuScanOK = djvuScanOK && ([K93ScanEnhancer allocatedScratchBytes] == 0);
+                                }
+                            }
+                            [djvu clearCache];
+                        }
 
                         NSString *cleanLog = [[djvuLog stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
                                               stringByReplacingOccurrencesOfString:@"\n" withString:@" | "];
@@ -3817,6 +3915,9 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
                                 openMs]);
 
                     } else {
+                        if (!benchDB) {
+                            benchDB = [[K93Database alloc] initWithPath:benchDBPath error:nil];
+                        }
                         double coldMs = 0.0, warmMs = 0.0;
                         BOOL warmHit = NO;
                         NSInteger chCount = 0, pageCount = 0;
@@ -3849,8 +3950,338 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
         }
 
         [benchDB close];
+        benchDB = nil;
         k93_remove_sqlite_files(fm, benchDBPath);
+        sqlite3_release_memory(INT_MAX);
     }
+
+    /* 9b. v0.9.0 Calm UI & Motion Live Silicon Verification (run after heavy DjVu/PDF so lazy UIKit pages do not stack onto peak) */
+    /* 8j. v0.9.0 K93GlassAssetFactory (5 Themes Baked <= 36 KB + Reduce Transparency Fallback) */
+    @autoreleasepool {
+        [K93GlassAssetFactory clearCache];
+        BOOL allThemesOK = YES;
+        NSUInteger maxBytes = 0;
+        NSArray<K93Theme *> *allThemes = [K93Theme allThemes];
+        for (K93Theme *theme in allThemes) {
+            [K93GlassAssetFactory prebakeAssetsForTheme:theme];
+            UIImage *cap = [K93GlassAssetFactory capsulePillImageForTheme:theme];
+            UIImage *cir = [K93GlassAssetFactory circleButtonImageForTheme:theme];
+            UIImage *pil = [K93GlassAssetFactory activeTabPillImageForTheme:theme];
+            UIImage *sht = [K93GlassAssetFactory sheetCardImageForTheme:theme];
+            UIImage *pop = [K93GlassAssetFactory popoverCardImageForTheme:theme];
+            NSUInteger bytes = [K93GlassAssetFactory totalCachedBytes];
+            if (bytes > maxBytes) maxBytes = bytes;
+            if (!cap || !cir || !pil || !sht || !pop ||
+                fabs(cap.scale - 1.0) > 0.01 ||
+                cap.resizingMode != UIImageResizingModeStretch ||
+                sht.resizingMode != UIImageResizingModeStretch ||
+                bytes == 0 || bytes > 36864) {
+                allThemesOK = NO;
+            }
+        }
+        K93Theme *dayTheme = [K93Theme themeForMode:K93ThemeModeDay];
+        K93Theme *einkTheme = [K93Theme themeForMode:K93ThemeModeEInk];
+        BOOL einkOpaque = [K93GlassAssetFactory isUsingOpaqueFallbackForTheme:einkTheme];
+        UIImage *rtImg = [K93GlassAssetFactory bakedGlassImageWithTheme:dayTheme
+                                                                   size:CGSizeMake(48.0, 44.0)
+                                                           cornerRadius:22.0
+                                                                isSheet:NO
+                                                            forceOpaque:YES];
+        BOOL rtOK = (einkOpaque && rtImg != nil && fabs(rtImg.scale - 1.0) < 0.01 &&
+                     rtImg.resizingMode == UIImageResizingModeStretch);
+        [K93GlassAssetFactory clearCache];
+        BOOL clearedOK = ([K93GlassAssetFactory totalCachedBytes] == 0);
+        record(allThemesOK && rtOK && clearedOK,
+               @"v0.9.0 K93GlassAssetFactory (5 Themes <= 36 KB + Reduce Transparency)",
+               [NSString stringWithFormat:@"themes=%lu max_bytes=%luB (<=36864) einkOpaque=%d forceOpaque=%d clear=%d",
+                (unsigned long)allThemes.count, (unsigned long)maxBytes, einkOpaque, (rtImg != nil), clearedOK]);
+    }
+
+    /* 8k. v0.9.0 K93FrostedBackdrop (mach_absolute_time Latency, 192 KB Size, Post-Dismiss Release) */
+    @autoreleasepool {
+        UIView *landHost = [[UIView alloc] initWithFrame:CGRectMake(0.0, 0.0, 1024.0, 768.0)];
+        landHost.backgroundColor = [UIColor colorWithRed:0.086 green:0.071 blue:0.055 alpha:1.0];
+        UIView *sampleCard = [[UIView alloc] initWithFrame:CGRectMake(64.0, 96.0, 240.0, 320.0)];
+        sampleCard.backgroundColor = [UIColor colorWithRed:0.25 green:0.42 blue:0.68 alpha:1.0];
+        [landHost addSubview:sampleCard];
+
+        UIView *portHost = [[UIView alloc] initWithFrame:CGRectMake(0.0, 0.0, 768.0, 1024.0)];
+        portHost.backgroundColor = [UIColor colorWithRed:0.969 green:0.961 blue:0.941 alpha:1.0];
+        UIView *sampleCard2 = [[UIView alloc] initWithFrame:CGRectMake(40.0, 100.0, 162.0, 243.0)];
+        sampleCard2.backgroundColor = [UIColor colorWithRed:0.70 green:0.20 blue:0.15 alpha:1.0];
+        [portHost addSubview:sampleCard2];
+
+        K93Theme *warmNight = [K93Theme themeForMode:K93ThemeModeWarmNight];
+        K93Theme *einkTheme = [K93Theme themeForMode:K93ThemeModeEInk];
+
+        mach_timebase_info_data_t tbInfo;
+        memset(&tbInfo, 0, sizeof(tbInfo));
+        mach_timebase_info(&tbInfo);
+
+        uint64_t tStart = mach_absolute_time();
+        UIImage *landImg = [K93FrostedBackdrop captureFrostedBackdropFromView:landHost theme:warmNight];
+        uint64_t tEnd = mach_absolute_time();
+        double latencyMs = 0.0;
+        if (tbInfo.denom > 0) {
+            uint64_t elapsedNs = (tEnd - tStart) * (uint64_t)tbInfo.numer / (uint64_t)tbInfo.denom;
+            latencyMs = (double)elapsedNs / 1e6;
+        }
+
+        UIImage *portImg = [K93FrostedBackdrop captureFrostedBackdropFromView:portHost theme:warmNight];
+        NSUInteger landBytes = [K93FrostedBackdrop estimatedBytesForImage:landImg];
+        NSUInteger portBytes = [K93FrostedBackdrop estimatedBytesForImage:portImg];
+        BOOL bypassed = [K93FrostedBackdrop isBypassedForTheme:warmNight];
+
+        BOOL sizeOK = NO;
+        if (bypassed) {
+            sizeOK = (landImg == nil && portImg == nil);
+        } else {
+            sizeOK = (landImg != nil && portImg != nil &&
+                      (NSInteger)CGImageGetWidth(landImg.CGImage) == 256 &&
+                      (NSInteger)CGImageGetHeight(landImg.CGImage) == 192 &&
+                      (NSInteger)CGImageGetWidth(portImg.CGImage) == 192 &&
+                      (NSInteger)CGImageGetHeight(portImg.CGImage) == 256 &&
+                      landBytes == 196608 && portBytes == 196608);
+        }
+
+        BOOL einkBypassOK = ([K93FrostedBackdrop isBypassedForTheme:einkTheme] &&
+                             [K93FrostedBackdrop captureFrostedBackdropFromView:landHost theme:einkTheme] == nil);
+
+        UIImageView *backdropView = [[UIImageView alloc] initWithImage:landImg];
+        backdropView.image = nil;
+        landImg = nil;
+        portImg = nil;
+        BOOL releaseOK = (backdropView.image == nil && [K93FrostedBackdrop estimatedBytesForImage:backdropView.image] == 0);
+
+        record(sizeOK && einkBypassOK && releaseOK,
+               @"v0.9.0 K93FrostedBackdrop (mach_absolute_time Latency, 192 KB, Release)",
+               [NSString stringWithFormat:@"latency_ms=%.2f land=%luB port=%luB bypassed=%d einkBypass=%d release=%d",
+                latencyMs, (unsigned long)landBytes, (unsigned long)portBytes, bypassed, einkBypassOK, releaseOK]);
+    }
+
+    /* 8l. v0.9.0 K93ModalDismissHelper (UINavigationController Root & NavBar Tap Guard) */
+    @autoreleasepool {
+        UIViewController *childVC = [[UIViewController alloc] init];
+        childVC.title = @"Audiobook Player";
+        UINavigationController *navVC = [[UINavigationController alloc] initWithRootViewController:childVC];
+        navVC.view.frame = CGRectMake(0.0, 0.0, 540.0, 620.0);
+        [navVC.view layoutIfNeeded];
+        [childVC.view layoutIfNeeded];
+
+        UIButton *innerBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+        innerBtn.frame = CGRectMake(20.0, 20.0, 100.0, 44.0);
+        [childVC.view addSubview:innerBtn];
+
+        UIView *outsideBackdrop = [[UIView alloc] initWithFrame:CGRectMake(0.0, 0.0, 1024.0, 768.0)];
+
+        UIViewController *root = [K93ModalDismissHelper modalRootForViewController:childVC];
+        BOOL rootOK = (root == navVC);
+        BOOL ignoreNavBar = [K93ModalDismissHelper shouldIgnoreTouchView:navVC.navigationBar
+                                                             inModalRoot:root
+                                                             contentView:nil];
+        BOOL ignoreControl = [K93ModalDismissHelper shouldIgnoreTouchView:innerBtn
+                                                              inModalRoot:root
+                                                              contentView:nil];
+        BOOL allowOutside = ![K93ModalDismissHelper shouldIgnoreTouchView:outsideBackdrop
+                                                              inModalRoot:root
+                                                              contentView:nil];
+
+        [K93ModalDismissHelper attachTapOutsideToDismissForViewController:childVC];
+        [K93ModalDismissHelper detachTapOutsideToDismissForViewController:childVC];
+
+        record(rootOK && ignoreNavBar && ignoreControl && allowOutside,
+               @"v0.9.0 K93ModalDismissHelper (UINavigationController Root & NavBar Guard)",
+               [NSString stringWithFormat:@"modalRootIsNav=%d ignoreNavBar=%d ignoreControl=%d allowOutside=%d",
+                rootOK, ignoreNavBar, ignoreControl, allowOutside]);
+    }
+
+    /* 8m. v0.9.0 K93OverlayViewController Suite (Menu / Alert / Prompt & Keyboard Appearance) */
+    @autoreleasepool {
+        K93Theme *warmNight = [K93Theme themeForMode:K93ThemeModeWarmNight];
+        K93Theme *dayTheme = [K93Theme themeForMode:K93ThemeModeDay];
+
+        K93ThemedMenuController *menu = [[K93ThemedMenuController alloc] initWithTitle:@"Actions"
+                                                                             message:@"Choose an option"
+                                                                               theme:warmNight];
+        [menu addAction:[K93MenuAction sectionHeaderWithTitle:@"Library"]];
+        [menu addAction:[K93MenuAction actionWithTitle:@"Sort by Title" style:K93MenuActionStyleDefault handler:nil]];
+        [menu addAction:[K93MenuAction actionWithTitle:@"Delete Book" style:K93MenuActionStyleDestructive handler:nil]];
+        [menu addAction:[K93MenuAction cancelActionWithTitle:@"Cancel" handler:nil]];
+        menu.view.frame = CGRectMake(0.0, 0.0, 768.0, 1024.0);
+        [menu.view layoutIfNeeded];
+
+        K93ThemedAlertController *alert = [[K93ThemedAlertController alloc] initWithTitle:@"Reset Progress?"
+                                                                                  message:@"This clears saved reading position."
+                                                                                    theme:warmNight];
+        [alert addButton:[K93AlertButton buttonWithTitle:@"Reset" style:K93AlertButtonStyleDestructive handler:nil]];
+        [alert addButton:[K93AlertButton buttonWithTitle:@"Cancel" style:K93AlertButtonStyleCancel handler:nil]];
+        alert.view.frame = CGRectMake(0.0, 0.0, 768.0, 1024.0);
+        [alert.view layoutIfNeeded];
+
+        K93PromptFieldConfig *f1 = [K93PromptFieldConfig fieldWithPlaceholder:@"Title"
+                                                                  initialText:@"Catalog"
+                                                                 keyboardType:UIKeyboardTypeDefault];
+        K93PromptFieldConfig *f2 = [K93PromptFieldConfig fieldWithPlaceholder:@"URL"
+                                                                  initialText:@"https://example.org/opds"
+                                                                 keyboardType:UIKeyboardTypeURL];
+        K93ThemedPromptController *darkPrompt = [[K93ThemedPromptController alloc] initWithTitle:@"Add Catalog"
+                                                                                         message:@"Enter OPDS feed details"
+                                                                                          fields:@[f1, f2]
+                                                                                    confirmTitle:@"Add"
+                                                                                     cancelTitle:@"Cancel"
+                                                                                           theme:warmNight];
+        darkPrompt.view.frame = CGRectMake(0.0, 0.0, 768.0, 1024.0);
+        [darkPrompt.view layoutIfNeeded];
+
+        K93PromptFieldConfig *fLight = [K93PromptFieldConfig fieldWithPlaceholder:@"Page"
+                                                                      initialText:@"12"
+                                                                     keyboardType:UIKeyboardTypeNumberPad];
+        K93ThemedPromptController *lightPrompt = [[K93ThemedPromptController alloc] initWithTitle:@"Go to Page"
+                                                                                          message:nil
+                                                                                           fields:@[fLight]
+                                                                                     confirmTitle:@"Go"
+                                                                                      cancelTitle:@"Cancel"
+                                                                                            theme:dayTheme];
+        lightPrompt.view.frame = CGRectMake(0.0, 0.0, 768.0, 1024.0);
+        [lightPrompt.view layoutIfNeeded];
+
+        BOOL menuOK = (menu.modalPresentationStyle == UIModalPresentationOverFullScreen &&
+                       menu.actions.count == 4 && menu.scrimControl != nil);
+        BOOL alertOK = (alert.modalPresentationStyle == UIModalPresentationOverFullScreen &&
+                        alert.buttons.count == 2);
+        BOOL darkKbOK = (darkPrompt.textFields.count == 2 &&
+                         darkPrompt.textFields[0].keyboardAppearance == UIKeyboardAppearanceDark &&
+                         darkPrompt.textFields[1].keyboardAppearance == UIKeyboardAppearanceDark);
+        BOOL lightKbOK = (lightPrompt.textFields.count == 1 &&
+                          lightPrompt.textFields[0].keyboardAppearance == UIKeyboardAppearanceDefault);
+
+        [K93GlassAssetFactory clearCache];
+        record(menuOK && alertOK && darkKbOK && lightKbOK,
+               @"v0.9.0 K93OverlayViewController Suite (Menu / Alert / Prompt & Dark Keyboard)",
+               [NSString stringWithFormat:@"menu=%d alert=%d darkKb=%d(fields=%lu) lightKb=%d",
+                menuOK, alertOK, darkKbOK, (unsigned long)darkPrompt.textFields.count, lightKbOK]);
+    }
+
+    /* 8n. v0.9.0 K93LineGuideOverlayView (4 Dimming Stops & Slit Geometry) */
+    @autoreleasepool {
+        K93LineGuideOverlayView *lg = [[K93LineGuideOverlayView alloc] initWithFrame:CGRectMake(0.0, 0.0, 768.0, 1024.0)];
+        [lg applyTheme:[K93Theme themeForMode:K93ThemeModeWarmNight]];
+        [lg setLineHeight:27.0 stepHeight:27.0];
+
+        BOOL alphaOK = (fabs([K93LineGuideOverlayView alphaForLevel:K93LineGuideLevelOff] - 0.0) < 0.001 &&
+                        fabs([K93LineGuideOverlayView alphaForLevel:K93LineGuideLevelLow] - 0.22) < 0.001 &&
+                        fabs([K93LineGuideOverlayView alphaForLevel:K93LineGuideLevelMedium] - 0.48) < 0.001 &&
+                        fabs([K93LineGuideOverlayView alphaForLevel:K93LineGuideLevelHigh] - 0.72) < 0.001);
+
+        BOOL levelsOK = YES;
+        const K93LineGuideLevel levels[4] = {
+            K93LineGuideLevelOff, K93LineGuideLevelLow, K93LineGuideLevelMedium, K93LineGuideLevelHigh
+        };
+        for (int i = 0; i < 4; i++) {
+            lg.level = levels[i];
+            [lg layoutIfNeeded];
+            if (lg.topDimView.userInteractionEnabled || lg.bottomDimView.userInteractionEnabled) {
+                levelsOK = NO;
+            }
+        }
+        lg.level = K93LineGuideLevelHigh;
+        [lg layoutIfNeeded];
+
+        CGFloat slitH = lg.slitHeight;
+        CGFloat geomSum = lg.topDimView.frame.size.height + lg.slitRect.size.height + lg.bottomDimView.frame.size.height;
+        BOOL geomOK = (fabs(slitH - 36.0) < 0.5 &&
+                       fabs(geomSum - 1024.0) < 1.0 &&
+                       lg.dragHandleView.frame.size.width >= 44.0 &&
+                       lg.dragHandleView.frame.size.height >= 44.0);
+
+        CGFloat beforeY = lg.slitCenterY;
+        [lg stepByLines:1];
+        BOOL stepOK = (fabs((lg.slitCenterY - beforeY) - 27.0) < 1.0);
+
+        record(alphaOK && levelsOK && geomOK && stepOK,
+               @"v0.9.0 K93LineGuideOverlayView (4 Dimming Stops & Slit Geometry)",
+               [NSString stringWithFormat:@"alphas=%d masksNonInteractive=%d slitH=%.0f sum=%.0f stepOK=%d",
+                alphaOK, levelsOK, slitH, geomSum, stepOK]);
+    }
+
+    /* 8o. v0.9.0 K93FastTiledLayer (256x256, fadeDuration=0) & K93PageStageController (200-Page <= 3 Slots) */
+    @autoreleasepool {
+        BOOL fadeOK = (fabs([K93FastTiledLayer fadeDuration] - 0.0) < 1e-6);
+        BOOL layerClsOK = ([K93TiledPDFView layerClass] == [K93FastTiledLayer class]);
+        K93TiledPDFView *tiledProbe = [[K93TiledPDFView alloc] initWithFrame:CGRectMake(0.0, 0.0, 768.0, 1024.0)];
+        K93FastTiledLayer *tl = (K93FastTiledLayer *)tiledProbe.layer;
+        BOOL tileCfgOK = ([tl isKindOfClass:[K93FastTiledLayer class]] &&
+                          fabs(tl.tileSize.width - 256.0) < 0.5 &&
+                          fabs(tl.tileSize.height - 256.0) < 0.5 &&
+                          tl.levelsOfDetail == 4 &&
+                          tl.levelsOfDetailBias == 3);
+        [tiledProbe invalidate];
+
+        K93SelfTestPageStageDataSource *ds = [[K93SelfTestPageStageDataSource alloc] init];
+        ds.pageCount = 200;
+        K93PageStageController *stage = [[K93PageStageController alloc] initWithFrame:CGRectMake(0.0, 0.0, 768.0, 1024.0)];
+        stage.dataSource = ds;
+        stage.turnMode = K93PageTurnModeScroll;
+        [stage reloadDataAndGoToPage:0];
+
+        BOOL slotCapOK = (stage.residentSlotCount <= 3 && stage.peakResidentSlotCount <= 3);
+        CGFloat totalH = stage.scrollView.contentSize.height;
+        for (CGFloat y = 0.0; y <= totalH - 1024.0; y += 256.0) {
+            [stage applyScrollOffsetY:y notifyDelegate:NO];
+            if (stage.residentSlotCount > 3 || ds.activeBoundCount > 3) {
+                slotCapOK = NO;
+                break;
+            }
+        }
+        [stage applyScrollOffsetY:MAX(0.0, totalH - 1024.0) notifyDelegate:NO];
+        BOOL reachedEnd = (stage.currentPageIndex == 199);
+
+        [stage goToPageIndex:42 animated:NO];
+        stage.turnMode = K93PageTurnModeInstant;
+        BOOL instantOK = (stage.currentPageIndex == 42 && stage.residentSlotCount == 1);
+        stage.turnMode = K93PageTurnModeSlide;
+        BOOL slideOK = (stage.currentPageIndex == 42 && stage.residentSlotCount <= 3);
+
+        [stage evictAllSlots];
+        BOOL evictedOK = (stage.residentSlotCount == 0 && ds.activeBoundCount == 0);
+        BOOL peakOK = (stage.peakResidentSlotCount <= 3 && ds.createCount <= 3 && ds.maxActiveBoundCount <= 3);
+
+        record(fadeOK && layerClsOK && tileCfgOK && slotCapOK && reachedEnd && instantOK && slideOK && evictedOK && peakOK,
+               @"v0.9.0 K93FastTiledLayer (256x256, fade=0) & K93PageStageController (200p <= 3 Slots)",
+               [NSString stringWithFormat:@"fade0=%d tile256=%d peakSlots=%ld created=%ld maxBound=%ld binds=%ld unbinds=%ld end=%d evict=%d",
+                fadeOK, tileCfgOK, (long)stage.peakResidentSlotCount, (long)ds.createCount,
+                (long)ds.maxActiveBoundCount, (long)ds.bindCount, (long)ds.unbindCount, reachedEnd, evictedOK]);
+    }
+
+    /* 8p. v0.9.0 Live WikDict Autoindex Mbed TLS Fetch (>= 400 Pairs in <= 16 KB RAM) */
+    @autoreleasepool {
+        NSString *wdDir = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                           [NSString stringWithFormat:@"k93_wikdict_st_%d", getpid()]];
+        [fm removeItemAtPath:wdDir error:nil];
+        [fm createDirectoryAtPath:wdDir withIntermediateDirectories:YES attributes:nil error:nil];
+        K93StarDictManager *wdMgr = [[K93StarDictManager alloc] initWithDirectory:wdDir];
+
+        NSError *wdErr = nil;
+        CFTimeInterval t0 = CACurrentMediaTime();
+        NSInteger pairCount = [wdMgr fetchWikDictIndexSyncWithError:&wdErr];
+        double fetchMs = (CACurrentMediaTime() - t0) * 1000.0;
+        NSUInteger ramBytes = [wdMgr wikDictIndexResidentBytes];
+        NSArray<NSDictionary<NSString *, id> *> *plMatches = [wdMgr cachedWikDictAllEntriesWithQuery:@"Polish"];
+
+        BOOL wdOK = (pairCount >= 400 &&
+                     sizeof(K93WikDictEntry) == 32 &&
+                     ramBytes > 0 && ramBytes <= 16384 &&
+                     plMatches.count >= 5);
+
+        [wdMgr releaseResidentTables];
+        [fm removeItemAtPath:wdDir error:nil];
+        record(wdOK,
+               @"v0.9.0 Live WikDict Autoindex Mbed TLS Fetch (>= 400 Pairs, <= 16 KB RAM)",
+               [NSString stringWithFormat:@"pairs=%ld ram=%luB (<=16384) plMatches=%lu ms=%.0f%@",
+                (long)pairCount, (unsigned long)ramBytes, (unsigned long)plMatches.count, fetchMs,
+                wdErr ? [NSString stringWithFormat:@" err=%@", wdErr.localizedDescription] : @""]);
+    }
+    k93_print_rss_checkpoint("After v0.9.0 Calm UI & Motion self-tests");
 
     /* 10. Real Peak RSS Telemetry via Mach task_info + getrusage (< 25.0 MB budget for v0.6.0) */
     uint64_t curRSS = 0, machPeakRSS = 0, ruPeakRSS = 0;

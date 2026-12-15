@@ -9,7 +9,13 @@
 #import "K93Theme.h"
 #import "K93ReaderChrome.h"
 #import "K93SettingsPanel.h"
+#import "K93CustomizeSheetViewController.h"
+#import "K93LineGuideOverlayView.h"
+#import "K93PageStageController.h"
+#import "K93OverlayViewController.h"
 #import "K93TOCBookmarksViewController.h"
+#import "K93BookDetailsViewController.h"
+#import "K93AudioPlayerViewController.h"
 #import "K93KoSyncClient.h"
 #import "K93ModuleRegistry.h"
 #import "K93DictionaryViewController.h"
@@ -35,14 +41,131 @@ static CGFloat k93_pdfReaderOnePx(void) {
 @implementation K93PDFNavSnapshot
 @end
 
-@interface K93PDFReaderViewController () <UIScrollViewDelegate, UIGestureRecognizerDelegate, K93ReaderChromeDelegate>
+#pragma mark - 3-Slot Recycled PDF Page Slot View
+
+@interface K93PDFPageSlotView : UIView <UIScrollViewDelegate>
+@property (nonatomic, strong) UIScrollView *zoomScrollView;
+@property (nonatomic, strong) UIView *pageContainerView;
+@property (nonatomic, strong) UIImageView *underlayImageView;
+@property (nonatomic, strong, nullable) K93TiledPDFView *tiledView;
+
+@property (nonatomic, assign) NSInteger boundPageIndex;
+@property (nonatomic, assign) CGRect renderedFullPageRect;
+@property (nonatomic, assign) CGRect renderedBaseCropRect;
+@property (nonatomic, assign) CGSize renderedViewportSize;
+@property (nonatomic, assign) CGSize renderedTargetFrameSize;
+@property (nonatomic, assign) K93PDFCropMode renderedCropMode;
+@property (nonatomic, assign) CGRect renderedOddNormCrop;
+@property (nonatomic, assign) CGRect renderedEvenNormCrop;
+@property (nonatomic, assign) K93ScanEnhanceConfig renderedEnhanceConfig;
+
+@property (nonatomic, copy, nullable) void (^onWillBeginZooming)(K93PDFPageSlotView *slot);
+@property (nonatomic, copy, nullable) void (^onDidEndZooming)(K93PDFPageSlotView *slot, CGFloat scale);
+@end
+
+@implementation K93PDFPageSlotView
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        _boundPageIndex = -1;
+
+        _zoomScrollView = [[UIScrollView alloc] initWithFrame:self.bounds];
+        _zoomScrollView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        _zoomScrollView.delegate = self;
+        _zoomScrollView.minimumZoomScale = 1.0;
+        _zoomScrollView.maximumZoomScale = 8.0;
+        _zoomScrollView.bouncesZoom = YES;
+        _zoomScrollView.decelerationRate = UIScrollViewDecelerationRateFast;
+        _zoomScrollView.showsHorizontalScrollIndicator = NO;
+        _zoomScrollView.showsVerticalScrollIndicator = NO;
+        [self addSubview:_zoomScrollView];
+
+        _pageContainerView = [[UIView alloc] initWithFrame:_zoomScrollView.bounds];
+        _pageContainerView.userInteractionEnabled = NO;
+        [_zoomScrollView addSubview:_pageContainerView];
+
+        _underlayImageView = [[UIImageView alloc] initWithFrame:_pageContainerView.bounds];
+        _underlayImageView.contentMode = UIViewContentModeScaleToFill;
+        _underlayImageView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        _underlayImageView.userInteractionEnabled = NO;
+        [_pageContainerView addSubview:_underlayImageView];
+    }
+    return self;
+}
+
+- (void)dealloc {
+    [self unbindAndDetach];
+}
+
+- (void)centerPageContainerView {
+    CGSize boundsSize = self.zoomScrollView.bounds.size;
+    CGRect frameToCenter = self.pageContainerView.frame;
+    frameToCenter.origin.x = (frameToCenter.size.width < boundsSize.width)
+        ? (boundsSize.width - frameToCenter.size.width) * 0.5 : 0.0;
+    frameToCenter.origin.y = (frameToCenter.size.height < boundsSize.height)
+        ? (boundsSize.height - frameToCenter.size.height) * 0.5 : 0.0;
+    self.pageContainerView.frame = frameToCenter;
+}
+
+- (void)unbindAndDetach {
+    if (self.tiledView) {
+        /* Detach tiled layer delegate and remove from superlayer immediately (never nil contents). */
+        [self.tiledView invalidate];
+        [self.tiledView removeFromSuperview];
+        self.tiledView = nil;
+    }
+    self.underlayImageView.image = nil;
+    if (self.zoomScrollView.zoomScale != 1.0) {
+        self.zoomScrollView.zoomScale = 1.0;
+    }
+    self.zoomScrollView.contentOffset = CGPointZero;
+    self.boundPageIndex = -1;
+    self.renderedBaseCropRect = CGRectZero;
+    self.renderedFullPageRect = CGRectZero;
+    self.renderedTargetFrameSize = CGSizeZero;
+}
+
+- (UIView *)viewForZoomingInScrollView:(UIScrollView *)scrollView {
+    (void)scrollView;
+    return self.pageContainerView;
+}
+
+- (void)scrollViewWillBeginZooming:(UIScrollView *)scrollView withView:(UIView *)view {
+    (void)scrollView;
+    (void)view;
+    if (self.onWillBeginZooming) {
+        self.onWillBeginZooming(self);
+    }
+}
+
+- (void)scrollViewDidZoom:(UIScrollView *)scrollView {
+    (void)scrollView;
+    [self centerPageContainerView];
+}
+
+- (void)scrollViewDidEndZooming:(UIScrollView *)scrollView withView:(UIView *)view atScale:(CGFloat)scale {
+    (void)scrollView;
+    (void)view;
+    [self centerPageContainerView];
+    if (self.onDidEndZooming) {
+        self.onDidEndZooming(self, scale);
+    }
+}
+
+@end
+
+#pragma mark - K93PDFReaderViewController
+
+@interface K93PDFReaderViewController () <UIGestureRecognizerDelegate,
+                                          K93ReaderChromeDelegate,
+                                          K93PageStageDataSource,
+                                          K93PageStageDelegate>
 @property (nonatomic, strong) K93Book *book;
 @property (nonatomic, strong) K93BookSettings *settings;
 @property (nonatomic, strong, nullable) K93PDFDocument *pdfDoc;
-@property (nonatomic, strong) UIScrollView *scrollView;
-@property (nonatomic, strong) UIView *pageContainerView;
-@property (nonatomic, strong) UIImageView *underlayImageView;
-@property (nonatomic, strong, nullable) K93TiledPDFView *tiledPDFView;
+@property (nonatomic, strong) K93PageStageController *pageStage;
+@property (nonatomic, strong) K93LineGuideOverlayView *lineGuideOverlay;
 @property (nonatomic, strong) UITapGestureRecognizer *doubleTapRecognizer;
 @property (nonatomic, strong) UITapGestureRecognizer *linkTapRecognizer;
 @property (nonatomic, strong) K93ReaderChrome *chrome;
@@ -62,22 +185,12 @@ static CGFloat k93_pdfReaderOnePx(void) {
 @property (nonatomic, strong, nullable) K93PDFLink *pendingPopoverLink;
 @property (nonatomic, strong) NSMutableArray<K93PDFNavSnapshot *> *navBackStack;
 
-/* Page, Article Flow & render tracking */
+/* Page, Article Flow & layout tracking */
 @property (nonatomic, assign) NSInteger currentPage;
 @property (nonatomic, assign) NSInteger articleFlowStep; /* 0..plan.count-1, or -1 for last step */
 @property (nonatomic, assign) K93ArticleFlowPlan currentFlowPlan;
 @property (nonatomic, assign) CGSize lastViewportSize;
-@property (nonatomic, assign) CGRect currentCropRect;
-@property (nonatomic, assign) CGRect renderedFullPageRect;
-@property (nonatomic, assign) NSInteger renderedPage;
-@property (nonatomic, assign) CGRect renderedBaseCropRect;
-@property (nonatomic, assign) CGSize renderedViewportSize;
-@property (nonatomic, assign) CGSize renderedTargetFrameSize;
-@property (nonatomic, assign) K93PDFCropMode renderedCropMode;
-@property (nonatomic, assign) CGRect renderedOddNormCrop;
-@property (nonatomic, assign) CGRect renderedEvenNormCrop;
-@property (nonatomic, assign) K93ScanEnhanceConfig renderedEnhanceConfig;
-@property (nonatomic, assign) K93ArticleFlowMode renderedArticleFlow;
+@property (nonatomic, assign) BOOL forceResetZoomOnNextBind;
 @end
 
 @implementation K93PDFReaderViewController
@@ -88,7 +201,6 @@ static CGFloat k93_pdfReaderOnePx(void) {
         _book = [book copy];
         _currentPage = MAX(0, book.currentPage);
         _articleFlowStep = 0;
-        _renderedPage = -1;
         _navBackStack = [NSMutableArray array];
     }
     return self;
@@ -117,47 +229,44 @@ static CGFloat k93_pdfReaderOnePx(void) {
         self.currentPage = 0;
     }
 
-    self.scrollView = [[UIScrollView alloc] initWithFrame:self.view.bounds];
-    self.scrollView.delegate = self;
-    self.scrollView.minimumZoomScale = 1.0;
-    self.scrollView.maximumZoomScale = 8.0;
-    self.scrollView.bouncesZoom = YES;
-    self.scrollView.decelerationRate = UIScrollViewDecelerationRateFast;
-    self.scrollView.showsHorizontalScrollIndicator = NO;
-    self.scrollView.showsVerticalScrollIndicator = NO;
-    [self.view addSubview:self.scrollView];
-
-    self.pageContainerView = [[UIView alloc] initWithFrame:self.scrollView.bounds];
-    self.pageContainerView.userInteractionEnabled = NO;
-    [self.scrollView addSubview:self.pageContainerView];
-
-    /* Fast 1x underlay eliminates white flash while CATiledLayer paints crisp vector tiles. */
-    self.underlayImageView = [[UIImageView alloc] initWithFrame:self.pageContainerView.bounds];
-    self.underlayImageView.contentMode = UIViewContentModeScaleToFill;
-    self.underlayImageView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    self.underlayImageView.userInteractionEnabled = NO;
-    [self.pageContainerView addSubview:self.underlayImageView];
+    self.pageStage = [[K93PageStageController alloc] initWithFrame:self.view.bounds];
+    self.pageStage.dataSource = self;
+    self.pageStage.delegate = self;
+    self.pageStage.turnMode = [K93PageStageController savedPageTurnMode];
+    self.pageStage.rightToLeft = (self.settings.readingDirection == K93ReadingDirectionRTL);
+    self.pageStage.verticalPageGap = 12.0;
+    [self.view addSubview:self.pageStage.stageView];
 
     self.doubleTapRecognizer = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleDoubleTap:)];
     self.doubleTapRecognizer.numberOfTapsRequired = 2;
     self.doubleTapRecognizer.delegate = self;
-    [self.scrollView addGestureRecognizer:self.doubleTapRecognizer];
+    [self.pageStage.stageView addGestureRecognizer:self.doubleTapRecognizer];
 
     self.linkTapRecognizer = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleLinkTap:)];
     self.linkTapRecognizer.numberOfTapsRequired = 1;
     self.linkTapRecognizer.delegate = self;
     [self.linkTapRecognizer requireGestureRecognizerToFail:self.doubleTapRecognizer];
-    [self.scrollView addGestureRecognizer:self.linkTapRecognizer];
+    [self.pageStage.stageView addGestureRecognizer:self.linkTapRecognizer];
+
+    self.lineGuideOverlay = [[K93LineGuideOverlayView alloc] initWithFrame:self.view.bounds];
+    [self.lineGuideOverlay setLineHeight:27.0 stepHeight:28.0];
+    self.lineGuideOverlay.level = [K93LineGuideOverlayView savedLineGuideLevel];
+    [self.view addSubview:self.lineGuideOverlay];
 
     self.chrome = [[K93ReaderChrome alloc] init];
     self.chrome.delegate = self;
+    self.chrome.presenterViewController = self;
     self.chrome.footerVisible = self.settings.showFooter;
     self.chrome.showProgressBar = YES;
     self.chrome.showHighlightButton = NO;
     self.chrome.showSearchButton = NO;
+    self.chrome.showDocumentTools = YES;
+    self.chrome.horizontalSwipesEnabled = (self.pageStage.turnMode == K93PageTurnModeInstant);
+    self.chrome.lineGuideLevel = self.lineGuideOverlay.level;
     K93ModuleRegistry *reg = [K93ModuleRegistry sharedRegistry];
     self.chrome.showDictionaryButton = [reg isModuleEnabled:K93ModuleIdDictionary];
     self.chrome.showSyncButton = [reg isModuleEnabled:K93ModuleIdKoSync];
+    self.chrome.showAudioButton = ([self pairedAudiobookForCurrentBook] != nil);
     [self.chrome attachToView:self.view];
     [self.chrome setBookTitle:(self.book.title.length > 0 ? self.book.title : self.book.fileName)];
 
@@ -191,6 +300,14 @@ static CGFloat k93_pdfReaderOnePx(void) {
            selector:@selector(handleResetTiledZoomNotification:)
                name:K93MemoryCoordinatorResetTiledZoomNotification
              object:nil];
+    [nc addObserver:self
+           selector:@selector(handlePageTurnModeChanged:)
+               name:K93PageTurnModeDidChangeNotification
+             object:nil];
+    [nc addObserver:self
+           selector:@selector(handleLineGuideLevelChanged:)
+               name:K93LineGuideLevelDidChangeNotification
+             object:nil];
 
     [self applyTheme];
     [self updatePeekButtonAppearance];
@@ -199,8 +316,11 @@ static CGFloat k93_pdfReaderOnePx(void) {
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     [self.navigationController setNavigationBarHidden:YES animated:animated];
-    if (self.pdfDoc && self.renderedPage == self.currentPage &&
-        self.scrollView.zoomScale <= 1.05 &&
+    self.chrome.showAudioButton = ([self pairedAudiobookForCurrentBook] != nil);
+
+    K93PDFPageSlotView *active = [self activeSlotView];
+    if (self.pdfDoc && active && active.boundPageIndex == self.currentPage &&
+        active.zoomScrollView.zoomScale <= 1.05 &&
         self.lastViewportSize.width >= 10.0 && self.lastViewportSize.height >= 10.0) {
         [self.pdfDoc preheatNeighborsForPage:self.currentPage
                                 viewportSize:self.lastViewportSize
@@ -218,14 +338,13 @@ static CGFloat k93_pdfReaderOnePx(void) {
     [self.pdfDoc clearCache];
     [K93ScanEnhancer releaseScratchBuffers];
     if (self.isMovingFromParentViewController || self.isBeingDismissed) {
-        [self.tiledPDFView invalidate];
+        [self.pageStage evictAllSlots];
     }
 }
 
 - (void)dealloc {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
-    [self.tiledPDFView invalidate];
-    self.tiledPDFView = nil;
+    [self.pageStage evictAllSlots];
     [self.chrome detach];
     [self.pdfDoc cancelPendingPreheat];
     [self.pdfDoc clearCache];
@@ -245,6 +364,7 @@ static CGFloat k93_pdfReaderOnePx(void) {
     [self.pdfDoc cancelPendingPreheat];
     [self.pdfDoc clearCache];
     [K93ScanEnhancer releaseScratchBuffers];
+    [self.pageStage evictNonCurrentSlotsForMemoryWarning];
 }
 
 - (void)handleEvictPageCacheNotification:(NSNotification *)note {
@@ -252,6 +372,7 @@ static CGFloat k93_pdfReaderOnePx(void) {
     [self.pdfDoc cancelPendingPreheat];
     [self.pdfDoc clearCache];
     [K93ScanEnhancer releaseScratchBuffers];
+    [self.pageStage evictNonCurrentSlotsForMemoryWarning];
 }
 
 - (void)handleResetTiledZoomNotification:(NSNotification *)note {
@@ -259,23 +380,72 @@ static CGFloat k93_pdfReaderOnePx(void) {
     [self.pdfDoc cancelPendingPreheat];
     [self.pdfDoc clearCache];
     [K93ScanEnhancer releaseScratchBuffers];
-    /* Safely reset zoom scale without ever clearing tiled layer backing store */
+    /* Safely reset zoom scale without ever mutating tiled layer contents */
     dispatch_async(dispatch_get_main_queue(), ^{
         self.isFullPagePeeking = NO;
-        if (self.scrollView.zoomScale > 1.01) {
-            [self.scrollView setZoomScale:1.0 animated:NO];
-            [self centerPageContainerView];
+        K93PDFPageSlotView *active = [self activeSlotView];
+        if (active && active.zoomScrollView.zoomScale > 1.01) {
+            [active.zoomScrollView setZoomScale:1.0 animated:NO];
+            [active centerPageContainerView];
         }
+        [self syncInteractiveScrollEnabled];
         [self updatePeekButtonAppearance];
     });
+}
+
+- (void)handlePageTurnModeChanged:(NSNotification *)note {
+    (void)note;
+    K93PageTurnMode mode = [K93PageStageController savedPageTurnMode];
+    if (self.pageStage.turnMode != mode) {
+        self.pageStage.turnMode = mode;
+        self.chrome.horizontalSwipesEnabled = (mode == K93PageTurnModeInstant);
+        [self syncInteractiveScrollEnabled];
+    }
+}
+
+- (void)handleLineGuideLevelChanged:(NSNotification *)note {
+    (void)note;
+    K93LineGuideLevel lvl = [K93LineGuideOverlayView savedLineGuideLevel];
+    self.lineGuideOverlay.level = lvl;
+    self.chrome.lineGuideLevel = lvl;
+}
+
+#pragma mark - Helpers & Layout
+
+- (nullable K93PDFPageSlotView *)activeSlotView {
+    UIView *v = [self.pageStage currentPageView];
+    return [v isKindOfClass:[K93PDFPageSlotView class]] ? (K93PDFPageSlotView *)v : nil;
+}
+
+- (void)syncInteractiveScrollEnabled {
+    K93PDFPageSlotView *active = [self activeSlotView];
+    BOOL blocked = (self.cropOverlayView != nil ||
+                    self.linkPopoverBackdrop != nil ||
+                    self.settings.zoomLock ||
+                    (active != nil && active.zoomScrollView.zoomScale > 1.05));
+    self.pageStage.interactiveScrollEnabled = !blocked;
+}
+
+- (nullable K93Book *)pairedAudiobookForCurrentBook {
+    if (self.book.bookId <= 0) return nil;
+    K93Database *db = [K93Database sharedDatabase];
+    int64_t audioId = [db pairedAudioBookIdForBookId:self.book.bookId];
+    if (audioId <= 0) return nil;
+    K93Book *ab = [db bookForId:audioId];
+    if (ab && ab.filePath.length > 0 && [[NSFileManager defaultManager] fileExistsAtPath:ab.filePath]) {
+        return ab;
+    }
+    return nil;
 }
 
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
     CGRect bounds = self.view.bounds;
     CGFloat footerH = self.settings.showFooter ? 24.0 : 0.0;
-    CGRect contentFrame = CGRectMake(0.0, 0.0, CGRectGetWidth(bounds), MAX(100.0, CGRectGetHeight(bounds) - footerH));
-    self.scrollView.frame = contentFrame;
+    CGRect contentFrame = CGRectMake(0.0, 0.0, floor(CGRectGetWidth(bounds)), MAX(100.0, floor(CGRectGetHeight(bounds) - footerH)));
+
+    [self.pageStage layoutInFrame:contentFrame];
+    self.lineGuideOverlay.frame = contentFrame;
     [self.chrome layoutInBounds:bounds];
 
     self.peekButton.frame = CGRectMake(0.0, 0.0, kK93PeekZoneSize, kK93PeekZoneSize);
@@ -289,17 +459,28 @@ static CGFloat k93_pdfReaderOnePx(void) {
 
     if (!CGSizeEqualToSize(self.lastViewportSize, contentFrame.size)) {
         self.lastViewportSize = contentFrame.size;
-        [self renderCurrentPageResetZoom:YES];
+        self.forceResetZoomOnNextBind = YES;
+        [self.pageStage reloadDataAndGoToPage:self.currentPage];
+        self.forceResetZoomOnNextBind = NO;
+        [self afterCurrentPageChangedAnimatedFlow:NO];
     }
 }
 
 - (void)applyTheme {
     K93Theme *theme = [K93Theme themeForMode:self.settings.themeMode];
     self.view.backgroundColor = theme.backgroundColor;
-    self.scrollView.backgroundColor = theme.backgroundColor;
-    self.pageContainerView.backgroundColor = theme.backgroundColor;
+    [self.pageStage applyTheme:theme];
+    [self.lineGuideOverlay applyTheme:theme];
     [self.chrome applyTheme:theme];
     [self.cropOverlayView applyTheme:theme];
+    for (UIView *v in [self.pageStage residentPageViews]) {
+        if ([v isKindOfClass:[K93PDFPageSlotView class]]) {
+            K93PDFPageSlotView *slot = (K93PDFPageSlotView *)v;
+            slot.backgroundColor = theme.backgroundColor;
+            slot.zoomScrollView.backgroundColor = theme.backgroundColor;
+            slot.pageContainerView.backgroundColor = theme.backgroundColor;
+        }
+    }
     [self updatePeekButtonAppearance];
     [self setNeedsStatusBarAppearanceUpdate];
 }
@@ -350,13 +531,15 @@ static CGFloat k93_pdfReaderOnePx(void) {
     if (self.articleFlowStep < 0 || (NSUInteger)self.articleFlowStep >= self.currentFlowPlan.count) {
         return;
     }
+    K93PDFPageSlotView *slot = [self activeSlotView];
+    if (!slot) return;
 
-    K93NormRect baseNorm = [self normalizedTopLeftRectForPDFCrop:self.renderedBaseCropRect
-                                                    fullPageRect:self.renderedFullPageRect];
+    K93NormRect baseNorm = [self normalizedTopLeftRectForPDFCrop:slot.renderedBaseCropRect
+                                                    fullPageRect:slot.renderedFullPageRect];
     if (baseNorm.w <= 1e-4 || baseNorm.h <= 1e-4) return;
 
     K93NormRect stepNorm = self.currentFlowPlan.rects[(size_t)self.articleFlowStep];
-    CGSize pageSize = self.pageContainerView.bounds.size;
+    CGSize pageSize = slot.pageContainerView.bounds.size;
     if (pageSize.width <= 1.0 || pageSize.height <= 1.0) return;
 
     double rx = (stepNorm.x - baseNorm.x) / baseNorm.w;
@@ -375,8 +558,9 @@ static CGFloat k93_pdfReaderOnePx(void) {
                                  MAX(16.0, (CGFloat)rh * pageSize.height));
 
     self.isFullPagePeeking = NO;
-    [self.scrollView zoomToRect:zoomRect animated:animated];
-    [self centerPageContainerView];
+    [slot.zoomScrollView zoomToRect:zoomRect animated:animated];
+    [slot centerPageContainerView];
+    [self syncInteractiveScrollEnabled];
     [self updateChapterChromeTitle];
     [self updatePeekButtonAppearance];
 }
@@ -388,7 +572,7 @@ static CGFloat k93_pdfReaderOnePx(void) {
                          (long)(self.articleFlowStep + 1),
                          (unsigned long)self.currentFlowPlan.count];
         chapterTitle = (chapterTitle.length > 0)
-            ? [NSString stringWithFormat:@"%@ - %@", chapterTitle, tag]
+            ? [NSString stringWithFormat:@"%@ | %@", chapterTitle, tag]
             : tag;
     }
     [self.chrome updatePageIndex:self.currentPage
@@ -396,39 +580,29 @@ static CGFloat k93_pdfReaderOnePx(void) {
                     chapterTitle:chapterTitle];
 }
 
-#pragma mark - Page Rendering
+#pragma mark - 3-Slot PDF Page Binding
 
-- (void)renderCurrentPageResetZoom:(BOOL)resetZoom {
-    if (!self.pdfDoc || self.pdfDoc.pageCount <= 0) return;
+- (void)bindPDFSlot:(K93PDFPageSlotView *)slot toPageIndex:(NSInteger)pageIndex resetZoom:(BOOL)resetZoom {
+    if (!slot || !self.pdfDoc || pageIndex < 0 || pageIndex >= self.pdfDoc.pageCount) return;
 
-    CGSize viewport = self.scrollView.bounds.size;
+    CGSize viewport = slot.bounds.size;
+    if (viewport.width < 10.0 || viewport.height < 10.0) {
+        viewport = self.pageStage.stageView.bounds.size;
+    }
     if (viewport.width < 10.0 || viewport.height < 10.0) return;
+
+    K93Theme *theme = [K93Theme themeForMode:self.settings.themeMode];
+    slot.backgroundColor = theme.backgroundColor;
+    slot.zoomScrollView.backgroundColor = theme.backgroundColor;
+    slot.pageContainerView.backgroundColor = theme.backgroundColor;
 
     K93ScanEnhanceConfig enhanceCfg = K93ScanEnhanceConfigFromSettings(self.settings);
     CGRect activeOddNorm = self.settings.oddCropRect;
     CGRect activeEvenNorm = self.settings.evenCropRect;
 
-    /* Promote previous page's already-rendered 1x underlay as neighbor when stepping +/-1 page. */
-    if (self.renderedPage >= 0 && labs(self.currentPage - self.renderedPage) == 1 &&
-        self.underlayImageView.image != nil && !CGRectIsEmpty(self.renderedBaseCropRect) &&
-        CGSizeEqualToSize(self.renderedViewportSize, viewport) &&
-        self.renderedCropMode == self.settings.pdfCropMode &&
-        CGRectEqualToRect(self.renderedOddNormCrop, activeOddNorm) &&
-        CGRectEqualToRect(self.renderedEvenNormCrop, activeEvenNorm) &&
-        K93ScanEnhanceConfigEqual(self.renderedEnhanceConfig, enhanceCfg)) {
-        [self.pdfDoc seedPreheatUnderlay:self.underlayImageView.image
-                                cropRect:self.renderedBaseCropRect
-                                 forPage:self.renderedPage
-                            viewportSize:viewport
-                                cropMode:self.settings.pdfCropMode
-                             oddNormCrop:activeOddNorm
-                            evenNormCrop:activeEvenNorm
-                           enhanceConfig:enhanceCfg];
-    }
-
-    /* 1. Try instant zero-stall hit from background (page+/-1) pre-heat cache first. */
+    /* 1. Try instant zero-stall hit from background neighbor pre-heat cache */
     CGRect baseCrop = CGRectZero;
-    UIImage *underlay = [self.pdfDoc preheatedUnderlayForPage:self.currentPage
+    UIImage *underlay = [self.pdfDoc preheatedUnderlayForPage:pageIndex
                                                  viewportSize:viewport
                                                      cropMode:self.settings.pdfCropMode
                                                   oddNormCrop:activeOddNorm
@@ -436,9 +610,9 @@ static CGFloat k93_pdfReaderOnePx(void) {
                                                 enhanceConfig:enhanceCfg
                                                   outCropRect:&baseCrop];
 
-    CGRect fullPageRect = [self.pdfDoc mediaBoxForPage:self.currentPage];
+    CGRect fullPageRect = [self.pdfDoc mediaBoxForPage:pageIndex];
     if (CGRectIsEmpty(baseCrop)) {
-        baseCrop = [self.pdfDoc cropRectForPage:self.currentPage
+        baseCrop = [self.pdfDoc cropRectForPage:pageIndex
                                            mode:self.settings.pdfCropMode
                                     oddNormCrop:activeOddNorm
                                    evenNormCrop:activeEvenNorm];
@@ -447,108 +621,167 @@ static CGFloat k93_pdfReaderOnePx(void) {
         }
     }
 
-    self.currentCropRect = baseCrop;
-
     CGSize targetFrameSize = [K93PDFDocument targetSizeForCropRect:baseCrop
                                                         inViewport:viewport
                                                           cropMode:self.settings.pdfCropMode];
-    if (targetFrameSize.width < 1.0 || targetFrameSize.height < 1.0) {
-        return;
-    }
+    if (targetFrameSize.width < 1.0 || targetFrameSize.height < 1.0) return;
 
     if (underlay == nil) {
-        underlay = [self.pdfDoc renderUnderlayForPage:self.currentPage
+        underlay = [self.pdfDoc renderUnderlayForPage:pageIndex
                                              cropRect:baseCrop
                                            targetSize:targetFrameSize
                                         enhanceConfig:enhanceCfg];
     }
 
-    /* Fast in-place theme / scan-enhancement refresh when page & geometry haven't changed (keeps user's zoom!). */
     BOOL geometryUnchanged = (!resetZoom &&
-                              self.tiledPDFView != nil &&
-                              self.renderedPage == self.currentPage &&
-                              CGRectEqualToRect(self.renderedBaseCropRect, baseCrop) &&
-                              fabs(self.renderedTargetFrameSize.width - targetFrameSize.width) < 0.5 &&
-                              fabs(self.renderedTargetFrameSize.height - targetFrameSize.height) < 0.5);
+                              slot.tiledView != nil &&
+                              slot.boundPageIndex == pageIndex &&
+                              CGRectEqualToRect(slot.renderedBaseCropRect, baseCrop) &&
+                              fabs(slot.renderedTargetFrameSize.width - targetFrameSize.width) < 0.5 &&
+                              fabs(slot.renderedTargetFrameSize.height - targetFrameSize.height) < 0.5);
 
     if (geometryUnchanged) {
-        self.underlayImageView.image = underlay;
-        [self.tiledPDFView configureWithDocument:self.pdfDoc
-                                       pageIndex:self.currentPage
-                                        cropRect:baseCrop
-                                   enhanceConfig:enhanceCfg];
+        slot.underlayImageView.image = underlay;
+        [slot.tiledView configureWithDocument:self.pdfDoc
+                                    pageIndex:pageIndex
+                                     cropRect:baseCrop
+                                enhanceConfig:enhanceCfg];
     } else {
-        if (self.tiledPDFView) {
-            [self.tiledPDFView invalidate];
-            [self.tiledPDFView removeFromSuperview];
-            self.tiledPDFView = nil;
+        if (slot.tiledView) {
+            [slot.tiledView invalidate];
+            [slot.tiledView removeFromSuperview];
+            slot.tiledView = nil;
         }
 
-        self.isFullPagePeeking = NO;
-        if (self.scrollView.zoomScale != 1.0) {
-            self.scrollView.zoomScale = 1.0;
+        if (slot.zoomScrollView.zoomScale != 1.0) {
+            slot.zoomScrollView.zoomScale = 1.0;
         }
 
-        self.pageContainerView.frame = CGRectMake(0.0, 0.0, targetFrameSize.width, targetFrameSize.height);
-        self.underlayImageView.frame = self.pageContainerView.bounds;
-        self.underlayImageView.image = underlay;
+        slot.pageContainerView.frame = CGRectMake(0.0, 0.0, targetFrameSize.width, targetFrameSize.height);
+        slot.underlayImageView.frame = slot.pageContainerView.bounds;
+        slot.underlayImageView.image = underlay;
 
-        K93TiledPDFView *tiled = [[K93TiledPDFView alloc] initWithFrame:self.pageContainerView.bounds
+        K93TiledPDFView *tiled = [[K93TiledPDFView alloc] initWithFrame:slot.pageContainerView.bounds
                                                                document:self.pdfDoc
-                                                              pageIndex:self.currentPage
+                                                              pageIndex:pageIndex
                                                                cropRect:baseCrop
                                                           enhanceConfig:enhanceCfg];
         tiled.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        [self.pageContainerView addSubview:tiled];
-        self.tiledPDFView = tiled;
+        [slot.pageContainerView addSubview:tiled];
+        slot.tiledView = tiled;
 
-        self.scrollView.contentSize = targetFrameSize;
-        [self centerPageContainerView];
-        self.scrollView.contentOffset = CGPointZero;
+        slot.zoomScrollView.contentSize = targetFrameSize;
+        [slot centerPageContainerView];
+        slot.zoomScrollView.contentOffset = CGPointZero;
     }
 
-    self.renderedPage = self.currentPage;
-    self.renderedFullPageRect = fullPageRect;
-    self.renderedBaseCropRect = baseCrop;
-    self.renderedViewportSize = viewport;
-    self.renderedTargetFrameSize = targetFrameSize;
-    self.renderedCropMode = self.settings.pdfCropMode;
-    self.renderedOddNormCrop = activeOddNorm;
-    self.renderedEvenNormCrop = activeEvenNorm;
-    self.renderedEnhanceConfig = enhanceCfg;
-    self.renderedArticleFlow = self.settings.articleFlow;
+    slot.boundPageIndex = pageIndex;
+    slot.renderedFullPageRect = fullPageRect;
+    slot.renderedBaseCropRect = baseCrop;
+    slot.renderedViewportSize = viewport;
+    slot.renderedTargetFrameSize = targetFrameSize;
+    slot.renderedCropMode = self.settings.pdfCropMode;
+    slot.renderedOddNormCrop = activeOddNorm;
+    slot.renderedEvenNormCrop = activeEvenNorm;
+    slot.renderedEnhanceConfig = enhanceCfg;
+}
 
-    [self recomputeArticleFlowPlanForBaseCrop:baseCrop fullPage:fullPageRect viewport:viewport];
-    if (!geometryUnchanged && self.settings.articleFlow != K93ArticleFlowModeOff && self.currentFlowPlan.count > 1) {
-        [self applyArticleFlowStepAnimated:NO];
+- (void)afterCurrentPageChangedAnimatedFlow:(BOOL)animatedFlow {
+    if (!self.pdfDoc || self.pdfDoc.pageCount <= 0) return;
+
+    K93PDFPageSlotView *active = [self activeSlotView];
+    CGSize viewport = self.lastViewportSize;
+    if (viewport.width < 10.0 || viewport.height < 10.0) {
+        viewport = self.pageStage.stageView.bounds.size;
     }
 
+    if (active) {
+        [self recomputeArticleFlowPlanForBaseCrop:active.renderedBaseCropRect
+                                         fullPage:active.renderedFullPageRect
+                                         viewport:viewport];
+        if (self.settings.articleFlow != K93ArticleFlowModeOff && self.currentFlowPlan.count > 1) {
+            [self applyArticleFlowStepAnimated:animatedFlow];
+        }
+    }
+
+    [self syncInteractiveScrollEnabled];
     [self updateChapterChromeTitle];
     [self updateBookmarkIndicator];
     [self updatePeekButtonAppearance];
     [self persistProgress];
 
-    if (self.scrollView.zoomScale <= 1.05) {
+    if (!active || active.zoomScrollView.zoomScale <= 1.05) {
         [self.pdfDoc preheatNeighborsForPage:self.currentPage
                                 viewportSize:viewport
                                     cropMode:self.settings.pdfCropMode
                                  oddNormCrop:self.settings.oddCropRect
                                 evenNormCrop:self.settings.evenCropRect
-                               enhanceConfig:enhanceCfg];
+                               enhanceConfig:K93ScanEnhanceConfigFromSettings(self.settings)];
     } else {
         [self.pdfDoc cancelPendingPreheat];
     }
 }
 
-- (void)centerPageContainerView {
-    CGSize boundsSize = self.scrollView.bounds.size;
-    CGRect frameToCenter = self.pageContainerView.frame;
-    frameToCenter.origin.x = (frameToCenter.size.width < boundsSize.width)
-        ? (boundsSize.width - frameToCenter.size.width) * 0.5 : 0.0;
-    frameToCenter.origin.y = (frameToCenter.size.height < boundsSize.height)
-        ? (boundsSize.height - frameToCenter.size.height) * 0.5 : 0.0;
-    self.pageContainerView.frame = frameToCenter;
+#pragma mark - K93PageStageDataSource & Delegate
+
+- (NSInteger)numberOfPagesInPageStage:(K93PageStageController *)stage {
+    (void)stage;
+    return self.pdfDoc ? self.pdfDoc.pageCount : 0;
 }
+
+- (UIView *)pageStage:(K93PageStageController *)stage createPageViewForSlot:(NSInteger)slotIndex {
+    (void)slotIndex;
+    K93PDFPageSlotView *slot = [[K93PDFPageSlotView alloc] initWithFrame:stage.stageView.bounds];
+    __weak typeof(self) weakSelf = self;
+    slot.onWillBeginZooming = ^(K93PDFPageSlotView *s) {
+        (void)s;
+        weakSelf.isFullPagePeeking = NO;
+        [weakSelf.pdfDoc cancelPendingPreheat];
+    };
+    slot.onDidEndZooming = ^(K93PDFPageSlotView *s, CGFloat scale) {
+        (void)s;
+        [weakSelf syncInteractiveScrollEnabled];
+        [weakSelf updatePeekButtonAppearance];
+        if (scale <= 1.05 &&
+            weakSelf.lastViewportSize.width >= 10.0 && weakSelf.lastViewportSize.height >= 10.0) {
+            [weakSelf.pdfDoc preheatNeighborsForPage:weakSelf.currentPage
+                                        viewportSize:weakSelf.lastViewportSize
+                                            cropMode:weakSelf.settings.pdfCropMode
+                                         oddNormCrop:weakSelf.settings.oddCropRect
+                                        evenNormCrop:weakSelf.settings.evenCropRect
+                                       enhanceConfig:K93ScanEnhanceConfigFromSettings(weakSelf.settings)];
+        }
+    };
+    return slot;
+}
+
+- (void)pageStage:(K93PageStageController *)stage bindPageView:(UIView *)pageView toPageIndex:(NSInteger)pageIndex {
+    (void)stage;
+    if (![pageView isKindOfClass:[K93PDFPageSlotView class]]) return;
+    [self bindPDFSlot:(K93PDFPageSlotView *)pageView
+          toPageIndex:pageIndex
+            resetZoom:self.forceResetZoomOnNextBind];
+}
+
+- (void)pageStage:(K93PageStageController *)stage unbindPageView:(UIView *)pageView fromPageIndex:(NSInteger)pageIndex {
+    (void)stage;
+    (void)pageIndex;
+    if (![pageView isKindOfClass:[K93PDFPageSlotView class]]) return;
+    [(K93PDFPageSlotView *)pageView unbindAndDetach];
+}
+
+- (void)pageStage:(K93PageStageController *)stage didChangeCurrentPageIndex:(NSInteger)pageIndex {
+    (void)stage;
+    if (!self.pdfDoc || self.pdfDoc.pageCount <= 0) return;
+    NSInteger clamped = MAX(0, MIN(pageIndex, self.pdfDoc.pageCount - 1));
+    [self dismissLinkPopover];
+    self.isFullPagePeeking = NO;
+    self.currentPage = clamped;
+    self.articleFlowStep = 0;
+    [self afterCurrentPageChangedAnimatedFlow:NO];
+}
+
+#pragma mark - Navigation, Outline, Bookmarks & Persistence
 
 - (NSString *)outlineTitleForPage:(NSInteger)pageIndex {
     NSString *best = @"";
@@ -584,10 +817,11 @@ static CGFloat k93_pdfReaderOnePx(void) {
 }
 
 - (void)pushCurrentLocationToBackStack {
+    K93PDFPageSlotView *active = [self activeSlotView];
     K93PDFNavSnapshot *snap = [[K93PDFNavSnapshot alloc] init];
     snap.pageIndex = self.currentPage;
-    snap.zoomScale = self.scrollView.zoomScale;
-    snap.contentOffset = self.scrollView.contentOffset;
+    snap.zoomScale = active ? active.zoomScrollView.zoomScale : 1.0;
+    snap.contentOffset = active ? active.zoomScrollView.contentOffset : CGPointZero;
     snap.articleFlowStep = self.articleFlowStep;
     [self.navBackStack addObject:snap];
     if (self.navBackStack.count > 16) {
@@ -621,53 +855,55 @@ static CGFloat k93_pdfReaderOnePx(void) {
 
     self.currentPage = MAX(0, MIN(snap.pageIndex, MAX(0, self.pdfDoc.pageCount - 1)));
     self.articleFlowStep = snap.articleFlowStep;
-    [self renderCurrentPageResetZoom:YES];
+    self.forceResetZoomOnNextBind = YES;
+    [self.pageStage goToPageIndex:self.currentPage animated:NO];
+    self.forceResetZoomOnNextBind = NO;
 
-    if (snap.zoomScale > 1.05 && snap.zoomScale <= self.scrollView.maximumZoomScale) {
-        self.scrollView.zoomScale = snap.zoomScale;
-        [self centerPageContainerView];
-        CGFloat maxX = MAX(0.0, self.scrollView.contentSize.width - CGRectGetWidth(self.scrollView.bounds));
-        CGFloat maxY = MAX(0.0, self.scrollView.contentSize.height - CGRectGetHeight(self.scrollView.bounds));
-        self.scrollView.contentOffset = CGPointMake(MAX(0.0, MIN(maxX, snap.contentOffset.x)),
-                                                    MAX(0.0, MIN(maxY, snap.contentOffset.y)));
+    K93PDFPageSlotView *active = [self activeSlotView];
+    if (active && snap.zoomScale > 1.05 && snap.zoomScale <= active.zoomScrollView.maximumZoomScale) {
+        active.zoomScrollView.zoomScale = snap.zoomScale;
+        [active centerPageContainerView];
+        CGFloat maxX = MAX(0.0, active.zoomScrollView.contentSize.width - CGRectGetWidth(active.zoomScrollView.bounds));
+        CGFloat maxY = MAX(0.0, active.zoomScrollView.contentSize.height - CGRectGetHeight(active.zoomScrollView.bounds));
+        active.zoomScrollView.contentOffset = CGPointMake(MAX(0.0, MIN(maxX, snap.contentOffset.x)),
+                                                          MAX(0.0, MIN(maxY, snap.contentOffset.y)));
     }
-    [self updatePeekButtonAppearance];
+    [self afterCurrentPageChangedAnimatedFlow:NO];
     [self refreshJumpBackPill];
 }
 
-- (void)goToPage:(NSInteger)pageIndex recordBackStack:(BOOL)recordBack {
+- (void)goToPage:(NSInteger)pageIndex recordBackStack:(BOOL)recordBack animated:(BOOL)animated {
     if (!self.pdfDoc || self.pdfDoc.pageCount <= 0) return;
     NSInteger clamped = MAX(0, MIN(pageIndex, self.pdfDoc.pageCount - 1));
     if (recordBack && clamped != self.currentPage) {
         [self pushCurrentLocationToBackStack];
     }
-    if (clamped == self.currentPage && self.articleFlowStep == 0 &&
-        self.underlayImageView.image != nil && self.tiledPDFView != nil) {
-        return;
-    }
     [self dismissLinkPopover];
     [self.pdfDoc cancelPendingPreheat];
+    self.isFullPagePeeking = NO;
     self.currentPage = clamped;
     self.articleFlowStep = 0;
-    [self renderCurrentPageResetZoom:YES];
+    [self.pageStage goToPageIndex:clamped animated:animated];
+    [self afterCurrentPageChangedAnimatedFlow:NO];
 }
 
 - (void)goToPage:(NSInteger)pageIndex {
-    [self goToPage:pageIndex recordBackStack:NO];
+    [self goToPage:pageIndex recordBackStack:NO animated:NO];
 }
 
 - (BOOL)isSettingsCardPresented {
     K93SettingsPanel *panel = self.activeSettingsPanel;
-    return (panel != nil && panel.parentViewController != nil);
+    return (panel != nil && panel.presentingViewController != nil);
 }
 
 #pragma mark - 52x52pt Top-Left Full-Page Peek
 
 - (void)updatePeekButtonAppearance {
+    K93PDFPageSlotView *active = [self activeSlotView];
     BOOL shouldShow = (!self.chrome.isHUDVisible &&
                        self.cropOverlayView == nil &&
                        self.linkPopoverBackdrop == nil &&
-                       (self.scrollView.zoomScale > 1.05 || self.isFullPagePeeking));
+                       ((active && active.zoomScrollView.zoomScale > 1.05) || self.isFullPagePeeking));
     self.peekButton.hidden = !shouldShow;
     if (!shouldShow) return;
 
@@ -682,27 +918,31 @@ static CGFloat k93_pdfReaderOnePx(void) {
 - (void)handlePeekButtonTapped {
     if (self.cropOverlayView != nil || [self isSettingsCardPresented]) return;
     [self dismissLinkPopover];
+    K93PDFPageSlotView *active = [self activeSlotView];
+    if (!active) return;
 
     if (self.isFullPagePeeking) {
         self.isFullPagePeeking = NO;
-        CGFloat restoreZoom = MAX(1.0, MIN(self.peekSavedZoomScale, self.scrollView.maximumZoomScale));
+        CGFloat restoreZoom = MAX(1.0, MIN(self.peekSavedZoomScale, active.zoomScrollView.maximumZoomScale));
         CGPoint restoreOffset = self.peekSavedContentOffset;
         [UIView animateWithDuration:0.22 animations:^{
-            self.scrollView.zoomScale = restoreZoom;
-            [self centerPageContainerView];
-            CGFloat maxX = MAX(0.0, self.scrollView.contentSize.width - CGRectGetWidth(self.scrollView.bounds));
-            CGFloat maxY = MAX(0.0, self.scrollView.contentSize.height - CGRectGetHeight(self.scrollView.bounds));
-            self.scrollView.contentOffset = CGPointMake(MAX(0.0, MIN(maxX, restoreOffset.x)),
-                                                        MAX(0.0, MIN(maxY, restoreOffset.y)));
+            active.zoomScrollView.zoomScale = restoreZoom;
+            [active centerPageContainerView];
+            CGFloat maxX = MAX(0.0, active.zoomScrollView.contentSize.width - CGRectGetWidth(active.zoomScrollView.bounds));
+            CGFloat maxY = MAX(0.0, active.zoomScrollView.contentSize.height - CGRectGetHeight(active.zoomScrollView.bounds));
+            active.zoomScrollView.contentOffset = CGPointMake(MAX(0.0, MIN(maxX, restoreOffset.x)),
+                                                              MAX(0.0, MIN(maxY, restoreOffset.y)));
         } completion:^(BOOL finished) {
             (void)finished;
+            [self syncInteractiveScrollEnabled];
             [self updatePeekButtonAppearance];
         }];
-    } else if (self.scrollView.zoomScale > 1.05) {
-        self.peekSavedZoomScale = self.scrollView.zoomScale;
-        self.peekSavedContentOffset = self.scrollView.contentOffset;
+    } else if (active.zoomScrollView.zoomScale > 1.05) {
+        self.peekSavedZoomScale = active.zoomScrollView.zoomScale;
+        self.peekSavedContentOffset = active.zoomScrollView.contentOffset;
         self.isFullPagePeeking = YES;
-        [self.scrollView setZoomScale:1.0 animated:YES];
+        [active.zoomScrollView setZoomScale:1.0 animated:YES];
+        [self syncInteractiveScrollEnabled];
         [self updatePeekButtonAppearance];
     }
 }
@@ -724,8 +964,9 @@ static CGFloat k93_pdfReaderOnePx(void) {
                                                    targetSize:previewMax
                                                 enhanceConfig:K93ScanEnhanceConfigFromSettings(self.settings)];
 
-    K93NormRect initialNorm = [self normalizedTopLeftRectForPDFCrop:self.renderedBaseCropRect
-                                                       fullPageRect:fullRect];
+    K93PDFPageSlotView *active = [self activeSlotView];
+    CGRect curBaseCrop = (active && !CGRectIsEmpty(active.renderedBaseCropRect)) ? active.renderedBaseCropRect : fullRect;
+    K93NormRect initialNorm = [self normalizedTopLeftRectForPDFCrop:curBaseCrop fullPageRect:fullRect];
     CGRect initialCGRect = CGRectMake((CGFloat)initialNorm.x, (CGFloat)initialNorm.y,
                                       (CGFloat)initialNorm.w, (CGFloat)initialNorm.h);
 
@@ -766,10 +1007,11 @@ static CGFloat k93_pdfReaderOnePx(void) {
         [[K93Database sharedDatabase] saveSettings:s.settings];
         [s dismissManualCropOverlay];
         [s.pdfDoc invalidatePreheatCache];
-        s.underlayImageView.image = nil;
-        s.renderedBaseCropRect = CGRectZero;
         s.articleFlowStep = 0;
-        [s renderCurrentPageResetZoom:YES];
+        s.forceResetZoomOnNextBind = YES;
+        [s.pageStage rebindResidentPages];
+        s.forceResetZoomOnNextBind = NO;
+        [s afterCurrentPageChangedAnimatedFlow:NO];
     };
     overlay.onResetCrop = ^{
         __strong typeof(weakSelf) s = weakSelf;
@@ -785,10 +1027,11 @@ static CGFloat k93_pdfReaderOnePx(void) {
         [[K93Database sharedDatabase] saveSettings:s.settings];
         [s dismissManualCropOverlay];
         [s.pdfDoc invalidatePreheatCache];
-        s.underlayImageView.image = nil;
-        s.renderedBaseCropRect = CGRectZero;
         s.articleFlowStep = 0;
-        [s renderCurrentPageResetZoom:YES];
+        s.forceResetZoomOnNextBind = YES;
+        [s.pageStage rebindResidentPages];
+        s.forceResetZoomOnNextBind = NO;
+        [s afterCurrentPageChangedAnimatedFlow:NO];
     };
     overlay.onCancel = ^{
         [weakSelf dismissManualCropOverlay];
@@ -797,6 +1040,7 @@ static CGFloat k93_pdfReaderOnePx(void) {
     self.chrome.tapRecognizer.enabled = NO;
     self.cropOverlayView = overlay;
     [self.view addSubview:overlay];
+    [self syncInteractiveScrollEnabled];
     [self updatePeekButtonAppearance];
 }
 
@@ -806,24 +1050,26 @@ static CGFloat k93_pdfReaderOnePx(void) {
         self.cropOverlayView = nil;
     }
     self.chrome.tapRecognizer.enabled = YES;
+    [self syncInteractiveScrollEnabled];
     [self updatePeekButtonAppearance];
 }
 
 #pragma mark - PDF Internal Hyperlink & Footnote Quick-Peek Popover (360x220pt Flat 1px)
 
-- (nullable K93PDFLink *)pdfLinkAtPointInPageContainer:(CGPoint)pt {
-    if (!self.pdfDoc || CGRectIsEmpty(self.renderedFullPageRect) || CGRectIsEmpty(self.renderedBaseCropRect)) {
+- (nullable K93PDFLink *)pdfLinkAtPointInActiveContainer:(CGPoint)pt {
+    K93PDFPageSlotView *active = [self activeSlotView];
+    if (!self.pdfDoc || !active || CGRectIsEmpty(active.renderedFullPageRect) || CGRectIsEmpty(active.renderedBaseCropRect)) {
         return nil;
     }
-    CGSize containerSz = self.pageContainerView.bounds.size;
+    CGSize containerSz = active.pageContainerView.bounds.size;
     if (containerSz.width <= 1.0 || containerSz.height <= 1.0) return nil;
 
-    K93NormRect baseNorm = [self normalizedTopLeftRectForPDFCrop:self.renderedBaseCropRect
-                                                    fullPageRect:self.renderedFullPageRect];
+    K93NormRect baseNorm = [self normalizedTopLeftRectForPDFCrop:active.renderedBaseCropRect
+                                                    fullPageRect:active.renderedFullPageRect];
     NSArray<K93PDFLink *> *links = [self.pdfDoc linksForPage:self.currentPage];
     if (links.count == 0) return nil;
 
-    CGFloat padPts = 10.0 / fmax(1.0, self.scrollView.zoomScale);
+    CGFloat padPts = 10.0 / fmax(1.0, active.zoomScrollView.zoomScale);
     for (K93PDFLink *link in links) {
         CGRect nr = link.normalizedRect;
         CGFloat lx = (CGFloat)((nr.origin.x - baseNorm.x) / baseNorm.w) * containerSz.width;
@@ -841,8 +1087,10 @@ static CGFloat k93_pdfReaderOnePx(void) {
 - (void)handleLinkTap:(UITapGestureRecognizer *)gr {
     if (gr.state != UIGestureRecognizerStateEnded) return;
     if (self.cropOverlayView != nil || [self isSettingsCardPresented]) return;
-    CGPoint pt = [gr locationInView:self.pageContainerView];
-    K93PDFLink *link = [self pdfLinkAtPointInPageContainer:pt];
+    K93PDFPageSlotView *active = [self activeSlotView];
+    if (!active) return;
+    CGPoint pt = [gr locationInView:active.pageContainerView];
+    K93PDFLink *link = [self pdfLinkAtPointInActiveContainer:pt];
     if (link) {
         CGPoint anchorInView = [gr locationInView:self.view];
         [self showQuickPeekPopoverForLink:link nearPoint:anchorInView];
@@ -869,13 +1117,11 @@ static CGFloat k93_pdfReaderOnePx(void) {
     CGRect targetFull = [self.pdfDoc mediaBoxForPage:link.targetPageIndex];
     if (CGRectIsEmpty(targetFull)) return;
 
-    /* Compute a focused preview crop around the link destination anchor on targetPageIndex */
     CGFloat cropFracH = 0.34;
     CGFloat cropFracW = 0.94;
     CGFloat topNormY = link.hasTargetPoint ? fmax(0.0, fmin(1.0 - cropFracH, link.targetNormalizedPoint.y - 0.04)) : 0.0;
     CGFloat leftNormX = link.hasTargetPoint ? fmax(0.0, fmin(1.0 - cropFracW, link.targetNormalizedPoint.x - 0.04)) : 0.03;
 
-    /* Convert top-left normalized preview window to bottom-left upright PDF coordinates */
     CGFloat pdfX = leftNormX * targetFull.size.width;
     CGFloat pdfW = cropFracW * targetFull.size.width;
     CGFloat pdfH = cropFracH * targetFull.size.height;
@@ -905,7 +1151,6 @@ static CGFloat k93_pdfReaderOnePx(void) {
         ? MAX(32.0, tapPoint.y - h - 20.0)
         : MIN(CGRectGetHeight(bounds) - h - 32.0, tapPoint.y + 20.0);
 
-    /* Flat 360x220pt 1px border popover (zero drop shadow, zero blur) */
     UIView *card = [[UIView alloc] initWithFrame:CGRectMake(floor(x), floor(y), floor(w), floor(h))];
     card.backgroundColor = theme.elevatedColor;
     card.opaque = YES;
@@ -946,7 +1191,7 @@ static CGFloat k93_pdfReaderOnePx(void) {
              forState:UIControlStateNormal];
     jumpBtn.titleLabel.font = [UIFont boldSystemFontOfSize:14.0];
     jumpBtn.backgroundColor = theme.accentColor;
-    [jumpBtn setTitleColor:theme.libraryChipSelectedTextColor forState:UIControlStateNormal];
+    [jumpBtn setTitleColor:theme.onAccentButtonColor forState:UIControlStateNormal];
     jumpBtn.layer.cornerRadius = 6.0;
     [jumpBtn addTarget:self action:@selector(handleJumpToPendingLink) forControlEvents:UIControlEventTouchUpInside];
     [card addSubview:jumpBtn];
@@ -954,6 +1199,7 @@ static CGFloat k93_pdfReaderOnePx(void) {
     self.linkPopoverBackdrop = backdrop;
     self.linkPopoverCard = card;
     [self.view addSubview:backdrop];
+    [self syncInteractiveScrollEnabled];
     [self updatePeekButtonAppearance];
 }
 
@@ -965,7 +1211,7 @@ static CGFloat k93_pdfReaderOnePx(void) {
     }
     NSInteger target = link.targetPageIndex;
     [self dismissLinkPopover];
-    [self goToPage:target recordBackStack:YES];
+    [self goToPage:target recordBackStack:YES animated:NO];
 }
 
 - (void)dismissLinkPopover {
@@ -975,10 +1221,11 @@ static CGFloat k93_pdfReaderOnePx(void) {
         self.linkPopoverBackdrop = nil;
         self.linkPopoverCard = nil;
     }
+    [self syncInteractiveScrollEnabled];
     [self updatePeekButtonAppearance];
 }
 
-#pragma mark - Zooming (CATiledLayer Vector 1.0x - 8.0x)
+#pragma mark - Double-Tap Zoom & Gesture Delegation
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch {
     UIView *v = touch.view;
@@ -1015,88 +1262,89 @@ static CGFloat k93_pdfReaderOnePx(void) {
         if (self.cropOverlayView != nil || self.linkPopoverBackdrop != nil || [self isSettingsCardPresented]) {
             return NO;
         }
-        CGPoint pt = [gestureRecognizer locationInView:self.pageContainerView];
-        return ([self pdfLinkAtPointInPageContainer:pt] != nil);
+        K93PDFPageSlotView *active = [self activeSlotView];
+        if (!active) return NO;
+        CGPoint pt = [gestureRecognizer locationInView:active.pageContainerView];
+        return ([self pdfLinkAtPointInActiveContainer:pt] != nil);
     }
     return YES;
 }
 
 - (void)handleDoubleTap:(UITapGestureRecognizer *)gr {
     if ([self isSettingsCardPresented] || self.cropOverlayView != nil) return;
+    K93PDFPageSlotView *active = [self activeSlotView];
+    if (!active) return;
+
     [self dismissLinkPopover];
     [self.pdfDoc cancelPendingPreheat];
     self.isFullPagePeeking = NO;
 
-    if (self.scrollView.zoomScale > 1.05) {
-        [self.scrollView setZoomScale:1.0 animated:YES];
+    UIScrollView *sv = active.zoomScrollView;
+    if (sv.zoomScale > 1.05) {
+        [sv setZoomScale:1.0 animated:YES];
     } else {
-        CGPoint pt = [gr locationInView:self.pageContainerView];
+        CGPoint pt = [gr locationInView:active.pageContainerView];
         CGFloat zoomScale = 2.5;
-        CGSize viewSize = self.scrollView.bounds.size;
-        CGSize targetSize = CGSizeMake(viewSize.width / zoomScale,
-                                       viewSize.height / zoomScale);
-        CGSize pageSize = self.pageContainerView.bounds.size;
+        CGSize viewSize = sv.bounds.size;
+        CGSize targetSize = CGSizeMake(viewSize.width / zoomScale, viewSize.height / zoomScale);
+        CGSize pageSize = active.pageContainerView.bounds.size;
         CGFloat clampedX = MAX(0.0, MIN(pt.x, pageSize.width));
         CGFloat clampedY = MAX(0.0, MIN(pt.y, pageSize.height));
         CGFloat originX = clampedX - targetSize.width * 0.5;
         CGFloat originY = clampedY - targetSize.height * 0.5;
-        if (pageSize.width > targetSize.width) {
-            originX = MAX(0.0, MIN(originX, pageSize.width - targetSize.width));
-        } else {
-            originX = (pageSize.width - targetSize.width) * 0.5;
-        }
-        if (pageSize.height > targetSize.height) {
-            originY = MAX(0.0, MIN(originY, pageSize.height - targetSize.height));
-        } else {
-            originY = (pageSize.height - targetSize.height) * 0.5;
-        }
-        CGRect rect = CGRectMake(originX, originY, targetSize.width, targetSize.height);
-        [self.scrollView zoomToRect:rect animated:YES];
+        originX = (pageSize.width > targetSize.width)
+            ? MAX(0.0, MIN(originX, pageSize.width - targetSize.width))
+            : (pageSize.width - targetSize.width) * 0.5;
+        originY = (pageSize.height > targetSize.height)
+            ? MAX(0.0, MIN(originY, pageSize.height - targetSize.height))
+            : (pageSize.height - targetSize.height) * 0.5;
+        [sv zoomToRect:CGRectMake(originX, originY, targetSize.width, targetSize.height) animated:YES];
     }
 }
 
-- (UIView *)viewForZoomingInScrollView:(UIScrollView *)scrollView {
-    (void)scrollView;
-    return self.pageContainerView;
-}
+#pragma mark - Settings Application Helper
 
-- (void)scrollViewWillBeginZooming:(UIScrollView *)scrollView withView:(UIView *)view {
-    (void)scrollView;
-    (void)view;
-    self.isFullPagePeeking = NO;
-    [self.pdfDoc cancelPendingPreheat];
-}
-
-- (void)scrollViewDidZoom:(UIScrollView *)scrollView {
-    (void)scrollView;
-    [self centerPageContainerView];
-}
-
-- (void)scrollViewDidEndZooming:(UIScrollView *)scrollView withView:(UIView *)view atScale:(CGFloat)scale {
-    (void)scrollView;
-    (void)view;
-    [self centerPageContainerView];
-    [self updatePeekButtonAppearance];
-    if (scale <= 1.05 &&
-        self.lastViewportSize.width >= 10.0 && self.lastViewportSize.height >= 10.0) {
-        [self.pdfDoc preheatNeighborsForPage:self.currentPage
-                                viewportSize:self.lastViewportSize
-                                    cropMode:self.settings.pdfCropMode
-                                 oddNormCrop:self.settings.oddCropRect
-                                evenNormCrop:self.settings.evenCropRect
-                               enhanceConfig:K93ScanEnhanceConfigFromSettings(self.settings)];
+- (void)applyUpdatedSettings:(K93BookSettings *)updated {
+    BOOL cropOrLayoutChanged = (self.settings.pdfCropMode != updated.pdfCropMode ||
+                                ![(self.settings.oddCrop ?: @"") isEqualToString:(updated.oddCrop ?: @"")] ||
+                                ![(self.settings.evenCrop ?: @"") isEqualToString:(updated.evenCrop ?: @"")] ||
+                                self.settings.articleFlow != updated.articleFlow ||
+                                self.settings.readingDirection != updated.readingDirection ||
+                                self.settings.showFooter != updated.showFooter);
+    BOOL themeChanged = (self.settings.themeMode != updated.themeMode);
+    BOOL scanChanged = !K93ScanEnhanceConfigEqual(K93ScanEnhanceConfigFromSettings(self.settings),
+                                                  K93ScanEnhanceConfigFromSettings(updated));
+    self.settings = updated;
+    self.chrome.footerVisible = updated.showFooter;
+    self.chrome.rightToLeft = (updated.readingDirection == K93ReadingDirectionRTL);
+    self.pageStage.rightToLeft = (updated.readingDirection == K93ReadingDirectionRTL);
+    [[K93Database sharedDatabase] saveSettings:updated];
+    if (themeChanged) {
+        [K93Theme setSavedGlobalThemeMode:updated.themeMode];
     }
+    if (cropOrLayoutChanged || themeChanged || scanChanged) {
+        [self.pdfDoc invalidatePreheatCache];
+    }
+    if (cropOrLayoutChanged) {
+        self.articleFlowStep = 0;
+    }
+    [self applyTheme];
+    [self.view setNeedsLayout];
+    self.forceResetZoomOnNextBind = cropOrLayoutChanged;
+    [self.pageStage rebindResidentPages];
+    self.forceResetZoomOnNextBind = NO;
+    [self afterCurrentPageChangedAnimatedFlow:NO];
 }
 
 #pragma mark - K93ReaderChromeDelegate
 
 - (BOOL)readerChromeShouldHandleGestures:(K93ReaderChrome *)chrome {
     (void)chrome;
-    /* Disable horizontal swipe page turns when zoomed > 1.05x, Zoom Lock enabled, or overlay open */
     if ([self isSettingsCardPresented] || self.cropOverlayView != nil || self.linkPopoverBackdrop != nil) {
         return NO;
     }
-    if (self.settings.zoomLock || self.scrollView.zoomScale > 1.05) {
+    K93PDFPageSlotView *active = [self activeSlotView];
+    if (self.settings.zoomLock || (active && active.zoomScrollView.zoomScale > 1.05)) {
         return NO;
     }
     return YES;
@@ -1117,7 +1365,9 @@ static CGFloat k93_pdfReaderOnePx(void) {
         [self.pdfDoc cancelPendingPreheat];
         self.currentPage -= 1;
         self.articleFlowStep = (self.settings.articleFlow != K93ArticleFlowModeOff) ? -1 : 0;
-        [self renderCurrentPageResetZoom:YES];
+        BOOL anim = (self.pageStage.turnMode == K93PageTurnModeSlide);
+        [self.pageStage goToPageIndex:self.currentPage animated:anim];
+        [self afterCurrentPageChangedAnimatedFlow:NO];
     } else {
         [self.chrome showToastMessage:@"First page"];
     }
@@ -1138,7 +1388,9 @@ static CGFloat k93_pdfReaderOnePx(void) {
         [self.pdfDoc cancelPendingPreheat];
         self.currentPage += 1;
         self.articleFlowStep = 0;
-        [self renderCurrentPageResetZoom:YES];
+        BOOL anim = (self.pageStage.turnMode == K93PageTurnModeSlide);
+        [self.pageStage goToPageIndex:self.currentPage animated:anim];
+        [self afterCurrentPageChangedAnimatedFlow:NO];
     } else {
         [self.chrome showToastMessage:@"Last page"];
     }
@@ -1146,7 +1398,7 @@ static CGFloat k93_pdfReaderOnePx(void) {
 
 - (void)readerChrome:(K93ReaderChrome *)chrome didScrubToPageIndex:(NSInteger)pageIndex {
     (void)chrome;
-    [self goToPage:pageIndex recordBackStack:NO];
+    [self goToPage:pageIndex recordBackStack:NO animated:NO];
 }
 
 - (nullable NSString *)readerChrome:(K93ReaderChrome *)chrome previewSubtitleForPageIndex:(NSInteger)pageIndex {
@@ -1158,24 +1410,23 @@ static CGFloat k93_pdfReaderOnePx(void) {
 - (void)readerChromeDidRequestGoToPage:(K93ReaderChrome *)chrome {
     (void)chrome;
     if (!self.pdfDoc || self.pdfDoc.pageCount <= 0) return;
+    K93Theme *theme = [K93Theme themeForMode:self.settings.themeMode];
     __weak typeof(self) weakSelf = self;
-    UIAlertController *alert = [K93ReaderChrome goToPageAlertWithCurrentPage:self.currentPage
-                                                                  totalPages:self.pdfDoc.pageCount
-                                                                   onConfirm:^(NSInteger pageIndex) {
-        [weakSelf goToPage:pageIndex recordBackStack:YES];
+    [K93ReaderChrome presentGoToPagePromptFrom:self
+                                   currentPage:self.currentPage
+                                    totalPages:self.pdfDoc.pageCount
+                                         theme:theme
+                                     onConfirm:^(NSInteger pageIndex) {
+        [weakSelf goToPage:pageIndex recordBackStack:YES animated:NO];
     }];
-    [self presentViewController:alert animated:YES completion:nil];
 }
 
 - (void)readerChrome:(K93ReaderChrome *)chrome didSelectThemeMode:(K93ThemeMode)themeMode {
     (void)chrome;
     if (self.settings.themeMode == themeMode) return;
-    self.settings.themeMode = themeMode;
-    [[K93Database sharedDatabase] saveSettings:self.settings];
-    [K93Theme setSavedGlobalThemeMode:themeMode];
-    [self.pdfDoc cancelPendingPreheat];
-    [self applyTheme];
-    [self renderCurrentPageResetZoom:NO];
+    K93BookSettings *updated = [self.settings copy];
+    updated.themeMode = themeMode;
+    [self applyUpdatedSettings:updated];
 }
 
 - (void)readerChromeDidTapSearch:(K93ReaderChrome *)chrome {
@@ -1232,10 +1483,10 @@ static CGFloat k93_pdfReaderOnePx(void) {
     tocVC.initialSegmentIndex = 0;
     __weak typeof(self) weakSelf = self;
     tocVC.onSelectTOCItem = ^(K93TOCItem *item) {
-        if (item.pageIndex >= 0) [weakSelf goToPage:item.pageIndex recordBackStack:YES];
+        if (item.pageIndex >= 0) [weakSelf goToPage:item.pageIndex recordBackStack:YES animated:NO];
     };
     tocVC.onSelectBookmark = ^(K93Bookmark *bm) {
-        [weakSelf goToPage:bm.pageIndex recordBackStack:YES];
+        [weakSelf goToPage:bm.pageIndex recordBackStack:YES animated:NO];
     };
     tocVC.onDeleteBookmark = ^(K93Bookmark *bm) {
         [[K93Database sharedDatabase] deleteBookmarkWithId:bm.bookmarkId];
@@ -1244,6 +1495,113 @@ static CGFloat k93_pdfReaderOnePx(void) {
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:tocVC];
     nav.modalPresentationStyle = UIModalPresentationFormSheet;
     [self presentViewController:nav animated:YES completion:nil];
+}
+
+- (void)readerChromeDidTapLineGuide:(K93ReaderChrome *)chrome {
+    (void)chrome;
+    K93Theme *theme = [K93Theme themeForMode:self.settings.themeMode];
+    __weak typeof(self) weakSelf = self;
+    [K93LineGuideOverlayView presentLevelMenuFrom:self
+                                     currentLevel:self.lineGuideOverlay.level
+                                       sourceView:self.view
+                                       sourceRect:[self.chrome moreButtonRectInHostView]
+                                            theme:theme
+                                         onSelect:^(K93LineGuideLevel level) {
+        [K93LineGuideOverlayView setSavedLineGuideLevel:level];
+        weakSelf.lineGuideOverlay.level = level;
+        weakSelf.chrome.lineGuideLevel = level;
+    }];
+}
+
+- (void)readerChromeDidTapBookDetails:(K93ReaderChrome *)chrome {
+    (void)chrome;
+    K93Book *fresh = [[K93Database sharedDatabase] bookForId:self.book.bookId] ?: self.book;
+    K93BookDetailsViewController *vc = [[K93BookDetailsViewController alloc] initWithBook:fresh
+                                                                               coverImage:nil
+                                                                                    theme:[K93Theme themeForMode:self.settings.themeMode]];
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+    nav.modalPresentationStyle = UIModalPresentationFormSheet;
+    [self presentViewController:nav animated:YES completion:nil];
+}
+
+- (void)readerChromeDidTapAudio:(K93ReaderChrome *)chrome {
+    (void)chrome;
+    K93Book *audioBook = [self pairedAudiobookForCurrentBook];
+    if (!audioBook) return;
+    [[K93MemoryCoordinator sharedCoordinator] notifyDidPresentLightweightModal];
+    UINavigationController *nav = [K93AudioPlayerViewController modalSheetNavigationControllerForBook:audioBook];
+    [self presentViewController:nav animated:YES completion:nil];
+}
+
+- (void)readerChromeDidTapManualCrop:(K93ReaderChrome *)chrome {
+    (void)chrome;
+    [self presentManualCropOverlay];
+}
+
+- (void)readerChromeDidTapArticleFlow:(K93ReaderChrome *)chrome {
+    (void)chrome;
+    K93Theme *theme = [K93Theme themeForMode:self.settings.themeMode];
+    K93ArticleFlowMode cur = self.settings.articleFlow;
+    __weak typeof(self) weakSelf = self;
+    NSArray<K93MenuAction *> *actions = @[
+        [K93MenuAction actionWithTitle:@"Off (Full Page)" subtitle:nil style:K93MenuActionStyleDefault checked:(cur == K93ArticleFlowModeOff) handler:^{
+            K93BookSettings *u = [weakSelf.settings copy];
+            u.articleFlow = K93ArticleFlowModeOff;
+            [weakSelf applyUpdatedSettings:u];
+        }],
+        [K93MenuAction actionWithTitle:@"2-Column Flow" subtitle:@"Step column by column" style:K93MenuActionStyleDefault checked:(cur == K93ArticleFlowModeTwoColumn) handler:^{
+            K93BookSettings *u = [weakSelf.settings copy];
+            u.articleFlow = K93ArticleFlowModeTwoColumn;
+            [weakSelf applyUpdatedSettings:u];
+        }],
+        [K93MenuAction actionWithTitle:@"Quadrant Flow" subtitle:@"4-quadrant zoomed reading" style:K93MenuActionStyleDefault checked:(cur == K93ArticleFlowModeQuadrant) handler:^{
+            K93BookSettings *u = [weakSelf.settings copy];
+            u.articleFlow = K93ArticleFlowModeQuadrant;
+            [weakSelf applyUpdatedSettings:u];
+        }],
+        [K93MenuAction cancelActionWithTitle:@"Cancel" handler:nil]
+    ];
+    [K93ThemedMenuController presentMenuFrom:self
+                                       title:@"Article Flow"
+                                     message:@"Guided zoom sequence for multi-column PDFs."
+                                     actions:actions
+                                  sourceView:self.view
+                                  sourceRect:[self.chrome moreButtonRectInHostView]
+                                       theme:theme];
+}
+
+- (void)readerChromeDidTapScanEnhance:(K93ReaderChrome *)chrome {
+    (void)chrome;
+    K93CustomizeSheetViewController *sheet = [[K93CustomizeSheetViewController alloc] initWithSettings:self.settings
+                                                                                                  mode:K93SettingsPanelModePDF];
+    sheet.scrollToDocumentToolsOnAppear = YES;
+    sheet.pageTurnMode = self.pageStage.turnMode;
+    sheet.showProgressBar = self.chrome.showProgressBar;
+    sheet.tapProfile = self.chrome.tapProfile;
+    sheet.rightEdgeGesture = self.chrome.rightEdgeGesture;
+    __weak typeof(self) weakSelf = self;
+    sheet.onRequestManualCrop = ^{
+        [weakSelf presentManualCropOverlay];
+    };
+    sheet.onResetStudySettings = ^{
+        __strong typeof(weakSelf) s = weakSelf;
+        if (!s) return;
+        [[K93Database sharedDatabase] updateScanContrast:1.0
+                                               whiteClip:255
+                                             inkBoldness:K93InkBoldnessOff
+                                               forBookId:s.book.bookId];
+        [K93ScanEnhancer releaseScratchBuffers];
+    };
+    sheet.onPageTurnModeChanged = ^(K93PageTurnMode mode) {
+        [K93PageStageController setSavedPageTurnMode:mode];
+        weakSelf.pageStage.turnMode = mode;
+        weakSelf.chrome.horizontalSwipesEnabled = (mode == K93PageTurnModeInstant);
+        [weakSelf syncInteractiveScrollEnabled];
+    };
+    sheet.onSettingsChanged = ^(K93BookSettings *updated) {
+        [weakSelf applyUpdatedSettings:updated];
+    };
+    [sheet presentFromViewController:self];
 }
 
 - (void)readerChromeDidTapSettings:(K93ReaderChrome *)chrome {
@@ -1256,11 +1614,37 @@ static CGFloat k93_pdfReaderOnePx(void) {
     K93SettingsPanel *panel = [[K93SettingsPanel alloc] initWithSettings:self.settings
                                                                     mode:K93SettingsPanelModePDF];
     panel.showProgressBar = self.chrome.showProgressBar;
+    panel.pageTurnMode = self.pageStage.turnMode;
+    panel.lineGuideLevel = self.lineGuideOverlay.level;
+    panel.tapProfile = self.chrome.tapProfile;
+    panel.rightEdgeGesture = self.chrome.rightEdgeGesture;
+
     __weak typeof(self) weakSelf = self;
     panel.onProgressBarChanged = ^(BOOL showProgressBar) {
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongSelf) return;
-        strongSelf.chrome.showProgressBar = showProgressBar;
+        weakSelf.chrome.showProgressBar = showProgressBar;
+    };
+    panel.onPageTurnModeChanged = ^(K93PageTurnMode mode) {
+        __strong typeof(weakSelf) s = weakSelf;
+        if (!s) return;
+        [K93PageStageController setSavedPageTurnMode:mode];
+        s.pageStage.turnMode = mode;
+        s.chrome.horizontalSwipesEnabled = (mode == K93PageTurnModeInstant);
+        [s syncInteractiveScrollEnabled];
+    };
+    panel.onLineGuideLevelChanged = ^(K93LineGuideLevel level) {
+        __strong typeof(weakSelf) s = weakSelf;
+        if (!s) return;
+        [K93LineGuideOverlayView setSavedLineGuideLevel:level];
+        s.lineGuideOverlay.level = level;
+        s.chrome.lineGuideLevel = level;
+    };
+    panel.onTapProfileChanged = ^(K93TapProfile profile) {
+        [K93ReaderChrome setSavedTapProfile:profile];
+        weakSelf.chrome.tapProfile = profile;
+    };
+    panel.onRightEdgeGestureChanged = ^(K93RightEdgeGesture mode) {
+        [K93ReaderChrome setSavedRightEdgeGesture:mode];
+        weakSelf.chrome.rightEdgeGesture = mode;
     };
     panel.onRequestManualCrop = ^{
         [weakSelf presentManualCropOverlay];
@@ -1275,32 +1659,7 @@ static CGFloat k93_pdfReaderOnePx(void) {
         [K93ScanEnhancer releaseScratchBuffers];
     };
     panel.onSettingsChanged = ^(K93BookSettings *updated) {
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongSelf) return;
-        BOOL cropOrLayoutChanged = (strongSelf.settings.pdfCropMode != updated.pdfCropMode ||
-                                    ![(strongSelf.settings.oddCrop ?: @"") isEqualToString:(updated.oddCrop ?: @"")] ||
-                                    ![(strongSelf.settings.evenCrop ?: @"") isEqualToString:(updated.evenCrop ?: @"")] ||
-                                    strongSelf.settings.articleFlow != updated.articleFlow ||
-                                    strongSelf.settings.readingDirection != updated.readingDirection ||
-                                    strongSelf.settings.showFooter != updated.showFooter);
-        BOOL themeChanged = (strongSelf.settings.themeMode != updated.themeMode);
-        BOOL scanChanged = !K93ScanEnhanceConfigEqual(K93ScanEnhanceConfigFromSettings(strongSelf.settings),
-                                                      K93ScanEnhanceConfigFromSettings(updated));
-        strongSelf.settings = updated;
-        strongSelf.chrome.footerVisible = updated.showFooter;
-        [[K93Database sharedDatabase] saveSettings:updated];
-        if (themeChanged) {
-            [K93Theme setSavedGlobalThemeMode:updated.themeMode];
-        }
-        if (cropOrLayoutChanged || themeChanged || scanChanged) {
-            [strongSelf.pdfDoc invalidatePreheatCache];
-        }
-        if (cropOrLayoutChanged) {
-            strongSelf.articleFlowStep = 0;
-        }
-        [strongSelf applyTheme];
-        [strongSelf.view setNeedsLayout];
-        [strongSelf renderCurrentPageResetZoom:cropOrLayoutChanged];
+        [weakSelf applyUpdatedSettings:updated];
     };
     self.activeSettingsPanel = panel;
     [panel presentAsFloatingCardFromViewController:self
@@ -1315,47 +1674,45 @@ static CGFloat k93_pdfReaderOnePx(void) {
         return;
     }
 
-    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"KOReader Sync"
-                                                                   message:sync.serverURL
-                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+    K93Theme *theme = [K93Theme themeForMode:self.settings.themeMode];
     __weak typeof(self) weakSelf = self;
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Push Progress" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        (void)a;
-        __strong typeof(weakSelf) s = weakSelf;
-        if (!s || !s.pdfDoc || s.pdfDoc.pageCount <= 0) return;
-        double pct = (double)(s.currentPage + 1) / (double)s.pdfDoc.pageCount;
-        NSString *progStr = [NSString stringWithFormat:@"%ld", (long)(s.currentPage + 1)];
-        [sync pushProgressForFileAtPath:s.book.filePath
-                         progressString:progStr
-                             percentage:pct
-                             completion:^(BOOL ok, NSError * _Nullable err) {
-            [s.chrome showToastMessage:(ok ? @"Sync pushed" : (err.localizedDescription ?: @"Sync failed"))];
-        }];
-    }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Pull Progress" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        (void)a;
-        __strong typeof(weakSelf) s = weakSelf;
-        if (!s || !s.pdfDoc || s.pdfDoc.pageCount <= 0) return;
-        [sync pullProgressForFileAtPath:s.book.filePath completion:^(K93KoSyncProgress * _Nullable remote, NSError * _Nullable err) {
-            if (err || !remote) {
-                [s.chrome showToastMessage:(err.localizedDescription ?: @"No remote progress")];
-                return;
-            }
-            NSInteger target = (NSInteger)llround(remote.percentage * (double)(s.pdfDoc.pageCount - 1));
-            [s goToPage:target recordBackStack:YES];
-            [s.chrome showToastMessage:[NSString stringWithFormat:@"Pulled %.0f%% (%@)",
-                                        remote.percentage * 100.0, remote.deviceName]];
-        }];
-    }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-    if (self.chrome.syncButton) {
-        sheet.popoverPresentationController.sourceView = self.chrome.syncButton;
-        sheet.popoverPresentationController.sourceRect = self.chrome.syncButton.bounds;
-    } else {
-        sheet.popoverPresentationController.sourceView = self.chrome.topBar;
-        sheet.popoverPresentationController.sourceRect = CGRectMake(CGRectGetWidth(self.view.bounds) - 60.0, 44.0, 44.0, 20.0);
-    }
-    [self presentViewController:sheet animated:YES completion:nil];
+    NSArray<K93MenuAction *> *actions = @[
+        [K93MenuAction actionWithTitle:@"Push Progress" style:K93MenuActionStyleDefault handler:^{
+            __strong typeof(weakSelf) s = weakSelf;
+            if (!s || !s.pdfDoc || s.pdfDoc.pageCount <= 0) return;
+            double pct = (double)(s.currentPage + 1) / (double)s.pdfDoc.pageCount;
+            NSString *progStr = [NSString stringWithFormat:@"%ld", (long)(s.currentPage + 1)];
+            [sync pushProgressForFileAtPath:s.book.filePath
+                             progressString:progStr
+                                 percentage:pct
+                                 completion:^(BOOL ok, NSError * _Nullable err) {
+                [s.chrome showToastMessage:(ok ? @"Sync pushed" : (err.localizedDescription ?: @"Sync failed"))];
+            }];
+        }],
+        [K93MenuAction actionWithTitle:@"Pull Progress" style:K93MenuActionStyleDefault handler:^{
+            __strong typeof(weakSelf) s = weakSelf;
+            if (!s || !s.pdfDoc || s.pdfDoc.pageCount <= 0) return;
+            [sync pullProgressForFileAtPath:s.book.filePath completion:^(K93KoSyncProgress * _Nullable remote, NSError * _Nullable err) {
+                if (err || !remote) {
+                    [s.chrome showToastMessage:(err.localizedDescription ?: @"No remote progress")];
+                    return;
+                }
+                NSInteger target = (NSInteger)llround(remote.percentage * (double)(s.pdfDoc.pageCount - 1));
+                [s goToPage:target recordBackStack:YES animated:NO];
+                [s.chrome showToastMessage:[NSString stringWithFormat:@"Pulled %.0f%% (%@)",
+                                            remote.percentage * 100.0, remote.deviceName]];
+            }];
+        }],
+        [K93MenuAction cancelActionWithTitle:@"Cancel" handler:nil]
+    ];
+
+    [K93ThemedMenuController presentMenuFrom:self
+                                       title:@"KOReader Sync"
+                                     message:sync.serverURL
+                                     actions:actions
+                                  sourceView:self.view
+                                  sourceRect:[self.chrome moreButtonRectInHostView]
+                                       theme:theme];
 }
 
 - (void)readerChromeDidTapDictionary:(K93ReaderChrome *)chrome {

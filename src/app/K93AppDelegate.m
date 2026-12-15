@@ -1,5 +1,5 @@
 #import "K93AppDelegate.h"
-#import "K93LibraryViewController.h"
+#import "K93RootShellViewController.h"
 #import "K93LibraryManager.h"
 #import "K93ModuleRegistry.h"
 #import "K93MemoryCoordinator.h"
@@ -10,7 +10,7 @@
 
 @interface K93AppDelegate ()
 @property (nonatomic, strong) UINavigationController *navController;
-@property (nonatomic, strong) K93LibraryViewController *libraryVC;
+@property (nonatomic, strong) K93RootShellViewController *rootShellVC;
 @end
 
 @implementation K93AppDelegate
@@ -41,8 +41,9 @@
     self.window.backgroundColor = theme.libraryBackgroundColor;
     self.window.tintColor = theme.accentColor;
 
-    self.libraryVC = [[K93LibraryViewController alloc] init];
-    self.navController = [[UINavigationController alloc] initWithRootViewController:self.libraryVC];
+    self.rootShellVC = [[K93RootShellViewController alloc] init];
+    self.navController = [[UINavigationController alloc] initWithRootViewController:self.rootShellVC];
+    self.navController.navigationBarHidden = YES;
     self.window.rootViewController = self.navController;
     [self.window makeKeyAndVisible];
     return YES;
@@ -76,7 +77,7 @@
                                                                       error:&err];
     if (imported) {
         [self.navController popToRootViewControllerAnimated:NO];
-        [self.libraryVC reloadLibraryFromDisk];
+        [self.rootShellVC handleExternalBookImport];
         return YES;
     }
     return NO;

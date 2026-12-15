@@ -10,6 +10,7 @@
 #import "K93CBZReaderViewController.h"
 #import "K93MemoryCoordinator.h"
 #import "K93ModalDismissHelper.h"
+#import "K93OverlayViewController.h"
 #import "K93Theme.h"
 
 #import <AVFoundation/AVFoundation.h>
@@ -575,7 +576,7 @@ static UIImage *K93DownsampleAudioArtwork(NSData *data, CGFloat maxPixelSize) {
     }
     NSString *tsStr = K93FormatDurationSeconds(safeTs);
     NSString *excerpt = chapTitle.length > 0
-        ? [NSString stringWithFormat:@"%@   %@", tsStr, chapTitle]
+        ? [NSString stringWithFormat:@"%@ | %@", tsStr, chapTitle]
         : tsStr;
     [[K93Database sharedDatabase] upsertRollingSleepBookmarkForBookId:self.book.bookId
                                                      timestampSeconds:safeTs
@@ -1372,6 +1373,14 @@ static UIImage *K93DownsampleAudioArtwork(NSData *data, CGFloat maxPixelSize) {
     UINavigationController *hostNav = [presenter isKindOfClass:[UINavigationController class]]
         ? (UINavigationController *)presenter
         : presenter.navigationController;
+    if (!hostNav && presenter) {
+        for (UIViewController *child in presenter.childViewControllers) {
+            if ([child isKindOfClass:[UINavigationController class]]) {
+                hostNav = (UINavigationController *)child;
+                break;
+            }
+        }
+    }
 
     void (^openReaderBlock)(void) = ^{
         if (!hostNav || !freshBook) return;
@@ -1886,7 +1895,7 @@ static UIImage *K93DownsampleAudioArtwork(NSData *data, CGFloat maxPixelSize) {
     NSString *tsStr = K93FormatDurationSeconds(clamped);
     self.elapsedLabel.text = tsStr;
     self.remainingLabel.text = [NSString stringWithFormat:@"-%@", K93FormatDurationSeconds(rem)];
-    self.progressMetaLabel.text = [NSString stringWithFormat:@"%.0f%%   %@",
+    self.progressMetaLabel.text = [NSString stringWithFormat:@"%.0f%% | %@",
                                    pct * 100.0, K93FormatDurationSeconds(dur)];
 
     /* One-tap timestamped audio note button dynamically displays "+ MM:SS" */
@@ -1949,73 +1958,109 @@ static UIImage *K93DownsampleAudioArtwork(NSData *data, CGFloat maxPixelSize) {
 }
 
 - (void)speedButtonTapped:(UIButton *)sender {
-    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"Playback Speed"
-                                                                   message:@"Saved per audiobook (TimeDomain voice pitch)"
-                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+    K93Theme *theme = [K93Theme currentGlobalTheme];
     NSArray<NSNumber *> *rates = @[@0.75f, @1.0f, @1.25f, @1.5f, @1.75f, @2.0f];
     float current = self.session.playbackRate;
+    NSMutableArray<K93MenuAction *> *actions = [NSMutableArray array];
+    __weak typeof(self) weakSelf = self;
     for (NSNumber *r in rates) {
         float val = r.floatValue;
-        NSString *label = [NSString stringWithFormat:@"%.2gx%@",
-                           val, (fabsf(val - current) < 0.01f) ? @" (Current)" : @""];
-        [sheet addAction:[UIAlertAction actionWithTitle:label
-                                                  style:UIAlertActionStyleDefault
-                                                handler:^(UIAlertAction *action) {
-            (void)action;
-            [self.session setPlaybackRate:val persist:YES];
+        NSString *label = [NSString stringWithFormat:@"%.2gx", val];
+        BOOL isCur = (fabsf(val - current) < 0.01f);
+        [actions addObject:[K93MenuAction actionWithTitle:label
+                                                 subtitle:nil
+                                                    style:K93MenuActionStyleDefault
+                                                  checked:isCur
+                                                  handler:^{
+            [weakSelf.session setPlaybackRate:val persist:YES];
         }]];
     }
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-    sheet.popoverPresentationController.sourceView = sender;
-    sheet.popoverPresentationController.sourceRect = sender.bounds;
-    sheet.popoverPresentationController.backgroundColor = [K93Theme currentGlobalTheme].elevatedColor;
-    [self presentViewController:sheet animated:YES completion:nil];
+    [actions addObject:[K93MenuAction cancelActionWithTitle:@"Cancel" handler:nil]];
+    [K93ThemedMenuController presentMenuFrom:self
+                                       title:@"Playback Speed"
+                                     message:@"Saved per audiobook (TimeDomain voice pitch)"
+                                     actions:actions
+                                  sourceView:sender
+                                  sourceRect:sender.bounds
+                                       theme:theme];
 }
 
 - (void)sleepButtonTapped:(UIButton *)sender {
-    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"Sleep Timer"
-                                                                   message:@"Saves a Sleep timer start bookmark and fades out over the final 15 seconds."
-                                                            preferredStyle:UIAlertControllerStyleActionSheet];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Off" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        (void)a;
-        [self.session setSleepMode:K93AudioSleepTimerOff];
+    K93Theme *theme = [K93Theme currentGlobalTheme];
+    K93AudioSleepTimerMode curMode = self.session.sleepTimerMode;
+    NSMutableArray<K93MenuAction *> *actions = [NSMutableArray array];
+    __weak typeof(self) weakSelf = self;
+
+    [actions addObject:[K93MenuAction actionWithTitle:@"Off"
+                                             subtitle:nil
+                                                style:K93MenuActionStyleDefault
+                                              checked:(curMode == K93AudioSleepTimerOff)
+                                              handler:^{
+        [weakSelf.session setSleepMode:K93AudioSleepTimerOff];
     }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"10 minutes" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        (void)a;
-        [self.session setSleepMode:K93AudioSleepTimer10Min];
+    [actions addObject:[K93MenuAction actionWithTitle:@"10 minutes"
+                                             subtitle:nil
+                                                style:K93MenuActionStyleDefault
+                                              checked:(curMode == K93AudioSleepTimer10Min)
+                                              handler:^{
+        [weakSelf.session setSleepMode:K93AudioSleepTimer10Min];
     }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"15 minutes" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        (void)a;
-        [self.session setSleepMode:K93AudioSleepTimer15Min];
+    [actions addObject:[K93MenuAction actionWithTitle:@"15 minutes"
+                                             subtitle:nil
+                                                style:K93MenuActionStyleDefault
+                                              checked:(curMode == K93AudioSleepTimer15Min)
+                                              handler:^{
+        [weakSelf.session setSleepMode:K93AudioSleepTimer15Min];
     }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"30 minutes" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        (void)a;
-        [self.session setSleepMode:K93AudioSleepTimer30Min];
+    [actions addObject:[K93MenuAction actionWithTitle:@"30 minutes"
+                                             subtitle:nil
+                                                style:K93MenuActionStyleDefault
+                                              checked:(curMode == K93AudioSleepTimer30Min)
+                                              handler:^{
+        [weakSelf.session setSleepMode:K93AudioSleepTimer30Min];
     }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"45 minutes" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        (void)a;
-        [self.session setSleepMode:K93AudioSleepTimer45Min];
+    [actions addObject:[K93MenuAction actionWithTitle:@"45 minutes"
+                                             subtitle:nil
+                                                style:K93MenuActionStyleDefault
+                                              checked:(curMode == K93AudioSleepTimer45Min)
+                                              handler:^{
+        [weakSelf.session setSleepMode:K93AudioSleepTimer45Min];
     }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"60 minutes" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        (void)a;
-        [self.session setSleepMode:K93AudioSleepTimer60Min];
+    [actions addObject:[K93MenuAction actionWithTitle:@"60 minutes"
+                                             subtitle:nil
+                                                style:K93MenuActionStyleDefault
+                                              checked:(curMode == K93AudioSleepTimer60Min)
+                                              handler:^{
+        [weakSelf.session setSleepMode:K93AudioSleepTimer60Min];
     }]];
     if (self.session.document.chapters.count > 0 || self.session.durationSeconds > 1.0) {
         NSString *eocTitle = (self.session.document.chapters.count > 0) ? @"End of chapter" : @"End of track";
-        [sheet addAction:[UIAlertAction actionWithTitle:eocTitle style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-            (void)a;
-            [self.session setSleepMode:K93AudioSleepTimerEndOfChapter];
+        [actions addObject:[K93MenuAction actionWithTitle:eocTitle
+                                                 subtitle:nil
+                                                    style:K93MenuActionStyleDefault
+                                                  checked:(curMode == K93AudioSleepTimerEndOfChapter)
+                                                  handler:^{
+            [weakSelf.session setSleepMode:K93AudioSleepTimerEndOfChapter];
         }]];
     }
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Custom..." style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        (void)a;
-        [self promptCustomSleepMinutes];
+    [actions addObject:[K93MenuAction actionWithTitle:@"Custom..."
+                                             subtitle:(curMode == K93AudioSleepTimerCustom && self.session.customSleepMinutes > 0)
+                                                 ? [NSString stringWithFormat:@"%ld minutes", (long)self.session.customSleepMinutes]
+                                                 : nil
+                                                style:K93MenuActionStyleDefault
+                                              checked:(curMode == K93AudioSleepTimerCustom)
+                                              handler:^{
+        [weakSelf promptCustomSleepMinutes];
     }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-    sheet.popoverPresentationController.sourceView = sender;
-    sheet.popoverPresentationController.sourceRect = sender.bounds;
-    sheet.popoverPresentationController.backgroundColor = [K93Theme currentGlobalTheme].elevatedColor;
-    [self presentViewController:sheet animated:YES completion:nil];
+    [actions addObject:[K93MenuAction cancelActionWithTitle:@"Cancel" handler:nil]];
+
+    [K93ThemedMenuController presentMenuFrom:self
+                                       title:@"Sleep Timer"
+                                     message:@"Saves a Sleep timer start bookmark and fades out over the final 15 seconds."
+                                     actions:actions
+                                  sourceView:sender
+                                  sourceRect:sender.bounds
+                                       theme:theme];
 }
 
 - (void)promptCustomSleepMinutes {
@@ -2026,26 +2071,23 @@ static UIImage *K93DownsampleAudioArtwork(NSData *data, CGFloat maxPixelSize) {
             : 20;
     }
 
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Custom Sleep Timer"
-                                                                   message:@"Enter duration in minutes (1 to 240)."
-                                                            preferredStyle:UIAlertControllerStyleAlert];
-    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-        tf.keyboardType = UIKeyboardTypeNumberPad;
-        tf.placeholder = @"Minutes (1-240)";
-        tf.text = [NSString stringWithFormat:@"%ld", (long)lastCustom];
-        tf.clearButtonMode = UITextFieldViewModeWhileEditing;
-    }];
+    K93Theme *theme = [K93Theme currentGlobalTheme];
     __weak typeof(self) weakSelf = self;
-    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"Start" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        (void)a;
-        NSString *raw = [alert.textFields.firstObject.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    [K93ThemedPromptController presentPromptFrom:self
+                                           title:@"Custom Sleep Timer"
+                                         message:@"Enter duration in minutes (1 to 240)."
+                                     placeholder:@"Minutes (1-240)"
+                                     initialText:[NSString stringWithFormat:@"%ld", (long)lastCustom]
+                                    keyboardType:UIKeyboardTypeNumberPad
+                                    confirmTitle:@"Start"
+                                           theme:theme
+                                        onSubmit:^(NSString *value) {
+        NSString *raw = [value stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
         NSInteger mins = [raw integerValue];
         if (mins < 1) mins = 1;
         if (mins > 240) mins = 240;
         [weakSelf.session setCustomSleepMinutes:mins];
-    }]];
-    [self presentViewController:alert animated:YES completion:nil];
+    }];
 }
 
 - (void)addAudioNoteTapped {
@@ -2057,29 +2099,32 @@ static UIImage *K93DownsampleAudioArtwork(NSData *data, CGFloat maxPixelSize) {
     NSString *tsStr = K93FormatDurationSeconds(capturedTs);
 
     NSString *msg = capturedChapTitle.length > 0
-        ? [NSString stringWithFormat:@"%@   %@", tsStr, capturedChapTitle]
+        ? [NSString stringWithFormat:@"%@ | %@", tsStr, capturedChapTitle]
         : [NSString stringWithFormat:@"Timestamp %@", tsStr];
 
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Add Audio Note"
-                                                                   message:msg
-                                                            preferredStyle:UIAlertControllerStyleAlert];
-    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-        tf.placeholder = @"Type note (leave blank for quick timestamp)...";
-        tf.autocapitalizationType = UITextAutocapitalizationTypeSentences;
-        tf.clearButtonMode = UITextFieldViewModeWhileEditing;
-    }];
+    K93Theme *theme = [K93Theme currentGlobalTheme];
+    K93PromptFieldConfig *cfg = [K93PromptFieldConfig fieldWithPlaceholder:@"Type note (leave blank for quick timestamp)..."
+                                                               initialText:nil
+                                                              keyboardType:UIKeyboardTypeDefault];
+    cfg.autocapitalizationType = UITextAutocapitalizationTypeSentences;
+    cfg.clearButtonMode = UITextFieldViewModeWhileEditing;
+
+    K93ThemedPromptController *prompt = [[K93ThemedPromptController alloc] initWithTitle:@"Add Audio Note"
+                                                                                 message:msg
+                                                                                  fields:@[cfg]
+                                                                            confirmTitle:@"Save"
+                                                                             cancelTitle:@"Cancel"
+                                                                                   theme:theme];
     __weak typeof(self) weakSelf = self;
-    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"Save" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        (void)a;
-        NSString *text = alert.textFields.firstObject.text ?: @"";
+    prompt.onSubmit = ^(NSArray<NSString *> *values) {
+        NSString *text = values.firstObject ?: @"";
         [weakSelf.session addAudioNoteAtSeconds:capturedTs
                                    chapterIndex:capturedChap
                                    chapterTitle:capturedChapTitle
                                            text:text];
         [weakSelf updateNotesButtonTitle];
-    }]];
-    [self presentViewController:alert animated:YES completion:nil];
+    };
+    [prompt presentFromViewController:self];
 }
 
 - (void)openNotesAndBookmarksSheet {
@@ -2229,7 +2274,7 @@ static UIImage *K93DownsampleAudioArtwork(NSData *data, CGFloat maxPixelSize) {
 
     NSString *startStr = K93FormatDurationSeconds(ch.startSeconds);
     NSString *durStr = K93FormatDurationSeconds(ch.durationSeconds);
-    cell.detailTextLabel.text = [NSString stringWithFormat:@"Start %@   Length %@", startStr, durStr];
+    cell.detailTextLabel.text = [NSString stringWithFormat:@"Start %@ | Length %@", startStr, durStr];
     cell.detailTextLabel.font = [UIFont fontWithName:@"Menlo-Regular" size:11.0] ?: [UIFont systemFontOfSize:11.0];
     cell.detailTextLabel.textColor = theme.mutedColor;
     cell.accessoryType = isCurrent ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;

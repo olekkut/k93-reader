@@ -5,12 +5,21 @@
 NS_ASSUME_NONNULL_BEGIN
 
 /*
- * Hardware-accelerated CATiledLayer vector PDF view for iOS 8.4.1 (iPad 2, 512 MB RAM).
- * - +layerClass returns [CATiledLayer class]
+ * Zero-fade CATiledLayer subclass for K93Reader v0.9.0 PDF & DjVu readers.
+ * Returning fadeDuration == 0.0 eliminates the default 250 ms CoreAnimation tile fade-in lag
+ * on iPad 2 (PowerVR SGX543MP2) while keeping 256x256 tile memory capped at <= 5.0 MB visible.
+ */
+@interface K93FastTiledLayer : CATiledLayer
++ (CFTimeInterval)fadeDuration;
+@end
+
+/*
+ * Hardware-accelerated K93FastTiledLayer vector PDF view for iOS 8.4.1 (iPad 2, 512 MB RAM).
+ * - +layerClass returns [K93FastTiledLayer class] (fadeDuration = 0.0)
  * - levelsOfDetail = 4, levelsOfDetailBias = 3 (crisp vector tiles from 1.0x up to 8.0x)
- * - tileSize = 512x512 px, contentsScale = [UIScreen mainScreen].scale
- * - Thread-safe CGPDFDocument/CGPDFPage lifetime & teardown guarding
- * - Preserves Smart Auto-Margin-Crop, Odd/Even Crop, and Day/Sepia/E-Ink/Night themes
+ * - tileSize = 256x256 px (5.0 MB worst-case visible vs 9.0 MB at 512x512), contentsScale = 1.0
+ * - Thread-safe CGPDFDocument/CGPDFPage lifetime & teardown guarding (safe delegate detach only)
+ * - Preserves Smart Auto-Margin-Crop, Odd/Even Crop, and Day/Sepia/E-Ink/Night/WarmNight themes
  */
 @interface K93TiledPDFView : UIView
 

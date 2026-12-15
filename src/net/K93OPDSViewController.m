@@ -4,6 +4,7 @@
 #import "../engines/K93LibraryManager.h"
 #import "../ui/K93Theme.h"
 #import "../ui/K93ModalDismissHelper.h"
+#import "../ui/K93OverlayViewController.h"
 
 static BOOL k93_opds_isValidFeedURL(NSString *urlString) {
     if (urlString.length < 10) return NO;
@@ -60,11 +61,10 @@ static NSString *k93_opds_formatBytes(int64_t bytes) {
         [self.contentView addSubview:_subtitleLabel];
 
         _formatPill = [[UILabel alloc] initWithFrame:CGRectZero];
-        _formatPill.font = [UIFont boldSystemFontOfSize:10.0];
+        _formatPill.font = [UIFont boldSystemFontOfSize:11.0];
         _formatPill.textColor = [UIColor whiteColor];
         _formatPill.textAlignment = NSTextAlignmentCenter;
-        _formatPill.layer.cornerRadius = 5.0;
-        _formatPill.clipsToBounds = YES;
+        _formatPill.opaque = YES;
         [self.contentView addSubview:_formatPill];
     }
     return self;
@@ -167,8 +167,29 @@ static NSString *k93_opds_formatBytes(int64_t bytes) {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 
+- (void)setBottomContentInset:(CGFloat)bottomContentInset {
+    if (fabs(_bottomContentInset - bottomContentInset) < 0.5) return;
+    _bottomContentInset = bottomContentInset;
+    if (self.isViewLoaded) {
+        [self applyEmbeddedInsetsIfNeeded];
+    }
+}
+
+- (void)applyEmbeddedInsetsIfNeeded {
+    if (!self.embeddedInShell) return;
+    UIEdgeInsets inset = UIEdgeInsetsMake(84.0, 0.0, 24.0 + self.bottomContentInset, 0.0);
+    if (fabs(self.tableView.contentInset.top - inset.top) > 0.5 ||
+        fabs(self.tableView.contentInset.bottom - inset.bottom) > 0.5) {
+        self.tableView.contentInset = inset;
+        self.tableView.scrollIndicatorInsets = inset;
+    }
+}
+
 - (void)viewDidLoad {
     [super viewDidLoad];
+    if (self.embeddedInShell) {
+        self.automaticallyAdjustsScrollViewInsets = NO;
+    }
     self.tableView.rowHeight = 64.0;
     self.tableView.tableFooterView = [[UIView alloc] initWithFrame:CGRectZero];
     [self.tableView registerClass:[K93OPDSRowCell class] forCellReuseIdentifier:@"K93OPDSCell"];
@@ -180,17 +201,25 @@ static NSString *k93_opds_formatBytes(int64_t bytes) {
     [self buildDownloadBanner];
 
     if (self.isRootCatalogList) {
-        self.navigationItem.leftBarButtonItem =
-            [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
-                                                          target:self
-                                                          action:@selector(dismissSelf)];
-        self.navigationItem.rightBarButtonItem =
-            [[UIBarButtonItem alloc] initWithTitle:@"+ Add Catalog"
-                                             style:UIBarButtonItemStylePlain
-                                            target:self
-                                            action:@selector(promptAddCustomCatalog)];
+        if (!self.embeddedInShell) {
+            self.navigationItem.leftBarButtonItem =
+                [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
+                                                              target:self
+                                                              action:@selector(dismissSelf)];
+            self.navigationItem.rightBarButtonItem =
+                [[UIBarButtonItem alloc] initWithTitle:@"+ Add Catalog"
+                                                 style:UIBarButtonItemStylePlain
+                                                target:self
+                                                action:@selector(promptAddCustomCatalog)];
+        }
         [self reloadCatalogs];
     } else {
+        if (self.navigationController && self.navigationController.viewControllers.firstObject == self) {
+            self.navigationItem.leftBarButtonItem =
+                [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
+                                                              target:self
+                                                              action:@selector(dismissSelf)];
+        }
         UIBarButtonItem *authBtn = [[UIBarButtonItem alloc] initWithTitle:@"Login"
                                                                     style:UIBarButtonItemStylePlain
                                                                    target:self
@@ -209,6 +238,7 @@ static NSString *k93_opds_formatBytes(int64_t bytes) {
                                                  name:K93ThemeDidChangeNotification
                                                object:nil];
     [self applyTheme];
+    [self applyEmbeddedInsetsIfNeeded];
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -221,16 +251,21 @@ static NSString *k93_opds_formatBytes(int64_t bytes) {
 
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
-    [K93ModalDismissHelper attachTapOutsideToDismissForViewController:self];
+    if (!self.embeddedInShell) {
+        [K93ModalDismissHelper attachTapOutsideToDismissForViewController:self];
+    }
 }
 
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
-    [K93ModalDismissHelper detachTapOutsideToDismissForViewController:self];
+    if (!self.embeddedInShell) {
+        [K93ModalDismissHelper detachTapOutsideToDismissForViewController:self];
+    }
 }
 
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
+    [self applyEmbeddedInsetsIfNeeded];
     [self layoutStateView];
     [self layoutDownloadBanner];
 }
@@ -468,42 +503,118 @@ static NSString *k93_opds_formatBytes(int64_t bytes) {
     }];
 }
 
+- (void)presentFeedViewController:(K93OPDSViewController *)vc {
+    if (!vc) return;
+    if (self.embeddedInShell || !self.navigationController || self.navigationController.navigationBarHidden) {
+        UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+        nav.modalPresentationStyle = UIModalPresentationFormSheet;
+        [self presentViewController:nav animated:YES completion:nil];
+    } else {
+        [self.navigationController pushViewController:vc animated:YES];
+    }
+}
+
+- (void)presentCatalogsMenuFromSourceView:(nullable UIView *)sourceView rect:(CGRect)rect {
+    [self reloadCatalogs];
+    K93Theme *theme = [K93Theme themeForMode:self.themeMode];
+    NSMutableArray<K93MenuAction *> *actions = [NSMutableArray array];
+    __weak typeof(self) weakSelf = self;
+
+    [actions addObject:[K93MenuAction actionWithTitle:@"+ Add Custom Catalog"
+                                             subtitle:@"Enter an http:// or https:// OPDS 1.2 feed"
+                                                style:K93MenuActionStyleDefault
+                                              checked:NO
+                                              handler:^{
+        [weakSelf promptAddCustomCatalog];
+    }]];
+
+    if (self.builtInCatalogs.count > 0) {
+        [actions addObject:[K93MenuAction sectionHeaderWithTitle:@"Built-in Free Catalogs"]];
+        for (K93OPDSCatalog *cat in self.builtInCatalogs) {
+            [actions addObject:[K93MenuAction actionWithTitle:cat.name
+                                                     subtitle:cat.urlString
+                                                        style:K93MenuActionStyleDefault
+                                                      checked:NO
+                                                      handler:^{
+                K93OPDSViewController *vc = [[K93OPDSViewController alloc] initWithFeedURL:cat.urlString
+                                                                                     title:cat.name
+                                                                                  username:cat.username
+                                                                                  password:cat.password
+                                                                                 themeMode:weakSelf.themeMode];
+                [weakSelf presentFeedViewController:vc];
+            }]];
+        }
+    }
+
+    if (self.customFeeds.count > 0) {
+        [actions addObject:[K93MenuAction sectionHeaderWithTitle:@"Custom Catalogs"]];
+        for (K93CustomOPDSFeed *cf in self.customFeeds) {
+            NSString *label = cf.title.length > 0 ? cf.title : cf.url;
+            [actions addObject:[K93MenuAction actionWithTitle:label
+                                                     subtitle:cf.url
+                                                        style:K93MenuActionStyleDefault
+                                                      checked:NO
+                                                      handler:^{
+                K93OPDSViewController *vc = [[K93OPDSViewController alloc] initWithFeedURL:cf.url
+                                                                                     title:label
+                                                                                  username:nil
+                                                                                  password:nil
+                                                                                 themeMode:weakSelf.themeMode];
+                [weakSelf presentFeedViewController:vc];
+            }]];
+        }
+    }
+
+    [actions addObject:[K93MenuAction cancelActionWithTitle:@"Cancel" handler:nil]];
+    [K93ThemedMenuController presentMenuFrom:self
+                                       title:@"OPDS Catalogs"
+                                     message:nil
+                                     actions:actions
+                                  sourceView:sourceView
+                                  sourceRect:rect
+                                       theme:theme];
+}
+
 #pragma mark - Add Custom Catalog & Basic Auth Prompts
 
 - (void)presentValidationAlertWithTitle:(NSString *)title message:(NSString *)message {
-    UIAlertController *err = [UIAlertController alertControllerWithTitle:title
-                                                                 message:message
-                                                          preferredStyle:UIAlertControllerStyleAlert];
-    [err addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
-    [self presentViewController:err animated:YES completion:nil];
+    K93Theme *theme = [K93Theme themeForMode:self.themeMode];
+    [K93ThemedAlertController presentNoticeFrom:self
+                                          title:title
+                                        message:message
+                                        okTitle:@"OK"
+                                          theme:theme
+                                     completion:nil];
 }
 
 - (void)promptAddCustomCatalog {
-    UIAlertController *alert =
-        [UIAlertController alertControllerWithTitle:@"Add Catalog"
-                                            message:@"Enter a title and an http:// or https:// OPDS 1.2 feed URL."
-                                     preferredStyle:UIAlertControllerStyleAlert];
-    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-        tf.placeholder = @"Title (e.g. Calibre-Web)";
-        tf.autocapitalizationType = UITextAutocapitalizationTypeWords;
-    }];
-    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-        tf.placeholder = @"https://example.org/opds";
-        tf.keyboardType = UIKeyboardTypeURL;
-        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
-        tf.autocorrectionType = UITextAutocorrectionTypeNo;
-    }];
+    K93Theme *theme = [K93Theme themeForMode:self.themeMode];
+    K93PromptFieldConfig *titleField = [K93PromptFieldConfig fieldWithPlaceholder:@"Title (e.g. Calibre-Web)"
+                                                                      initialText:@""
+                                                                     keyboardType:UIKeyboardTypeDefault];
+    titleField.label = @"Catalog Title";
+    titleField.autocapitalizationType = UITextAutocapitalizationTypeWords;
 
-    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    K93PromptFieldConfig *urlField = [K93PromptFieldConfig fieldWithPlaceholder:@"https://example.org/opds"
+                                                                    initialText:@""
+                                                                   keyboardType:UIKeyboardTypeURL];
+    urlField.label = @"OPDS 1.2 Feed URL";
+    urlField.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    urlField.autocorrectionType = UITextAutocorrectionTypeNo;
+
     __weak typeof(self) weakSelf = self;
-    [alert addAction:[UIAlertAction actionWithTitle:@"Add"
-                                              style:UIAlertActionStyleDefault
-                                            handler:^(UIAlertAction *action) {
-        (void)action;
+    [K93ThemedPromptController presentTwoFieldPromptFrom:self
+                                                   title:@"Add Catalog"
+                                                 message:@"Enter a title and an http:// or https:// OPDS 1.2 feed URL."
+                                              firstField:titleField
+                                             secondField:urlField
+                                            confirmTitle:@"Add"
+                                                   theme:theme
+                                                onSubmit:^(NSString *firstValue, NSString *secondValue) {
         __strong typeof(weakSelf) s = weakSelf;
         if (!s) return;
-        NSString *rawTitle = [alert.textFields[0].text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
-        NSString *rawURL = [alert.textFields[1].text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
+        NSString *rawTitle = [firstValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
+        NSString *rawURL = [secondValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
 
         if (!k93_opds_isValidFeedURL(rawURL)) {
             [s presentValidationAlertWithTitle:@"Invalid URL"
@@ -524,34 +635,37 @@ static NSString *k93_opds_formatBytes(int64_t bytes) {
             return;
         }
         [s reloadCatalogs];
-    }]];
-    [self presentViewController:alert animated:YES completion:nil];
+    }];
 }
 
 - (void)promptFeedLogin {
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"OPDS Login"
-                                                                   message:[NSString stringWithFormat:@"Enter HTTP Basic Auth credentials for %@.", self.title ?: @"this catalog"]
-                                                            preferredStyle:UIAlertControllerStyleAlert];
-    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-        tf.placeholder = @"Username or Email";
-        tf.text = self.authUsername ?: @"";
-        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
-        tf.autocorrectionType = UITextAutocorrectionTypeNo;
-    }];
-    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-        tf.placeholder = @"Password";
-        tf.text = self.authPassword ?: @"";
-        tf.secureTextEntry = YES;
-        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
-        tf.autocorrectionType = UITextAutocorrectionTypeNo;
-    }];
+    K93Theme *theme = [K93Theme themeForMode:self.themeMode];
+    K93PromptFieldConfig *userField = [K93PromptFieldConfig fieldWithPlaceholder:@"Username or Email"
+                                                                     initialText:(self.authUsername ?: @"")
+                                                                    keyboardType:UIKeyboardTypeDefault];
+    userField.label = @"Username";
+    userField.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    userField.autocorrectionType = UITextAutocorrectionTypeNo;
 
-    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    K93PromptFieldConfig *passField = [K93PromptFieldConfig fieldWithPlaceholder:@"Password"
+                                                                     initialText:(self.authPassword ?: @"")
+                                                                    keyboardType:UIKeyboardTypeDefault];
+    passField.label = @"Password";
+    passField.secureTextEntry = YES;
+    passField.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    passField.autocorrectionType = UITextAutocorrectionTypeNo;
+
     __weak typeof(self) weakSelf = self;
-    [alert addAction:[UIAlertAction actionWithTitle:@"Sign In" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-        (void)action;
-        NSString *user = [alert.textFields[0].text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        NSString *pass = alert.textFields[1].text ?: @"";
+    [K93ThemedPromptController presentTwoFieldPromptFrom:self
+                                                   title:@"OPDS Login"
+                                                 message:[NSString stringWithFormat:@"Enter HTTP Basic Auth credentials for %@.", self.title ?: @"this catalog"]
+                                              firstField:userField
+                                             secondField:passField
+                                            confirmTitle:@"Sign In"
+                                                   theme:theme
+                                                onSubmit:^(NSString *firstValue, NSString *secondValue) {
+        NSString *user = [firstValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        NSString *pass = secondValue ?: @"";
         weakSelf.authUsername = user.length > 0 ? user : nil;
         weakSelf.authPassword = pass.length > 0 ? pass : nil;
         if (weakSelf.feedURLString.length > 0) {
@@ -560,8 +674,7 @@ static NSString *k93_opds_formatBytes(int64_t bytes) {
                                                          password:weakSelf.authPassword];
             [weakSelf loadFeed:weakSelf.feedURLString];
         }
-    }]];
-    [self presentViewController:alert animated:YES completion:nil];
+    }];
 }
 
 #pragma mark - UITableViewDataSource
@@ -694,7 +807,7 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
                                                                               username:cat.username
                                                                               password:cat.password
                                                                              themeMode:self.themeMode];
-            [self.navigationController pushViewController:vc animated:YES];
+            [self presentFeedViewController:vc];
             return;
         }
         if ((NSUInteger)indexPath.row < self.customFeeds.count) {
@@ -704,7 +817,7 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
                                                                               username:nil
                                                                               password:nil
                                                                              themeMode:self.themeMode];
-            [self.navigationController pushViewController:vc animated:YES];
+            [self presentFeedViewController:vc];
             return;
         }
         [self promptAddCustomCatalog];
@@ -779,7 +892,7 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
         if (expectedBytes > 0) {
             float frac = (float)((double)bytesReceived / (double)expectedBytes);
             strongSelf.downloadProgressView.progress = MIN(1.0f, MAX(0.0f, frac));
-            strongSelf.downloadDetailLabel.text = [NSString stringWithFormat:@"%d%% - %@",
+            strongSelf.downloadDetailLabel.text = [NSString stringWithFormat:@"%d%% | %@",
                                                    (int)(frac * 100.0f), k93_opds_formatBytes(bytesReceived)];
         } else {
             strongSelf.downloadProgressView.progress = 0.35f;
@@ -798,12 +911,13 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
             [strongSelf hideDownloadBannerAfterDelay:2.4];
         } else {
             strongSelf.tableView.tableHeaderView = nil;
-            UIAlertController *fail =
-                [UIAlertController alertControllerWithTitle:@"Download Failed"
-                                                    message:error.localizedDescription ?: @"Unknown network error while downloading book."
-                                             preferredStyle:UIAlertControllerStyleAlert];
-            [fail addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
-            [strongSelf presentViewController:fail animated:YES completion:nil];
+            K93Theme *theme = [K93Theme themeForMode:strongSelf.themeMode];
+            [K93ThemedAlertController presentNoticeFrom:strongSelf
+                                                  title:@"Download Failed"
+                                                message:error.localizedDescription ?: @"Unknown network error while downloading book."
+                                                okTitle:@"OK"
+                                                  theme:theme
+                                             completion:nil];
         }
     }];
 }

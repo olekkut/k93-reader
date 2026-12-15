@@ -28,12 +28,7 @@ static const void *kK93ModalDismissHelperAssocKey = &kK93ModalDismissHelperAssoc
 }
 
 - (nullable UIViewController *)modalRootViewController {
-    UIViewController *cur = self.viewController;
-    if (!cur) return nil;
-    while (cur.presentingViewController == nil && cur.parentViewController != nil) {
-        cur = cur.parentViewController;
-    }
-    return cur;
+    return [K93ModalDismissHelper modalRootForViewController:self.viewController];
 }
 
 - (nullable UIView *)hitTargetViewForModalRoot:(UIViewController *)modalRoot {
@@ -119,13 +114,36 @@ static const void *kK93ModalDismissHelperAssocKey = &kK93ModalDismissHelperAssoc
     if (!targetView || !targetView.window) {
         return NO;
     }
-    if (touch.view && [touch.view isDescendantOfView:targetView]) {
+
+    /* Ignore touches inside modalRoot.view (including UINavigationBar, UIToolbar, and UIControl descendants). */
+    if ([K93ModalDismissHelper shouldIgnoreTouchView:touch.view
+                                         inModalRoot:modalRoot
+                                         contentView:self.explicitContentView]) {
         return NO;
     }
+
     CGPoint pt = [touch locationInView:targetView];
     if (CGRectContainsPoint(targetView.bounds, pt)) {
         return NO;
     }
+
+    /* Belt-and-suspenders geometry guard for UINavigationController navigation bars & toolbars. */
+    if ([modalRoot isKindOfClass:[UINavigationController class]]) {
+        UINavigationController *nav = (UINavigationController *)modalRoot;
+        if (nav.navigationBar && !nav.navigationBarHidden && nav.navigationBar.window) {
+            CGPoint navPt = [touch locationInView:nav.navigationBar];
+            if (CGRectContainsPoint(nav.navigationBar.bounds, navPt)) {
+                return NO;
+            }
+        }
+        if (nav.toolbar && !nav.toolbarHidden && nav.toolbar.window) {
+            CGPoint tbPt = [touch locationInView:nav.toolbar];
+            if (CGRectContainsPoint(nav.toolbar.bounds, tbPt)) {
+                return NO;
+            }
+        }
+    }
+
     return YES;
 }
 
@@ -150,6 +168,16 @@ static const void *kK93ModalDismissHelperAssocKey = &kK93ModalDismissHelperAssoc
         return;
     }
 
+    if ([modalRoot isKindOfClass:[UINavigationController class]]) {
+        UINavigationController *nav = (UINavigationController *)modalRoot;
+        if (nav.navigationBar && !nav.navigationBarHidden && nav.navigationBar.window) {
+            CGPoint navPt = [tap locationInView:nav.navigationBar];
+            if (CGRectContainsPoint(nav.navigationBar.bounds, navPt)) {
+                return;
+            }
+        }
+    }
+
     [self detach];
     [modalRoot.view endEditing:YES];
     [modalRoot dismissViewControllerAnimated:YES completion:nil];
@@ -158,6 +186,63 @@ static const void *kK93ModalDismissHelperAssocKey = &kK93ModalDismissHelperAssoc
 @end
 
 @implementation K93ModalDismissHelper
+
++ (nullable UIViewController *)modalRootForViewController:(nullable UIViewController *)viewController {
+    UIViewController *cur = viewController;
+    if (!cur) return nil;
+    /* Walk up all parentViewController links (UINavigationController, container VCs)
+       because iOS 8 forwards presentingViewController to child view controllers. */
+    while (cur.parentViewController != nil) {
+        cur = cur.parentViewController;
+    }
+    return cur;
+}
+
++ (BOOL)shouldIgnoreTouchView:(nullable UIView *)touchView
+                  inModalRoot:(nullable UIViewController *)modalRoot
+                  contentView:(nullable UIView *)contentView {
+    if (!touchView || !modalRoot) return NO;
+
+    if (contentView && [touchView isDescendantOfView:contentView]) {
+        return YES;
+    }
+
+    UIView *modalView = modalRoot.isViewLoaded ? modalRoot.view : nil;
+    if (!modalView) return NO;
+
+    if (!contentView && [touchView isDescendantOfView:modalView]) {
+        return YES;
+    }
+
+    /* Explicitly ignore touches inside UINavigationBar, UIToolbar, or UIControl descendants of modalRoot.view */
+    if ([touchView isDescendantOfView:modalView]) {
+        UIView *v = touchView;
+        while (v != nil) {
+            if ([v isKindOfClass:[UINavigationBar class]] ||
+                [v isKindOfClass:[UIToolbar class]] ||
+                [v isKindOfClass:[UIControl class]]) {
+                return YES;
+            }
+            if (v == modalView) break;
+            v = v.superview;
+        }
+    }
+    return NO;
+}
+
++ (void)k93_presentPopover:(UIViewController *)popoverVC
+                      from:(UIViewController *)presenter
+             barButtonItem:(UIBarButtonItem *)barItem {
+    if (!popoverVC || !presenter || !barItem) return;
+    popoverVC.modalPresentationStyle = UIModalPresentationPopover;
+    UIPopoverPresentationController *ppc = popoverVC.popoverPresentationController;
+    ppc.barButtonItem = barItem;
+    ppc.permittedArrowDirections = UIPopoverArrowDirectionAny;
+    [presenter presentViewController:popoverVC animated:YES completion:^{
+        /* Required on iOS 8: UIKit populates sibling nav bar items before completion fires. */
+        popoverVC.popoverPresentationController.passthroughViews = nil;
+    }];
+}
 
 + (void)attachTapOutsideToDismissForViewController:(UIViewController *)viewController {
     [self attachTapOutsideToDismissForViewController:viewController contentView:nil];

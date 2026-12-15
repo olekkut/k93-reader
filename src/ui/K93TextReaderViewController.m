@@ -8,6 +8,11 @@
 #import "K93Theme.h"
 #import "K93ReaderChrome.h"
 #import "K93SettingsPanel.h"
+#import "K93CustomizeSheetViewController.h"
+#import "K93LineGuideOverlayView.h"
+#import "K93PageStageController.h"
+#import "K93OverlayViewController.h"
+#import "K93BookDetailsViewController.h"
 #import "K93TOCBookmarksViewController.h"
 #import "K93NoteEditorViewController.h"
 #import "K93KoSyncClient.h"
@@ -1486,12 +1491,13 @@ static void k93_appendRangeRectsFromCTFrame(CTFrameRef frame,
 
 #pragma mark - K93TextReaderViewController
 
-@interface K93TextReaderViewController () <K93ReaderChromeDelegate, UIGestureRecognizerDelegate>
+@interface K93TextReaderViewController () <K93ReaderChromeDelegate, K93PageStageDataSource, K93PageStageDelegate, UIGestureRecognizerDelegate>
 @property (nonatomic, strong) K93Book *book;
 @property (nonatomic, strong) K93BookSettings *settings;
 @property (nonatomic, strong, nullable) K93TextDocument *document;
 @property (nonatomic, strong, nullable) K93CoreTextPaginator *paginator;
-@property (nonatomic, strong) K93TextPageView *pageView;
+@property (nonatomic, strong) K93PageStageController *pageStage;
+@property (nonatomic, strong) K93LineGuideOverlayView *lineGuideOverlay;
 @property (nonatomic, strong) K93BookLoadingCardView *loadingCard;
 @property (nonatomic, strong) K93ReaderChrome *chrome;
 @property (nonatomic, strong) UILongPressGestureRecognizer *selectionLongPressRecognizer;
@@ -1658,8 +1664,27 @@ static void k93_appendRangeRectsFromCTFrame(CTFrameRef frame,
     }
 }
 
+- (nullable K93TextPageView *)activePageView {
+    UIView *v = [self.pageStage currentPageView];
+    return [v isKindOfClass:[K93TextPageView class]] ? (K93TextPageView *)v : nil;
+}
+
+- (void)syncStageInteractionEnabled {
+    BOOL locked = ([self hasActiveSelection] ||
+                   self.isDraggingSelectionHandle ||
+                   self.awaitingRangeEndTap ||
+                   self.footnotePeekView != nil);
+    self.pageStage.interactiveScrollEnabled = !locked;
+}
+
+- (void)updateLineGuideMetrics {
+    CGFloat lh = round(self.settings.fontSize * self.settings.lineHeight);
+    if (lh < 14.0) lh = 27.0;
+    [self.lineGuideOverlay setLineHeight:lh stepHeight:lh];
+}
+
 - (void)updateChromeColumnGeometryAndTicks {
-    CGRect pageBounds = self.pageView.bounds;
+    CGRect pageBounds = self.pageStage.stageView.bounds;
     if (pageBounds.size.width >= 40.0 && pageBounds.size.height >= 40.0) {
         CGFloat colInset = 0.0;
         CGFloat colWidth = 0.0;
@@ -1687,29 +1712,24 @@ static void k93_appendRangeRectsFromCTFrame(CTFrameRef frame,
     [K93FontManager registerActiveCustomFontIfNeeded:self.settings.fontFamily];
     self.bookHighlights = [[K93Database sharedDatabase] highlightsForBookId:self.book.bookId] ?: @[];
 
-    self.pageView = [[K93TextPageView alloc] initWithFrame:self.view.bounds];
-    __weak typeof(self) weakSelf = self;
-    self.pageView.onTapMarginNote = ^(K93Highlight *highlight) {
-        __strong typeof(weakSelf) s = weakSelf;
-        if (s && highlight) {
-            [s clearActiveSelectionAnimated:NO];
-            [s dismissFootnoteQuickPeekAnimated:NO];
-            [s presentNoteEditorForHighlight:highlight];
-        }
-    };
-    self.pageView.onDragSelectionHandle = ^(BOOL isStartHandle, UIGestureRecognizerState state, CGPoint pointInPage) {
-        __strong typeof(weakSelf) s = weakSelf;
-        if (s) {
-            [s handleDragSelectionHandleIsStart:isStartHandle state:state point:pointInPage];
-        }
-    };
-    [self.view addSubview:self.pageView];
+    CGRect initialPageFrame = [self pageFrameForBounds:self.view.bounds];
+    self.pageStage = [[K93PageStageController alloc] initWithFrame:initialPageFrame];
+    self.pageStage.dataSource = self;
+    self.pageStage.delegate = self;
+    self.pageStage.turnMode = [K93PageStageController savedPageTurnMode];
+    [self.view addSubview:self.pageStage.stageView];
+
+    self.lineGuideOverlay = [[K93LineGuideOverlayView alloc] initWithFrame:initialPageFrame];
+    self.lineGuideOverlay.level = [K93LineGuideOverlayView savedLineGuideLevel];
+    [self updateLineGuideMetrics];
+    [self.view addSubview:self.lineGuideOverlay];
 
     self.loadingCard = [[K93BookLoadingCardView alloc] initWithFrame:self.view.bounds];
     [self.loadingCard configureWithBook:self.book];
     [self.view addSubview:self.loadingCard];
     [self.loadingCard startShimmer];
 
+    __weak typeof(self) weakSelf = self;
     [[K93LibraryManager sharedManager] coverImageForBook:self.book
                                               targetSize:CGSizeMake(116.0, 176.0)
                                               completion:^(UIImage *image) {
@@ -1721,7 +1741,10 @@ static void k93_appendRangeRectsFromCTFrame(CTFrameRef frame,
 
     self.chrome = [[K93ReaderChrome alloc] init];
     self.chrome.delegate = self;
+    self.chrome.presenterViewController = self;
     self.chrome.footerVisible = self.settings.showFooter;
+    self.chrome.horizontalSwipesEnabled = (self.pageStage.turnMode == K93PageTurnModeInstant);
+    self.chrome.lineGuideLevel = self.lineGuideOverlay.level;
     NSNumber *fmPref = [[NSUserDefaults standardUserDefaults] objectForKey:kK93TextFooterDisplayModeKey];
     if (fmPref != nil) {
         NSInteger rawMode = [fmPref integerValue];
@@ -1745,13 +1768,13 @@ static void k93_appendRangeRectsFromCTFrame(CTFrameRef frame,
                                                                                       action:@selector(handleLongPressSelection:)];
     self.selectionLongPressRecognizer.minimumPressDuration = 0.35;
     self.selectionLongPressRecognizer.delegate = self;
-    [self.pageView addGestureRecognizer:self.selectionLongPressRecognizer];
+    [self.pageStage.stageView addGestureRecognizer:self.selectionLongPressRecognizer];
 
     /* Handles two-tap Range completion, dismissing selection, and tapping saved highlights */
     self.selectionTapRecognizer = [[UITapGestureRecognizer alloc] initWithTarget:self
                                                                           action:@selector(handleSelectionTap:)];
     self.selectionTapRecognizer.delegate = self;
-    [self.pageView addGestureRecognizer:self.selectionTapRecognizer];
+    [self.pageStage.stageView addGestureRecognizer:self.selectionTapRecognizer];
     if (self.chrome.tapRecognizer) {
         [self.chrome.tapRecognizer requireGestureRecognizerToFail:self.selectionTapRecognizer];
     }
@@ -1826,7 +1849,7 @@ static void k93_appendRangeRectsFromCTFrame(CTFrameRef frame,
     self.reflowGeneration++;
     [self.paginator cancelBackgroundPagination];
     [self purgeActiveBookFTSIfNeeded];
-    [self.pageView invalidateFrameCache];
+    [self.pageStage evictAllSlots];
     [self.chrome detach];
     [self.paginator clearCaches];
 }
@@ -1846,12 +1869,18 @@ static void k93_appendRangeRectsFromCTFrame(CTFrameRef frame,
     if (tier >= K93MemoryTier2) {
         [self purgeActiveBookFTSIfNeeded];
         [self.paginator clearCaches];
+        void (^cleanBlock)(void) = ^{
+            [self.pageStage evictNonCurrentSlotsForMemoryWarning];
+            for (UIView *v in [self.pageStage residentPageViews]) {
+                if ([v isKindOfClass:[K93TextPageView class]]) {
+                    [(K93TextPageView *)v invalidateFrameCache];
+                }
+            }
+        };
         if ([NSThread isMainThread]) {
-            [self.pageView invalidateFrameCache];
+            cleanBlock();
         } else {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                [self.pageView invalidateFrameCache];
-            });
+            dispatch_async(dispatch_get_main_queue(), cleanBlock);
         }
     }
 }
@@ -1867,20 +1896,26 @@ static void k93_appendRangeRectsFromCTFrame(CTFrameRef frame,
 - (void)didReceiveMemoryWarning {
     [super didReceiveMemoryWarning];
     [self purgeActiveBookFTSIfNeeded];
-    [self.pageView invalidateFrameCache];
+    [self.pageStage evictNonCurrentSlotsForMemoryWarning];
+    for (UIView *v in [self.pageStage residentPageViews]) {
+        if ([v isKindOfClass:[K93TextPageView class]]) {
+            [(K93TextPageView *)v invalidateFrameCache];
+        }
+    }
     [self.paginator clearCaches];
 }
 
 - (CGRect)pageFrameForBounds:(CGRect)bounds {
     CGFloat footerH = self.settings.showFooter ? 24.0 : 0.0;
-    return CGRectMake(0.0, 0.0, CGRectGetWidth(bounds), MAX(120.0, CGRectGetHeight(bounds) - footerH));
+    return CGRectMake(0.0, 0.0, floor(CGRectGetWidth(bounds)), MAX(120.0, floor(CGRectGetHeight(bounds) - footerH)));
 }
 
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
     CGRect bounds = self.view.bounds;
     CGRect pageFrame = [self pageFrameForBounds:bounds];
-    self.pageView.frame = pageFrame;
+    [self.pageStage layoutInFrame:pageFrame];
+    self.lineGuideOverlay.frame = pageFrame;
     self.loadingCard.frame = pageFrame;
     if (self.footnotePeekView) {
         self.footnotePeekView.frame = bounds;
@@ -1901,13 +1936,133 @@ static void k93_appendRangeRectsFromCTFrame(CTFrameRef frame,
 - (void)applyThemeColors {
     K93Theme *theme = [K93Theme themeForMode:self.settings.themeMode];
     self.view.backgroundColor = theme.backgroundColor;
-    self.pageView.theme = theme;
-    self.pageView.pageBackgroundColor = theme.backgroundColor;
-    self.pageView.backgroundColor = theme.backgroundColor;
-    [self.pageView updateOverlayLayers];
+    [self.pageStage applyTheme:theme];
+    for (UIView *v in [self.pageStage residentPageViews]) {
+        if ([v isKindOfClass:[K93TextPageView class]]) {
+            K93TextPageView *pv = (K93TextPageView *)v;
+            pv.theme = theme;
+            pv.pageBackgroundColor = theme.backgroundColor;
+            pv.backgroundColor = theme.backgroundColor;
+            [pv updateOverlayLayers];
+        }
+    }
+    [self.lineGuideOverlay applyTheme:theme];
     [self.loadingCard applyTheme:theme];
     [self.chrome applyTheme:theme];
     [self setNeedsStatusBarAppearanceUpdate];
+}
+
+#pragma mark - K93PageStageDataSource & K93PageStageDelegate (3-Slot Recycled Stage)
+
+- (NSInteger)numberOfPagesInPageStage:(K93PageStageController *)stage {
+    (void)stage;
+    return self.paginator ? self.paginator.totalPageCount : 0;
+}
+
+- (UIView *)pageStage:(K93PageStageController *)stage createPageViewForSlot:(NSInteger)slotIndex {
+    (void)stage;
+    (void)slotIndex;
+    K93Theme *theme = [K93Theme themeForMode:self.settings.themeMode];
+    K93TextPageView *pv = [[K93TextPageView alloc] initWithFrame:self.pageStage.stageView.bounds];
+    pv.theme = theme;
+    pv.pageBackgroundColor = theme.backgroundColor;
+    pv.backgroundColor = theme.backgroundColor;
+    __weak typeof(self) weakSelf = self;
+    pv.onTapMarginNote = ^(K93Highlight *highlight) {
+        __strong typeof(weakSelf) s = weakSelf;
+        if (s && highlight) {
+            [s clearActiveSelectionAnimated:NO];
+            [s dismissFootnoteQuickPeekAnimated:NO];
+            [s presentNoteEditorForHighlight:highlight];
+        }
+    };
+    pv.onDragSelectionHandle = ^(BOOL isStartHandle, UIGestureRecognizerState state, CGPoint pointInPage) {
+        __strong typeof(weakSelf) s = weakSelf;
+        if (s) {
+            [s handleDragSelectionHandleIsStart:isStartHandle state:state point:pointInPage];
+        }
+    };
+    return pv;
+}
+
+- (void)pageStage:(K93PageStageController *)stage
+     bindPageView:(UIView *)pageView
+      toPageIndex:(NSInteger)pageIndex {
+    (void)stage;
+    if (![pageView isKindOfClass:[K93TextPageView class]]) return;
+    K93TextPageView *pv = (K93TextPageView *)pageView;
+    K93Theme *theme = [K93Theme themeForMode:self.settings.themeMode];
+    pv.theme = theme;
+    pv.pageBackgroundColor = theme.backgroundColor;
+    pv.backgroundColor = theme.backgroundColor;
+    pv.paginator = self.paginator;
+    pv.pageIndex = pageIndex;
+    pv.highlights = self.bookHighlights;
+    pv.activeSearchHighlightTerm = (pageIndex == self.currentPageIndex) ? self.activeSearchHighlightTerm : nil;
+    if (pageIndex == self.currentPageIndex && [self hasActiveSelection]) {
+        pv.selectionChapterIndex = self.selectionChapterIndex;
+        pv.selectionRange = self.selectionRange;
+        pv.selectionColorSlot = self.activeHighlight ? k93_highlightColorSlotForHex(self.activeHighlight.colorHex) : -1;
+    } else {
+        pv.selectionChapterIndex = -1;
+        pv.selectionRange = NSMakeRange(NSNotFound, 0);
+        pv.selectionColorSlot = -1;
+    }
+    [pv invalidateFrameCache];
+    [pv setNeedsDisplay];
+    [pv updateOverlayLayers];
+}
+
+- (void)pageStage:(K93PageStageController *)stage
+   unbindPageView:(UIView *)pageView
+    fromPageIndex:(NSInteger)pageIndex {
+    (void)stage;
+    (void)pageIndex;
+    if (![pageView isKindOfClass:[K93TextPageView class]]) return;
+    K93TextPageView *pv = (K93TextPageView *)pageView;
+    pv.selectionChapterIndex = -1;
+    pv.selectionRange = NSMakeRange(NSNotFound, 0);
+    pv.activeSearchHighlightTerm = nil;
+    [pv invalidateFrameCache];
+    [pv updateOverlayLayers];
+}
+
+- (void)pageStageWillBeginInteractiveScroll:(K93PageStageController *)stage {
+    (void)stage;
+    if ([self hasActiveSelection]) {
+        [self clearActiveSelectionAnimated:NO];
+    }
+    if (self.footnotePeekView) {
+        [self dismissFootnoteQuickPeekAnimated:NO];
+    }
+}
+
+- (void)pageStage:(K93PageStageController *)stage didChangeCurrentPageIndex:(NSInteger)pageIndex {
+    (void)stage;
+    if (!self.paginator || self.paginator.totalPageCount <= 0) return;
+    NSInteger clamped = MAX(0, MIN(pageIndex, self.paginator.totalPageCount - 1));
+    if (clamped == self.currentPageIndex) return;
+    [self clearActiveSearchHighlight];
+    self.currentPageIndex = clamped;
+    self.anchorCharOffset = [self.paginator globalCharOffsetForPageIndex:clamped];
+    K93PageSlice *slice = [self.paginator pageSliceAtIndex:clamped];
+    if (slice) {
+        self.currentChapterIndex = MAX(0, slice.chapterIndex);
+        self.anchorChapterCharOffset = (NSInteger)slice.attributedRange.location;
+    }
+    [self updateChromeColumnGeometryAndTicks];
+    [self.chrome updatePageIndex:self.currentPageIndex
+                      totalPages:self.paginator.totalPageCount
+                   isApproximate:!self.paginator.isPaginationComplete
+                   chapterNumber:(slice ? (slice.chapterIndex + 1) : 0)
+                    chapterTitle:slice.chapterTitle];
+    [self updateBookmarkIndicator];
+    [self persistProgress];
+    if (self.book.bookId > 0) {
+        [[K93ReadingStatsTracker sharedTracker] beginPage:self.currentPageIndex
+                                               totalPages:self.paginator.totalPageCount
+                                                forBookId:self.book.bookId];
+    }
 }
 
 - (K93TextLayoutConfig *)buildLayoutConfigForViewport:(CGSize)viewportSize {
@@ -1948,7 +2103,6 @@ static void k93_appendRangeRectsFromCTFrame(CTFrameRef frame,
 
         s.paginator = paginator;
         s.document = paginator.document;
-        s.pageView.paginator = paginator;
         s.documentLoaded = YES;
 
         if (s.document.title.length > 0) {
@@ -2012,10 +2166,11 @@ static void k93_appendRangeRectsFromCTFrame(CTFrameRef frame,
                                                charOffsetInChapter:self.anchorChapterCharOffset];
     if (remapped >= 0 && remapped < totalPageCount) {
         self.currentPageIndex = remapped;
-        self.pageView.pageIndex = remapped;
         self.anchorCharOffset = [self.paginator globalCharOffsetForPageIndex:remapped];
-        [self.pageView invalidateFrameCache];
-        [self.pageView updateOverlayLayers];
+        [self.pageStage updateTotalPageCount:totalPageCount currentPageIndex:remapped];
+        [self.pageStage rebindResidentPages];
+    } else {
+        [self.pageStage updateTotalPageCount:totalPageCount currentPageIndex:self.currentPageIndex];
     }
 
     K93PageSlice *slice = [self.paginator pageSliceAtIndex:self.currentPageIndex];
@@ -2024,6 +2179,7 @@ static void k93_appendRangeRectsFromCTFrame(CTFrameRef frame,
     [self.chrome updatePageIndex:self.currentPageIndex
                       totalPages:MAX(1, totalPageCount)
                    isApproximate:!finished
+                   chapterNumber:(slice ? (slice.chapterIndex + 1) : 0)
                     chapterTitle:slice.chapterTitle];
 
     if (finished) {
@@ -2033,7 +2189,7 @@ static void k93_appendRangeRectsFromCTFrame(CTFrameRef frame,
 
 - (void)reflowPreservingPosition {
     if (!self.paginator) return;
-    CGSize vp = self.pageView.bounds.size;
+    CGSize vp = self.pageStage.stageView.bounds.size;
     if (vp.width < 40.0 || vp.height < 40.0) return;
 
     if (self.paginator.totalPageCount > 0) {
@@ -2054,7 +2210,7 @@ static void k93_appendRangeRectsFromCTFrame(CTFrameRef frame,
 
     NSUInteger rGen = ++self.reflowGeneration;
     [self.paginator cancelBackgroundPagination];
-    [self.pageView invalidateFrameCache];
+    [self updateLineGuideMetrics];
 
     K93TextLayoutConfig *cfg = [self buildLayoutConfigForViewport:vp];
     NSInteger targetChap = MAX(0, self.currentChapterIndex);
@@ -2092,13 +2248,11 @@ static void k93_appendRangeRectsFromCTFrame(CTFrameRef frame,
     [self applyThemeColors];
 
     if (self.paginator && self.documentLoaded) {
-        CGSize vp = self.pageView.bounds.size;
+        CGSize vp = self.pageStage.stageView.bounds.size;
         if (vp.width >= 40.0 && vp.height >= 40.0) {
             K93TextLayoutConfig *cfg = [self buildLayoutConfigForViewport:vp];
             [self.paginator updateThemeConfig:cfg];
-            [self.pageView invalidateFrameCache];
-            [self.pageView setNeedsDisplay];
-            [self.pageView updateOverlayLayers];
+            [self.pageStage rebindResidentPages];
         }
     }
 }
@@ -2108,6 +2262,10 @@ static void k93_appendRangeRectsFromCTFrame(CTFrameRef frame,
 }
 
 - (void)refreshCurrentPageDisplayPreservingAnchor:(BOOL)preserveAnchor {
+    [self refreshCurrentPageDisplayPreservingAnchor:preserveAnchor animatedStage:NO];
+}
+
+- (void)refreshCurrentPageDisplayPreservingAnchor:(BOOL)preserveAnchor animatedStage:(BOOL)animatedStage {
     if (!self.paginator || self.paginator.totalPageCount <= 0) return;
     self.currentPageIndex = MAX(0, MIN(self.currentPageIndex, self.paginator.totalPageCount - 1));
     self.anchorCharOffset = [self.paginator globalCharOffsetForPageIndex:self.currentPageIndex];
@@ -2126,17 +2284,20 @@ static void k93_appendRangeRectsFromCTFrame(CTFrameRef frame,
         }
     }
 
-    self.pageView.pageIndex = self.currentPageIndex;
-    self.pageView.highlights = self.bookHighlights;
-    self.pageView.activeSearchHighlightTerm = self.activeSearchHighlightTerm;
-    [self.pageView invalidateFrameCache];
-    [self.pageView setNeedsDisplay];
-    [self.pageView updateOverlayLayers];
+    if (self.pageStage.totalPageCount != self.paginator.totalPageCount) {
+        [self.pageStage reloadDataAndGoToPage:self.currentPageIndex];
+    } else if (animatedStage) {
+        [self.pageStage goToPageIndex:self.currentPageIndex animated:YES];
+    } else {
+        [self.pageStage goToPageIndex:self.currentPageIndex animated:NO];
+        [self.pageStage rebindResidentPages];
+    }
 
     [self updateChromeColumnGeometryAndTicks];
     [self.chrome updatePageIndex:self.currentPageIndex
                       totalPages:self.paginator.totalPageCount
                    isApproximate:!self.paginator.isPaginationComplete
+                   chapterNumber:(slice ? (slice.chapterIndex + 1) : 0)
                     chapterTitle:slice.chapterTitle];
     [self updateBookmarkIndicator];
     [self persistProgress];
@@ -2174,16 +2335,21 @@ static void k93_appendRangeRectsFromCTFrame(CTFrameRef frame,
 - (void)clearActiveSearchHighlight {
     if (self.activeSearchHighlightTerm.length > 0) {
         self.activeSearchHighlightTerm = nil;
-        self.pageView.activeSearchHighlightTerm = nil;
-        [self.pageView updateOverlayLayers];
+        K93TextPageView *pv = [self activePageView];
+        pv.activeSearchHighlightTerm = nil;
+        [pv updateOverlayLayers];
     }
 }
 
 - (void)goToPageIndex:(NSInteger)pageIndex {
-    [self goToPageIndex:pageIndex preserveSearchHighlight:NO];
+    [self goToPageIndex:pageIndex preserveSearchHighlight:NO animated:NO];
 }
 
 - (void)goToPageIndex:(NSInteger)pageIndex preserveSearchHighlight:(BOOL)preserveSearchHighlight {
+    [self goToPageIndex:pageIndex preserveSearchHighlight:preserveSearchHighlight animated:NO];
+}
+
+- (void)goToPageIndex:(NSInteger)pageIndex preserveSearchHighlight:(BOOL)preserveSearchHighlight animated:(BOOL)animated {
     if (!self.paginator || self.paginator.totalPageCount <= 0) return;
     [self clearActiveSelectionAnimated:NO];
     [self dismissFootnoteQuickPeekAnimated:NO];
@@ -2192,7 +2358,7 @@ static void k93_appendRangeRectsFromCTFrame(CTFrameRef frame,
     }
     NSInteger clamped = MAX(0, MIN(pageIndex, self.paginator.totalPageCount - 1));
     self.currentPageIndex = clamped;
-    [self refreshCurrentPageDisplay];
+    [self refreshCurrentPageDisplayPreservingAnchor:NO animatedStage:animated];
 }
 
 #pragma mark - Jump-Back Navigation Stack ("< Return to p. X")
@@ -2261,49 +2427,60 @@ preserveSearchHighlight:(BOOL)preserveSearchHighlight {
     self.rangeAnchorChapterIndex = -1;
     self.rangeAnchorRange = NSMakeRange(NSNotFound, 0);
 
-    self.pageView.selectionChapterIndex = -1;
-    self.pageView.selectionRange = NSMakeRange(NSNotFound, 0);
-    self.pageView.selectionColorSlot = -1;
-    [self.pageView updateOverlayLayers];
+    for (UIView *v in [self.pageStage residentPageViews]) {
+        if ([v isKindOfClass:[K93TextPageView class]]) {
+            K93TextPageView *pv = (K93TextPageView *)v;
+            pv.selectionChapterIndex = -1;
+            pv.selectionRange = NSMakeRange(NSNotFound, 0);
+            pv.selectionColorSlot = -1;
+            [pv updateOverlayLayers];
+        }
+    }
 
     [self.chrome hideSelectionBarAnimated:animated];
     [self.chrome hideRangeSelectionBannerAnimated:animated];
+    [self syncStageInteractionEnabled];
 }
 
 - (void)presentSelectionBarForCurrentSelection {
     if (![self hasActiveSelection]) return;
+    K93TextPageView *pv = [self activePageView];
+    if (!pv) return;
 
-    self.pageView.selectionChapterIndex = self.selectionChapterIndex;
-    self.pageView.selectionRange = self.selectionRange;
+    pv.selectionChapterIndex = self.selectionChapterIndex;
+    pv.selectionRange = self.selectionRange;
     NSInteger activeSlot = self.activeHighlight ? k93_highlightColorSlotForHex(self.activeHighlight.colorHex) : -1;
-    self.pageView.selectionColorSlot = activeSlot;
-    [self.pageView updateOverlayLayers];
+    pv.selectionColorSlot = activeSlot;
+    [pv updateOverlayLayers];
 
-    CGRect selRectInPage = [self.pageView boundingRectForChapterRange:self.selectionRange
-                                                       inChapterIndex:self.selectionChapterIndex];
+    CGRect selRectInPage = [pv boundingRectForChapterRange:self.selectionRange
+                                            inChapterIndex:self.selectionChapterIndex];
     CGRect anchorInView = CGRectIsEmpty(selRectInPage)
         ? CGRectMake(CGRectGetMidX(self.view.bounds) - 40.0, CGRectGetMidY(self.view.bounds) - 16.0, 80.0, 32.0)
-        : [self.pageView convertRect:selRectInPage toView:self.view];
+        : [pv convertRect:selRectInPage toView:self.view];
 
     BOOL showDefine = [[K93ModuleRegistry sharedRegistry] isModuleEnabled:K93ModuleIdDictionary];
     [self.chrome showSelectionBarAnchoredToRect:anchorInView
                                      showDefine:showDefine
                               existingHighlight:(self.activeHighlight != nil)
                              selectedColorIndex:activeSlot];
+    [self syncStageInteractionEnabled];
 }
 
 - (void)handleLongPressSelection:(UILongPressGestureRecognizer *)gr {
     if (gr.state != UIGestureRecognizerStateBegan) return;
     if (!self.documentLoaded || !self.paginator) return;
     if (self.chrome.isHUDVisible || self.footnotePeekView != nil) return;
+    K93TextPageView *pv = [self activePageView];
+    if (!pv) return;
 
     [self clearActiveSearchHighlight];
     self.awaitingRangeEndTap = NO;
     [self.chrome hideRangeSelectionBannerAnimated:NO];
 
-    CGPoint pt = [gr locationInView:self.pageView];
+    CGPoint pt = [gr locationInView:pv];
     NSInteger chIdx = -1;
-    NSUInteger hitChar = [self.pageView hitTestChapterCharIndexAtPoint:pt outChapterIndex:&chIdx];
+    NSUInteger hitChar = [pv hitTestChapterCharIndexAtPoint:pt outChapterIndex:&chIdx];
     if (hitChar == NSNotFound || chIdx < 0) return;
 
     NSAttributedString *chapterAttr = [self.paginator attributedStringForChapter:chIdx];
@@ -2327,6 +2504,8 @@ preserveSearchHighlight:(BOOL)preserveSearchHighlight {
                                    state:(UIGestureRecognizerState)state
                                    point:(CGPoint)pointInPage {
     if (![self hasActiveSelection] || !self.paginator) return;
+    K93TextPageView *pv = [self activePageView];
+    if (!pv) return;
 
     NSAttributedString *chapterAttr = [self.paginator attributedStringForChapter:self.selectionChapterIndex];
     NSString *chapterText = chapterAttr.string;
@@ -2338,13 +2517,14 @@ preserveSearchHighlight:(BOOL)preserveSearchHighlight {
             ? NSMaxRange(self.selectionRange)
             : self.selectionRange.location;
         [self.chrome hideSelectionBarAnimated:NO];
+        [self syncStageInteractionEnabled];
     }
 
     if (state == UIGestureRecognizerStateBegan || state == UIGestureRecognizerStateChanged) {
         /* Shift probe slightly toward line body from top/bottom teardrop knob */
         CGPoint probe = CGPointMake(pointInPage.x, pointInPage.y + (isStart ? 10.0 : -10.0));
         NSInteger hitCh = -1;
-        NSUInteger hitIdx = [self.pageView hitTestChapterCharIndexForDragAtPoint:probe outChapterIndex:&hitCh];
+        NSUInteger hitIdx = [pv hitTestChapterCharIndexForDragAtPoint:probe outChapterIndex:&hitCh];
         if (hitIdx != NSNotFound && hitCh == self.selectionChapterIndex) {
             NSUInteger clampedHit = MIN(hitIdx, chapterText.length);
             NSUInteger fixed = MIN(self.dragFixedAnchorOffset, chapterText.length);
@@ -2361,8 +2541,8 @@ preserveSearchHighlight:(BOOL)preserveSearchHighlight {
                 NSRange updatedRange = NSMakeRange(newStart, newEnd - newStart);
                 if (!NSEqualRanges(updatedRange, self.selectionRange)) {
                     self.selectionRange = updatedRange;
-                    self.pageView.selectionRange = updatedRange;
-                    [self.pageView updateOverlayLayers];
+                    pv.selectionRange = updatedRange;
+                    [pv updateOverlayLayers];
                 }
             }
         }
@@ -2374,6 +2554,7 @@ preserveSearchHighlight:(BOOL)preserveSearchHighlight {
             self.selectedText = k93_cleanSelectedText([chapterText substringWithRange:self.selectionRange]);
         }
         [self presentSelectionBarForCurrentSelection];
+        [self syncStageInteractionEnabled];
     }
 }
 
@@ -2723,9 +2904,10 @@ static NSString * _Nullable k93_extractFootnoteDigits(NSString *str) {
     [self dismissFootnoteQuickPeekAnimated:NO];
     [self clearActiveSelectionAnimated:NO];
 
-    CGRect anchorInView = CGRectIsEmpty(rectInPage)
+    K93TextPageView *pv = [self activePageView];
+    CGRect anchorInView = (CGRectIsEmpty(rectInPage) || !pv)
         ? CGRectZero
-        : [self.pageView convertRect:rectInPage toView:self.view];
+        : [pv convertRect:rectInPage toView:self.view];
 
     K93FootnotePeekView *peek = [[K93FootnotePeekView alloc] initWithFrame:self.view.bounds];
     K93Theme *theme = [K93Theme themeForMode:self.settings.themeMode];
@@ -2749,6 +2931,7 @@ static NSString * _Nullable k93_extractFootnoteDigits(NSString *str) {
     peek.alpha = 0.0;
     [self.view addSubview:peek];
     self.footnotePeekView = peek;
+    [self syncStageInteractionEnabled];
     [UIView animateWithDuration:0.14 animations:^{
         peek.alpha = 1.0;
     }];
@@ -2758,6 +2941,7 @@ static NSString * _Nullable k93_extractFootnoteDigits(NSString *str) {
     K93FootnotePeekView *peek = self.footnotePeekView;
     if (!peek) return;
     self.footnotePeekView = nil;
+    [self syncStageInteractionEnabled];
     if (animated) {
         [UIView animateWithDuration:0.14 animations:^{
             peek.alpha = 0.0;
@@ -2772,7 +2956,8 @@ static NSString * _Nullable k93_extractFootnoteDigits(NSString *str) {
 
 - (void)handleSelectionTap:(UITapGestureRecognizer *)gr {
     if (gr.state != UIGestureRecognizerStateEnded) return;
-    CGPoint pt = [gr locationInView:self.pageView];
+    K93TextPageView *pv = [self activePageView];
+    CGPoint pt = pv ? [gr locationInView:pv] : CGPointZero;
 
     if (self.footnotePeekView != nil) {
         [self dismissFootnoteQuickPeekAnimated:YES];
@@ -2784,8 +2969,9 @@ static NSString * _Nullable k93_extractFootnoteDigits(NSString *str) {
     }
 
     if (self.awaitingRangeEndTap) {
+        if (!pv) return;
         NSInteger endCh = -1;
-        NSUInteger endChar = [self.pageView hitTestChapterCharIndexAtPoint:pt outChapterIndex:&endCh];
+        NSUInteger endChar = [pv hitTestChapterCharIndexAtPoint:pt outChapterIndex:&endCh];
         if (endChar == NSNotFound || endCh < 0 || endCh != self.rangeAnchorChapterIndex) {
             [self.chrome showToastMessage:@"Tap a word on this page"];
             return;
@@ -2820,13 +3006,14 @@ static NSString * _Nullable k93_extractFootnoteDigits(NSString *str) {
         return;
     }
 
-    NSDictionary *linkInfo = [self.pageView internalLinkAtPoint:pt];
+    if (!pv) return;
+    NSDictionary *linkInfo = [pv internalLinkAtPoint:pt];
     if (linkInfo) {
         [self presentFootnoteQuickPeekForLinkInfo:linkInfo];
         return;
     }
 
-    K93Highlight *hitHighlight = [self.pageView savedHighlightAtPoint:pt];
+    K93Highlight *hitHighlight = [pv savedHighlightAtPoint:pt];
     if (hitHighlight) {
         self.selectionChapterIndex = hitHighlight.chapterIndex;
         self.selectionRange = NSMakeRange((NSUInteger)MAX(0, hitHighlight.charOffset),
@@ -2848,12 +3035,13 @@ static NSString * _Nullable k93_extractFootnoteDigits(NSString *str) {
         if (self.awaitingRangeEndTap || [self hasActiveSelection]) {
             return YES;
         }
-        if (self.documentLoaded && !self.chrome.isHUDVisible) {
-            CGPoint pt = [gestureRecognizer locationInView:self.pageView];
-            if ([self.pageView internalLinkAtPoint:pt] != nil) {
+        K93TextPageView *pv = [self activePageView];
+        if (self.documentLoaded && !self.chrome.isHUDVisible && pv) {
+            CGPoint pt = [gestureRecognizer locationInView:pv];
+            if ([pv internalLinkAtPoint:pt] != nil) {
                 return YES;
             }
-            return ([self.pageView savedHighlightAtPoint:pt] != nil);
+            return ([pv savedHighlightAtPoint:pt] != nil);
         }
         return NO;
     }
@@ -2874,8 +3062,13 @@ static NSString * _Nullable k93_extractFootnoteDigits(NSString *str) {
 
 - (void)reloadHighlightsAndOverlays {
     self.bookHighlights = [[K93Database sharedDatabase] highlightsForBookId:self.book.bookId] ?: @[];
-    self.pageView.highlights = self.bookHighlights;
-    [self.pageView updateOverlayLayers];
+    for (UIView *v in [self.pageStage residentPageViews]) {
+        if ([v isKindOfClass:[K93TextPageView class]]) {
+            K93TextPageView *pv = (K93TextPageView *)v;
+            pv.highlights = self.bookHighlights;
+            [pv updateOverlayLayers];
+        }
+    }
 }
 
 - (void)saveSelectionHighlightWithColorSlot:(NSInteger)colorSlot note:(nullable NSString *)note {
@@ -3356,7 +3549,9 @@ static NSString * _Nullable k93_extractFootnoteDigits(NSString *str) {
 - (void)readerChromeDidRequestPreviousPage:(K93ReaderChrome *)chrome {
     (void)chrome;
     if (self.currentPageIndex > 0) {
-        [self goToPageIndex:self.currentPageIndex - 1];
+        [self goToPageIndex:self.currentPageIndex - 1
+    preserveSearchHighlight:NO
+                   animated:(self.pageStage.turnMode == K93PageTurnModeSlide)];
     } else {
         [self.chrome showToastMessage:@"Beginning of book"];
     }
@@ -3365,9 +3560,37 @@ static NSString * _Nullable k93_extractFootnoteDigits(NSString *str) {
 - (void)readerChromeDidRequestNextPage:(K93ReaderChrome *)chrome {
     (void)chrome;
     if (self.paginator && self.currentPageIndex + 1 < self.paginator.totalPageCount) {
-        [self goToPageIndex:self.currentPageIndex + 1];
+        [self goToPageIndex:self.currentPageIndex + 1
+    preserveSearchHighlight:NO
+                   animated:(self.pageStage.turnMode == K93PageTurnModeSlide)];
     } else {
         [self.chrome showToastMessage:@"End of book"];
+    }
+}
+
+- (void)readerChromeDidRequestPreviousChapter:(K93ReaderChrome *)chrome {
+    (void)chrome;
+    if (!self.paginator || !self.document) return;
+    NSInteger curCh = MAX(0, self.currentChapterIndex);
+    NSInteger curChStart = [self.paginator firstGlobalPageIndexForChapter:curCh];
+    NSInteger target = (self.currentPageIndex > curChStart)
+        ? curChStart
+        : [self.paginator firstGlobalPageIndexForChapter:MAX(0, curCh - 1)];
+    if (target >= 0 && target != self.currentPageIndex) {
+        [self jumpToPageIndex:target pushReturnOrigin:YES];
+    }
+}
+
+- (void)readerChromeDidRequestNextChapter:(K93ReaderChrome *)chrome {
+    (void)chrome;
+    if (!self.paginator || !self.document) return;
+    NSInteger chCount = (NSInteger)self.document.chapters.count;
+    NSInteger nextCh = self.currentChapterIndex + 1;
+    if (nextCh < chCount) {
+        NSInteger target = [self.paginator firstGlobalPageIndexForChapter:nextCh];
+        if (target >= 0 && target != self.currentPageIndex) {
+            [self jumpToPageIndex:target pushReturnOrigin:YES];
+        }
     }
 }
 
@@ -3392,13 +3615,13 @@ static NSString * _Nullable k93_extractFootnoteDigits(NSString *str) {
     (void)chrome;
     if (!self.paginator || self.paginator.totalPageCount <= 0) return;
     __weak typeof(self) weakSelf = self;
-    UIAlertController *alert =
-        [K93ReaderChrome goToPageAlertWithCurrentPage:self.currentPageIndex
-                                           totalPages:self.paginator.totalPageCount
-                                            onConfirm:^(NSInteger pageIndex) {
-            [weakSelf jumpToPageIndex:pageIndex pushReturnOrigin:YES];
-        }];
-    [self presentViewController:alert animated:YES completion:nil];
+    [K93ReaderChrome presentGoToPagePromptFrom:self
+                                   currentPage:self.currentPageIndex
+                                    totalPages:self.paginator.totalPageCount
+                                         theme:[K93Theme themeForMode:self.settings.themeMode]
+                                     onConfirm:^(NSInteger pageIndex) {
+        [weakSelf jumpToPageIndex:pageIndex pushReturnOrigin:YES];
+    }];
 }
 
 - (void)readerChrome:(K93ReaderChrome *)chrome didToggleHUD:(BOOL)visible {
@@ -3524,9 +3747,49 @@ static NSString * _Nullable k93_extractFootnoteDigits(NSString *str) {
     [self presentNavigationDrawerAtSegment:0];
 }
 
+- (void)readerChromeDidTapHighlightsList:(K93ReaderChrome *)chrome {
+    (void)chrome;
+    [self presentNavigationDrawerAtSegment:2];
+}
+
 - (void)readerChromeDidTapSearch:(K93ReaderChrome *)chrome {
     (void)chrome;
     [self presentNavigationDrawerAtSegment:3];
+}
+
+- (void)readerChromeDidTapLineGuide:(K93ReaderChrome *)chrome {
+    (void)chrome;
+    __weak typeof(self) weakSelf = self;
+    [K93LineGuideOverlayView presentLevelMenuFrom:self
+                                     currentLevel:self.lineGuideOverlay.level
+                                       sourceView:self.view
+                                       sourceRect:[self.chrome moreButtonRectInHostView]
+                                            theme:[K93Theme themeForMode:self.settings.themeMode]
+                                         onSelect:^(K93LineGuideLevel level) {
+        __strong typeof(weakSelf) s = weakSelf;
+        if (!s) return;
+        s.lineGuideOverlay.level = level;
+        s.chrome.lineGuideLevel = level;
+        [s updateLineGuideMetrics];
+        [s.chrome showToastMessage:[NSString stringWithFormat:@"Line Guide: %@",
+                                    [K93LineGuideOverlayView displayNameForLevel:level]]];
+    }];
+}
+
+- (void)readerChromeDidTapBookDetails:(K93ReaderChrome *)chrome {
+    (void)chrome;
+    [self clearActiveSelectionAnimated:NO];
+    K93Book *fresh = (self.book.bookId > 0)
+        ? ([[K93Database sharedDatabase] bookForId:self.book.bookId] ?: self.book)
+        : self.book;
+    K93Theme *theme = [K93Theme themeForMode:self.settings.themeMode];
+    UIImage *cover = [[K93LibraryManager sharedManager] cachedCoverImageForBook:fresh];
+    K93BookDetailsViewController *details = [[K93BookDetailsViewController alloc] initWithBook:fresh
+                                                                                    coverImage:cover
+                                                                                         theme:theme];
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:details];
+    nav.modalPresentationStyle = UIModalPresentationFormSheet;
+    [self presentViewController:nav animated:YES completion:nil];
 }
 
 - (void)presentDictionaryLookupForWord:(nullable NSString *)word {
@@ -3574,6 +3837,8 @@ static NSString * _Nullable k93_extractFootnoteDigits(NSString *str) {
     panel.rememberPerBook = self.settings.rememberPerBook;
     panel.tapProfile = self.chrome.tapProfile;
     panel.rightEdgeGesture = self.chrome.rightEdgeGesture;
+    panel.pageTurnMode = self.pageStage.turnMode;
+    panel.lineGuideLevel = self.lineGuideOverlay.level;
     __weak typeof(self) weakSelf = self;
     panel.onProgressBarChanged = ^(BOOL showProgressBar) {
         __strong typeof(weakSelf) s = weakSelf;
@@ -3590,6 +3855,20 @@ static NSString * _Nullable k93_extractFootnoteDigits(NSString *str) {
         __strong typeof(weakSelf) s = weakSelf;
         if (!s) return;
         s.chrome.rightEdgeGesture = mode;
+    };
+    panel.onPageTurnModeChanged = ^(K93PageTurnMode mode) {
+        __strong typeof(weakSelf) s = weakSelf;
+        if (!s) return;
+        s.pageStage.turnMode = mode;
+        s.chrome.horizontalSwipesEnabled = (mode == K93PageTurnModeInstant);
+        [s.pageStage rebindResidentPages];
+    };
+    panel.onLineGuideLevelChanged = ^(K93LineGuideLevel level) {
+        __strong typeof(weakSelf) s = weakSelf;
+        if (!s) return;
+        s.lineGuideOverlay.level = level;
+        s.chrome.lineGuideLevel = level;
+        [s updateLineGuideMetrics];
     };
     panel.onRememberPerBookChanged = ^(BOOL rememberPerBook) {
         __strong typeof(weakSelf) s = weakSelf;
@@ -3629,19 +3908,16 @@ static NSString * _Nullable k93_extractFootnoteDigits(NSString *str) {
         if (needsReflow) {
             [s.view setNeedsLayout];
             [s.view layoutIfNeeded];
-            s.lastViewportSize = s.pageView.bounds.size;
+            s.lastViewportSize = s.pageStage.stageView.bounds.size;
             [s reflowPreservingPosition];
         } else if (themeChanged && s.paginator && s.documentLoaded) {
-            K93TextLayoutConfig *cfg = [s buildLayoutConfigForViewport:s.pageView.bounds.size];
+            K93TextLayoutConfig *cfg = [s buildLayoutConfigForViewport:s.pageStage.stageView.bounds.size];
             [s.paginator updateThemeConfig:cfg];
-            [s.pageView invalidateFrameCache];
-            [s.pageView setNeedsDisplay];
-            [s.pageView updateOverlayLayers];
+            [s.pageStage rebindResidentPages];
         }
     };
-    [panel presentAsPopoverFromViewController:self
-                                   sourceView:self.view
-                                   sourceRect:[self.chrome settingsButtonRectInHostView]];
+    [panel presentAsFloatingCardFromViewController:self
+                                        anchorRect:[self.chrome settingsButtonRectInHostView]];
 }
 
 - (void)readerChromeDidTapSync:(K93ReaderChrome *)chrome {
@@ -3652,45 +3928,47 @@ static NSString * _Nullable k93_extractFootnoteDigits(NSString *str) {
         return;
     }
 
-    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"KOReader Sync"
-                                                                   message:sync.serverURL
-                                                            preferredStyle:UIAlertControllerStyleActionSheet];
     __weak typeof(self) weakSelf = self;
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Push Progress" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        (void)a;
-        __strong typeof(weakSelf) s = weakSelf;
-        if (!s || !s.paginator || s.paginator.totalPageCount <= 0) return;
-        double pct = (double)(s.currentPageIndex + 1) / (double)s.paginator.totalPageCount;
-        NSString *progStr = [NSString stringWithFormat:@"%ld", (long)s.anchorCharOffset];
-        [sync pushProgressForFileAtPath:s.book.filePath
-                         progressString:progStr
-                             percentage:pct
-                             completion:^(BOOL ok, NSError * _Nullable err) {
-            [s.chrome showToastMessage:(ok ? @"Sync pushed" : (err.localizedDescription ?: @"Sync failed"))];
-        }];
-    }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Pull Progress" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        (void)a;
-        __strong typeof(weakSelf) s = weakSelf;
-        if (!s || !s.paginator || s.paginator.totalPageCount <= 0) return;
-        [sync pullProgressForFileAtPath:s.book.filePath completion:^(K93KoSyncProgress * _Nullable remote, NSError * _Nullable err) {
-            if (err || !remote) {
-                [s.chrome showToastMessage:(err.localizedDescription ?: @"No remote progress")];
-                return;
-            }
-            NSInteger target = (NSInteger)llround(remote.percentage * (double)(s.paginator.totalPageCount - 1));
-            [s jumpToPageIndex:target pushReturnOrigin:YES];
-            [s.chrome showToastMessage:[NSString stringWithFormat:@"Pulled %.0f%% (%@)",
-                                        remote.percentage * 100.0, remote.deviceName]];
-        }];
-    }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-    sheet.popoverPresentationController.backgroundColor = [K93Theme themeForMode:self.settings.themeMode].elevatedColor;
-    sheet.popoverPresentationController.sourceView = self.chrome.topBar;
-    sheet.popoverPresentationController.sourceRect = self.chrome.syncButton
-        ? self.chrome.syncButton.frame
-        : CGRectMake(CGRectGetWidth(self.view.bounds) - 104.0, 44.0, 44.0, 20.0);
-    [self presentViewController:sheet animated:YES completion:nil];
+    NSArray<K93MenuAction *> *actions = @[
+        [K93MenuAction actionWithTitle:@"Push Progress"
+                                 style:K93MenuActionStyleDefault
+                               handler:^{
+            __strong typeof(weakSelf) s = weakSelf;
+            if (!s || !s.paginator || s.paginator.totalPageCount <= 0) return;
+            double pct = (double)(s.currentPageIndex + 1) / (double)s.paginator.totalPageCount;
+            NSString *progStr = [NSString stringWithFormat:@"%ld", (long)s.anchorCharOffset];
+            [sync pushProgressForFileAtPath:s.book.filePath
+                             progressString:progStr
+                                 percentage:pct
+                                 completion:^(BOOL ok, NSError * _Nullable err) {
+                [s.chrome showToastMessage:(ok ? @"Sync pushed" : (err.localizedDescription ?: @"Sync failed"))];
+            }];
+        }],
+        [K93MenuAction actionWithTitle:@"Pull Progress"
+                                 style:K93MenuActionStyleDefault
+                               handler:^{
+            __strong typeof(weakSelf) s = weakSelf;
+            if (!s || !s.paginator || s.paginator.totalPageCount <= 0) return;
+            [sync pullProgressForFileAtPath:s.book.filePath completion:^(K93KoSyncProgress * _Nullable remote, NSError * _Nullable err) {
+                if (err || !remote) {
+                    [s.chrome showToastMessage:(err.localizedDescription ?: @"No remote progress")];
+                    return;
+                }
+                NSInteger target = (NSInteger)llround(remote.percentage * (double)(s.paginator.totalPageCount - 1));
+                [s jumpToPageIndex:target pushReturnOrigin:YES];
+                [s.chrome showToastMessage:[NSString stringWithFormat:@"Pulled %.0f%% (%@)",
+                                            remote.percentage * 100.0, remote.deviceName]];
+            }];
+        }]
+    ];
+
+    [K93ThemedMenuController presentMenuFrom:self
+                                       title:@"KOReader Sync"
+                                     message:sync.serverURL
+                                     actions:actions
+                                  sourceView:self.view
+                                  sourceRect:[self.chrome moreButtonRectInHostView]
+                                       theme:[K93Theme themeForMode:self.settings.themeMode]];
 }
 
 @end

@@ -5,6 +5,8 @@ Generate crisp vector-drawn, 4x supersampled RGB PNG app icons for K93Reader:
   - resources/Icon-76@2x.png (152x152, iPad Retina)
   - resources/Icon-60@2x.png (120x120, iPhone Retina)
 
+Design (v0.8.0): Refined minimal editorial open-book + warm-paper / slate-accent
+geometric icon, matching the vector emblem rendered in K93DiagnosticsViewController.
 Zero third-party dependencies (standard library math, struct, zlib only).
 """
 
@@ -47,158 +49,119 @@ def sdf_rounded_box(px, py, cx, cy, hw, hh, r):
 def sample_icon(u, v):
     """
     Evaluate icon color in normalized coordinates u, v in [0, 1].
-    Design: Deep archival slate-indigo gradient backdrop, warm paper open book
-    with gently arched page tops, crisp ink text lines, and terracotta bookmark ribbon.
+    Refined minimal editorial open-book on matte archival slate backdrop with
+    warm archival paper pages, crisp center spine crease, clean typographic bars,
+    and a terracotta bookmark ribbon.
     """
-    # Background: subtle warm-to-deep archival navy gradient + gentle radial highlight
-    r_bg = lerp(30.0, 18.0, v)
-    g_bg = lerp(46.0, 29.0, v)
-    b_bg = lerp(68.0, 48.0, v)
-    dist_center = math.hypot(u - 0.5, v - 0.42)
-    glow = max(0.0, 1.0 - dist_center * 1.45) ** 2
-    col = (r_bg + 26.0 * glow, g_bg + 34.0 * glow, b_bg + 42.0 * glow)
+    # Matte archival slate gradient (matches K93DiagnosticsViewController emblem)
+    r_bg = lerp(37.0, 24.0, v)
+    g_bg = lerp(58.0, 39.0, v)
+    b_bg = lerp(79.0, 56.0, v)
+    dist_center = math.hypot(u - 0.5, v - 0.44)
+    lift = max(0.0, 1.0 - dist_center * 1.4) ** 2
+    col = (r_bg + 12.0 * lift, g_bg + 16.0 * lift, b_bg + 20.0 * lift)
 
-    # Subtle inner border frame
-    frame_d = abs(sdf_rounded_box(u, v, 0.5, 0.5, 0.445, 0.445, 0.12)) - 0.005
+    # Crisp editorial inset hairline frame
+    frame_d = abs(sdf_rounded_box(u, v, 0.5, 0.5, 0.425, 0.425, 0.085)) - 0.0055
     if frame_d < 0.01:
         a = 1.0 - smoothstep(-0.003, 0.004, frame_d)
-        col = blend(col, (145.0, 175.0, 205.0), a * 0.18)
+        col = blend(col, (178.0, 202.0, 224.0), a * 0.24)
 
-    # Soft drop shadow under the open book
-    sh_d = sdf_rounded_box(u, v, 0.5, 0.565, 0.365, 0.255, 0.05)
-    if sh_d < 0.07:
-        sh_a = (1.0 - smoothstep(-0.01, 0.065, sh_d)) * 0.42
-        col = blend(col, (8.0, 12.0, 20.0), sh_a)
-
-    # Book leather hardcover backing
-    cover_d = sdf_rounded_box(u, v, 0.5, 0.535, 0.365, 0.255, 0.045)
+    # Hardcover slate-blue backing slab (flat, crisp)
+    cover_d = sdf_rounded_box(u, v, 0.5, 0.538, 0.355, 0.232, 0.042)
     if cover_d < 0.01:
         a = 1.0 - smoothstep(-0.003, 0.004, cover_d)
         cover_col = (
-            lerp(64.0, 44.0, v),
-            lerp(82.0, 58.0, v),
-            lerp(106.0, 78.0, v),
+            lerp(56.0, 44.0, v),
+            lerp(78.0, 62.0, v),
+            lerp(102.0, 84.0, v),
         )
         col = blend(col, cover_col, a)
 
-    # Page edge stack (warm aged paper underneath top sheets)
-    stack_d = sdf_rounded_box(u, v, 0.5, 0.522, 0.335, 0.232, 0.028)
+    # Warm archival page edge block beneath open sheets
+    stack_d = sdf_rounded_box(u, v, 0.5, 0.514, 0.325, 0.224, 0.028)
     if stack_d < 0.01:
         a = 1.0 - smoothstep(-0.003, 0.004, stack_d)
-        col = blend(col, (218.0, 208.0, 189.0), a)
+        col = blend(col, (221.0, 211.0, 192.0), a)
 
-    # Gently curved open book pages (left and right halves)
+    # Gently arched left & right open book pages
     dx = abs(u - 0.5)
-    # Slight upward arch in the middle of each page, dipping into the center spine
-    arch = 0.024 * math.sin(clamp(dx / 0.32, 0.0, 1.0) * math.pi)
-    spine_dip = 0.018 * math.exp(-((dx / 0.055) ** 2))
-    v_top = 0.295 - arch + spine_dip
-    v_bot = 0.725 - arch * 0.6 + spine_dip * 0.9
+    arch = 0.022 * math.sin(clamp(dx / 0.305, 0.0, 1.0) * math.pi)
+    spine_dip = 0.032 * math.exp(-((dx / 0.065) ** 2))
+    v_top = 0.278 - arch + spine_dip
+    v_bot = 0.706 - arch * 0.55 + spine_dip * 0.75
 
-    in_page_x = 0.315 - dx
+    in_page_x = 0.305 - dx
     in_page_y = min(v - v_top, v_bot - v)
     page_d = -min(in_page_x, in_page_y)
 
     if page_d < 0.01:
         a = 1.0 - smoothstep(-0.003, 0.004, page_d)
-        # Paper color with subtle gutter shadow near center spine
-        gutter = math.exp(-((dx / 0.052) ** 2))
-        paper_base = (252.0, 247.0, 236.0)
-        paper_gutter = (205.0, 195.0, 178.0)
+        gutter = math.exp(-((dx / 0.055) ** 2))
+        if u < 0.5:
+            paper_base = (249.0, 244.0, 233.0)
+        else:
+            paper_base = (241.0, 234.0, 220.0)
+        paper_gutter = (206.0, 196.0, 179.0)
         paper = (
-            lerp(paper_base[0], paper_gutter[0], gutter * 0.75),
-            lerp(paper_base[1], paper_gutter[1], gutter * 0.75),
-            lerp(paper_base[2], paper_gutter[2], gutter * 0.75),
-        )
-        # Slight warm gradient from top-left to bottom-right
-        tint = (u - 0.5) * 8.0 + (v - 0.5) * 10.0
-        paper = (
-            clamp(paper[0] - tint * 0.4, 0.0, 255.0),
-            clamp(paper[1] - tint * 0.5, 0.0, 255.0),
-            clamp(paper[2] - tint * 0.7, 0.0, 255.0),
+            lerp(paper_base[0], paper_gutter[0], gutter * 0.55),
+            lerp(paper_base[1], paper_gutter[1], gutter * 0.55),
+            lerp(paper_base[2], paper_gutter[2], gutter * 0.55),
         )
         col = blend(col, paper, a)
 
-        # Crisp center crease line
-        crease_d = dx - 0.0045
+        # Crisp center spine crease
+        crease_d = dx - 0.006
         if crease_d < 0.008:
-            ca = (1.0 - smoothstep(-0.002, 0.004, crease_d)) * a * 0.45
-            col = blend(col, (120.0, 110.0, 96.0), ca)
+            ca = (1.0 - smoothstep(-0.002, 0.004, crease_d)) * a * 0.58
+            col = blend(col, (122.0, 112.0, 98.0), ca)
 
-        # Left page typographic lines (clean editorial bars)
-        if u < 0.475 and u > 0.22:
-            # Chapter header bar (short accented)
-            ly0 = 0.365 - arch * 0.85
-            if abs(v - ly0) < 0.016 and u >= 0.245 and u <= 0.385:
-                d_bar = sdf_rounded_box(u, v, 0.315, ly0, 0.070, 0.010, 0.005)
-                ba = (1.0 - smoothstep(-0.002, 0.003, d_bar)) * a
-                col = blend(col, (48.0, 68.0, 94.0), ba * 0.90)
+        # Left page minimal editorial typographic bars
+        if 0.225 < u < 0.470:
+            # Chapter title bar (slate accent)
+            ly0 = 0.365 - arch * 0.75
+            d_hdr = sdf_rounded_box(u, v, 0.318, ly0, 0.072, 0.013, 0.005)
+            if d_hdr < 0.008:
+                ba = (1.0 - smoothstep(-0.002, 0.003, d_hdr)) * a
+                col = blend(col, (44.0, 68.0, 94.0), ba * 0.92)
 
-            # Body text lines
-            line_widths = [0.200, 0.195, 0.200, 0.180, 0.200, 0.150]
-            for idx, lw in enumerate(line_widths):
-                ly = 0.425 + idx * 0.044 - arch * 0.78
-                cx = 0.245 + lw * 0.5
-                d_bar = sdf_rounded_box(u, v, cx, ly, lw * 0.5, 0.0075, 0.004)
+            # 4 crisp body text bars
+            l_widths = [0.195, 0.190, 0.195, 0.140]
+            for idx, lw in enumerate(l_widths):
+                ly = 0.438 + idx * 0.056 - arch * 0.65
+                cx = 0.246 + lw * 0.5
+                d_bar = sdf_rounded_box(u, v, cx, ly, lw * 0.5, 0.011, 0.004)
                 if d_bar < 0.008:
                     ba = (1.0 - smoothstep(-0.002, 0.003, d_bar)) * a
-                    col = blend(col, (92.0, 102.0, 114.0), ba * 0.78)
+                    col = blend(col, (98.0, 108.0, 120.0), ba * 0.78)
 
-        # Right page typographic lines + subtle figure block
-        if u > 0.525 and u < 0.78:
-            # Upper illustration / drop-cap block
-            fig_y = 0.425 - arch * 0.82
-            d_fig = sdf_rounded_box(u, v, 0.650, fig_y, 0.095, 0.062, 0.012)
-            if d_fig < 0.008:
-                fa = (1.0 - smoothstep(-0.002, 0.003, d_fig)) * a
-                col = blend(col, (226.0, 217.0, 200.0), fa)
-                # Minimal geometric mountain/sun emblem inside illustration
-                sun_d = math.hypot(u - 0.695, v - (fig_y - 0.022)) - 0.016
-                if sun_d < 0.006:
-                    sa = (1.0 - smoothstep(-0.002, 0.003, sun_d)) * fa
-                    col = blend(col, (206.0, 96.0, 70.0), sa * 0.85)
-                # Mountain triangle silhouette
-                if v > fig_y - 0.01 and v < fig_y + 0.045:
-                    m_h = (fig_y + 0.045) - v
-                    m1 = abs(u - 0.625) - (0.055 - m_h * 0.95)
-                    m2 = abs(u - 0.680) - (0.042 - m_h * 0.90)
-                    md = min(m1, m2)
-                    if md < 0.006:
-                        ma = (1.0 - smoothstep(-0.002, 0.003, md)) * fa
-                        col = blend(col, (64.0, 90.0, 118.0), ma * 0.85)
-
-            # Lower body lines on right page
-            r_widths = [0.195, 0.190, 0.195, 0.140]
+        # Right page minimal editorial typographic bars (below ribbon)
+        if 0.530 < u < 0.775:
+            r_widths = [0.190, 0.190, 0.185, 0.132]
             for idx, lw in enumerate(r_widths):
-                ly = 0.535 + idx * 0.044 - arch * 0.75
-                cx = 0.555 + lw * 0.5
-                d_bar = sdf_rounded_box(u, v, cx, ly, lw * 0.5, 0.0075, 0.004)
+                ly = 0.438 + idx * 0.056 - arch * 0.65
+                cx = 0.560 + lw * 0.5
+                d_bar = sdf_rounded_box(u, v, cx, ly, lw * 0.5, 0.011, 0.004)
                 if d_bar < 0.008:
                     ba = (1.0 - smoothstep(-0.002, 0.003, d_bar)) * a
-                    col = blend(col, (92.0, 102.0, 114.0), ba * 0.78)
+                    col = blend(col, (98.0, 108.0, 120.0), ba * 0.78)
 
-    # Terracotta / vermilion bookmark ribbon emerging from top spine
-    rib_cx = 0.562
-    rib_hw = 0.030
-    rib_top = 0.255
-    rib_bot = 0.435
-    # Swallowtail notch at bottom of ribbon
-    notch_y = rib_bot - (rib_hw - abs(u - rib_cx)) * 0.82
+    # Terracotta geometric bookmark ribbon emerging cleanly from top spine
+    rib_cx = 0.581
+    rib_hw = 0.036
+    rib_top = 0.235
+    rib_bot = 0.415
+    notch_y = rib_bot - (rib_hw - abs(u - rib_cx)) * 0.85
     in_rib_x = rib_hw - abs(u - rib_cx)
     in_rib_y = min(v - rib_top, notch_y - v)
     rib_d = -min(in_rib_x, in_rib_y)
-    if rib_d < 0.012:
-        # Subtle shadow behind ribbon
-        rsh_a = (1.0 - smoothstep(-0.002, 0.010, rib_d)) * 0.22
-        col = blend(col, (20.0, 18.0, 18.0), rsh_a)
-    if rib_d < 0.006:
+    if rib_d < 0.008:
         ra = 1.0 - smoothstep(-0.002, 0.003, rib_d)
-        # Ribbon shading (highlight on left edge, deeper tone on right)
-        shade = (u - (rib_cx - rib_hw)) / (2.0 * rib_hw)
+        shade = clamp((u - (rib_cx - rib_hw)) / (2.0 * rib_hw), 0.0, 1.0)
         rib_col = (
-            lerp(222.0, 182.0, shade),
-            lerp(88.0, 60.0, shade),
-            lerp(64.0, 46.0, shade),
+            lerp(214.0, 186.0, shade),
+            lerp(94.0, 72.0, shade),
+            lerp(66.0, 50.0, shade),
         )
         col = blend(col, rib_col, ra)
 

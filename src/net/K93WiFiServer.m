@@ -15,6 +15,7 @@
 #import "K93FontManager.h"
 #import "K93SFNTValidator.h"
 #import "K93StarDictManager.h"
+#import "K93HTTPClient.h"
 
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
@@ -269,7 +270,7 @@ static NSString *k93_app_version(void) {
     if ([ver isKindOfClass:[NSString class]] && ver.length > 0) {
         return ver;
     }
-    return @"0.7.0";
+    return @"0.8.0";
 }
 
 static BOOL k93_is_supported_book_filename(NSString *name) {
@@ -1373,11 +1374,13 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
         [self handleDownloadBookFD:fd encodedName:mid];
     } else if ([method isEqualToString:@"POST"] && ([path isEqualToString:@"/upload"] || [path isEqualToString:@"/api/upload"])) {
         [self handleUploadFD:fd headers:headers initialBody:initialBody initialBodyLen:initialBodyLen];
+    } else if ([method isEqualToString:@"GET"] && [path isEqualToString:@"/api/collections"]) {
+        [self handleGetCollectionsFD:fd];
     } else if ([method isEqualToString:@"POST"] && [path isEqualToString:@"/api/books/batch"]) {
         [self handleBatchUpdateBooksFD:fd headers:headers initialBody:initialBody initialBodyLen:initialBodyLen];
     } else if ([method isEqualToString:@"POST"] && [path hasPrefix:@"/api/books/"] && [path hasSuffix:@"/reset-progress"]) {
         NSString *mid = [path substringWithRange:NSMakeRange(11, path.length - 11 - 15)];
-        [self handleResetProgressFD:fd encodedName:mid];
+        [self handleResetProgressFD:fd encodedName:mid headers:headers initialBody:initialBody initialBodyLen:initialBodyLen];
     } else if ([method isEqualToString:@"PUT"] && [path hasPrefix:@"/api/books/"] && [path hasSuffix:@"/cover"]) {
         NSString *mid = [path substringWithRange:NSMakeRange(11, path.length - 11 - 6)];
         [self handleUpdateBookCoverFD:fd bookIdentifier:mid headers:headers initialBody:initialBody initialBodyLen:initialBodyLen];
@@ -1393,6 +1396,8 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
         [self handleDeleteBookFD:fd encodedName:[path substringFromIndex:11]];
     } else if ([method isEqualToString:@"GET"] && [path isEqualToString:@"/api/fonts"]) {
         [self handleGetFontsFD:fd];
+    } else if ([method isEqualToString:@"POST"] && [path isEqualToString:@"/api/fonts/import"]) {
+        [self handleImportCuratedFontFD:fd headers:headers initialBody:initialBody initialBodyLen:initialBodyLen];
     } else if ([method isEqualToString:@"POST"] && [path isEqualToString:@"/api/fonts"]) {
         [self handleUploadFontFD:fd headers:headers initialBody:initialBody initialBodyLen:initialBodyLen];
     } else if ([method isEqualToString:@"DELETE"] && ([path isEqualToString:@"/api/fonts"] || [path hasPrefix:@"/api/fonts/"])) {
@@ -1400,6 +1405,8 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
         [self handleDeleteFontFD:fd identifier:ident queryParams:queryParams];
     } else if ([method isEqualToString:@"GET"] && [path isEqualToString:@"/api/dicts"]) {
         [self handleGetDictsFD:fd];
+    } else if ([method isEqualToString:@"POST"] && [path isEqualToString:@"/api/dicts/wikdict"]) {
+        [self handleDownloadWikDictFD:fd headers:headers initialBody:initialBody initialBodyLen:initialBodyLen];
     } else if ([method isEqualToString:@"POST"] && [path isEqualToString:@"/api/dicts"]) {
         [self handleUploadDictsFD:fd headers:headers initialBody:initialBody initialBodyLen:initialBodyLen];
     } else if ([method isEqualToString:@"DELETE"] && ([path isEqualToString:@"/api/dicts"] || [path hasPrefix:@"/api/dicts/"])) {
@@ -1407,6 +1414,10 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
         [self handleDeleteDictFD:fd basename:ident queryParams:queryParams];
     } else if ([method isEqualToString:@"GET"] && [path isEqualToString:@"/api/stats"]) {
         [self handleGetStatsFD:fd queryParams:queryParams];
+    } else if ([method isEqualToString:@"POST"] && [path isEqualToString:@"/api/stats/reset"]) {
+        [self handleResetStatsFD:fd headers:headers initialBody:initialBody initialBodyLen:initialBodyLen];
+    } else if ([method isEqualToString:@"DELETE"] && [path hasPrefix:@"/api/stats/day/"]) {
+        [self handleDeleteStatsDayFD:fd isoDate:[path substringFromIndex:15]];
     } else if ([method isEqualToString:@"GET"] && [path isEqualToString:@"/api/bookmarks"]) {
         [self handleGetBookmarksFD:fd query:queryParams[@"q"]];
     } else if ([method isEqualToString:@"GET"] && [path isEqualToString:@"/api/bookmarks/export"]) {
@@ -1539,7 +1550,7 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
     }
 
     K93CacheStats *cacheStats = [[K93LibraryManager sharedManager] cacheStats];
-    NSInteger schemaVer = [K93Database sharedDatabase].schemaVersion;
+    NSInteger schemaVer = [self activeDatabase].schemaVersion;
 
     NSDictionary *payload = @{
         @"ok": @YES,
@@ -1706,7 +1717,7 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
     NSString *snapPath = [tmpDir stringByAppendingPathComponent:@"library.sqlite"];
     NSString *zipPath = [tmpDir stringByAppendingPathComponent:@"K93Reader-Backup.zip"];
 
-    K93Database *db = [K93Database sharedDatabase];
+    K93Database *db = [self activeDatabase];
     NSError *bkErr = nil;
     BOOL hasDB = [db backupDatabaseToPath:snapPath error:&bkErr];
     if (!hasDB) {
@@ -1883,7 +1894,7 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
         }
 
         NSError *rstErr = nil;
-        BOOL restored = [[K93Database sharedDatabase] restoreDatabaseFromPath:extractedDB error:&rstErr];
+        BOOL restored = [[self activeDatabase] restoreDatabaseFromPath:extractedDB error:&rstErr];
         if (!restored) {
             mz_zip_reader_end(&zip);
             [fm removeItemAtPath:tmpDir error:nil];
@@ -2011,7 +2022,7 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
         return;
     }
 
-    K93Database *db = [K93Database sharedDatabase];
+    K93Database *db = [self activeDatabase];
     K93Book *book = [db bookForPath:fullPath];
     if (!book) {
         book = [[K93LibraryManager sharedManager] refreshBookAtPath:fullPath];
@@ -2047,24 +2058,37 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
     });
 }
 
-- (void)handleResetProgressFD:(int)fd encodedName:(NSString *)encodedName {
+- (void)handleResetProgressFD:(int)fd
+                  encodedName:(NSString *)encodedName
+                      headers:(NSDictionary<NSString *, NSString *> *)headers
+                  initialBody:(const uint8_t *)initialBody
+               initialBodyLen:(size_t)initialBodyLen {
     NSString *safeName = k93_validate_book_url_name(encodedName);
     if (!safeName) {
         k93_send_error(fd, 400, "Bad Request", @"invalid or unsafe filename");
         return;
     }
+    BOOL alsoResetStats = NO;
+    if (headers[@"content-length"] && [headers[@"content-length"] longLongValue] > 0) {
+        NSDictionary *body = [self readJSONDictionaryFromFD:fd headers:headers initialBody:initialBody initialBodyLen:initialBodyLen];
+        if (!body) return;
+        id rawRS = body[@"alsoResetStats"] ?: body[@"resetStats"];
+        if ([rawRS isKindOfClass:[NSNumber class]]) {
+            alsoResetStats = [(NSNumber *)rawRS boolValue];
+        }
+    }
     NSString *fullPath = [self.rootDirectory stringByAppendingPathComponent:safeName];
-    K93Database *db = [K93Database sharedDatabase];
+    K93Database *db = [self activeDatabase];
     K93Book *book = [db bookForPath:fullPath];
     if (!book || book.bookId <= 0) {
         k93_send_error(fd, 404, "Not Found", @"book not found in database");
         return;
     }
-    if (![db resetProgressForBookId:book.bookId]) {
+    if (![db resetProgressForBookId:book.bookId alsoResetStats:alsoResetStats]) {
         k93_send_error(fd, 500, "Internal Server Error", @"failed to reset progress");
         return;
     }
-    k93_send_json_obj(fd, 200, "OK", @{@"ok": @YES, @"name": safeName});
+    k93_send_json_obj(fd, 200, "OK", @{@"ok": @YES, @"name": safeName, @"alsoResetStats": @(alsoResetStats)});
     dispatch_async(dispatch_get_main_queue(), ^{
         [[NSNotificationCenter defaultCenter] postNotificationName:K93LibraryDidChangeNotification object:nil];
     });
@@ -2202,7 +2226,7 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
     }
 
     /* Populate folder_relpath and derived series_name in SQLite for uploaded books. */
-    K93Database *db = [K93Database sharedDatabase];
+    K93Database *db = [self activeDatabase];
     BOOL isSharedLibraryRoot = [[self.rootDirectory stringByStandardizingPath]
                                 isEqualToString:[[K93LibraryManager sharedManager].rootDirectory stringByStandardizingPath]];
     for (NSDictionary *entry in completedFiles) {
@@ -2289,7 +2313,7 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
         return;
     }
 
-    K93Database *db = [K93Database sharedDatabase];
+    K93Database *db = [self activeDatabase];
     K93Book *book = nil;
     NSCharacterSet *nonDigits = [[NSCharacterSet decimalDigitCharacterSet] invertedSet];
     if ([bookIdentifier rangeOfCharacterFromSet:nonDigits].location == NSNotFound) {
@@ -2379,7 +2403,26 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
     return self.starDictManager ?: [K93StarDictManager sharedManager];
 }
 
-#pragma mark - Batch Book Updates (POST /api/books/batch)
+#pragma mark - Collections & Batch Book Updates (/api/collections, /api/books/batch)
+
+- (void)handleGetCollectionsFD:(int)fd {
+    K93Database *db = [self activeDatabase];
+    NSArray<NSString *> *names = [db allCollectionNames] ?: @[];
+    NSArray<K93Collection *> *cols = [db allCollections] ?: @[];
+    NSMutableArray<NSDictionary *> *items = [NSMutableArray arrayWithCapacity:cols.count];
+    for (K93Collection *c in cols) {
+        [items addObject:@{
+            @"id": @(c.collectionId),
+            @"name": c.name ?: @"",
+            @"bookCount": @(c.bookCount)
+        }];
+    }
+    k93_send_json_obj(fd, 200, "OK", @{
+        @"ok": @YES,
+        @"collections": names,
+        @"items": items
+    });
+}
 
 - (void)handleBatchUpdateBooksFD:(int)fd
                          headers:(NSDictionary<NSString *, NSString *> *)headers
@@ -2470,10 +2513,24 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
         return;
     }
 
+    BOOL isSettingUnread = (readingStatus != nil && readingStatus.integerValue == K93ReadingStatusUnread);
+    BOOL resetProgress = isSettingUnread;
+    id rawResetProg = body[@"resetProgress"] ?: body[@"reset_progress"];
+    if ([rawResetProg isKindOfClass:[NSNumber class]]) {
+        resetProgress = [(NSNumber *)rawResetProg boolValue];
+    }
+    BOOL alsoResetStats = NO;
+    id rawResetStats = body[@"alsoResetStats"] ?: body[@"resetStats"] ?: body[@"also_reset_stats"];
+    if ([rawResetStats isKindOfClass:[NSNumber class]]) {
+        alsoResetStats = [(NSNumber *)rawResetStats boolValue];
+    }
+
     NSInteger updated = [[self activeDatabase] batchUpdateBookIds:bookIds
                                                        seriesName:seriesName
                                                     readingStatus:readingStatus
-                                                   collectionName:collectionName];
+                                                   collectionName:collectionName
+                                          resetProgressWhenUnread:resetProgress
+                                                   alsoResetStats:alsoResetStats];
     if (updated < 0) {
         k93_send_error(fd, 500, "Internal Server Error", @"Batch update transaction failed");
         return;
@@ -2481,7 +2538,9 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
 
     k93_send_json_obj(fd, 200, "OK", @{
         @"ok": @YES,
-        @"updatedCount": @(updated)
+        @"updatedCount": @(updated),
+        @"resetProgress": @(isSettingUnread && resetProgress),
+        @"alsoResetStats": @(isSettingUnread && resetProgress && alsoResetStats)
     });
 
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -2494,11 +2553,65 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
 - (void)handleGetDictsFD:(int)fd {
     K93StarDictManager *mgr = [self activeStarDictManager];
     NSArray<NSDictionary<NSString *, id> *> *dicts = [mgr dictionariesJSONArray] ?: @[];
+    NSArray<NSDictionary<NSString *, id> *> *wikdict = [mgr wikDictCatalogWithStatus] ?: @[];
     k93_send_json_obj(fd, 200, "OK", @{
         @"ok": @YES,
         @"dictsDir": mgr.dictionariesDirectory ?: @"",
         @"totalResidentBytes": @([mgr totalResidentBytes]),
-        @"dictionaries": dicts
+        @"dictionaries": dicts,
+        @"wikdictCatalog": wikdict
+    });
+}
+
+- (void)handleDownloadWikDictFD:(int)fd
+                        headers:(NSDictionary<NSString *, NSString *> *)headers
+                    initialBody:(const uint8_t *)initialBody
+                 initialBodyLen:(size_t)initialBodyLen {
+    NSDictionary *body = [self readJSONDictionaryFromFD:fd headers:headers initialBody:initialBody initialBodyLen:initialBodyLen];
+    if (!body) return;
+
+    NSString *rawPair = [body[@"pair"] isKindOfClass:[NSString class]] ? body[@"pair"] : @"";
+    NSString *pair = [[rawPair stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
+    if (pair.length == 0 || ![K93StarDictManager wikDictURLStringForPair:pair]) {
+        k93_send_error(fd, 400, "Bad Request", @"Unsupported WikDict language pair");
+        return;
+    }
+
+    struct timeval tv;
+    tv.tv_sec = 180;
+    tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    K93StarDictManager *mgr = [self activeStarDictManager];
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block BOOL dlOK = NO;
+    __block NSString *dlBase = nil;
+    __block NSError *dlErr = nil;
+
+    [mgr downloadWikDictPair:pair completion:^(BOOL success, NSString * _Nullable installedBasename, NSError * _Nullable error) {
+        dlOK = success;
+        dlBase = [installedBasename copy];
+        dlErr = error;
+        dispatch_semaphore_signal(sem);
+    }];
+
+    long waitRes = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(180.0 * NSEC_PER_SEC)));
+    if (waitRes != 0) {
+        k93_send_error(fd, 504, "Gateway Timeout", @"WikDict download timed out");
+        return;
+    }
+    if (!dlOK) {
+        k93_send_error(fd, 502, "Bad Gateway", dlErr.localizedDescription ?: @"WikDict download failed");
+        return;
+    }
+
+    k93_send_json_obj(fd, 200, "OK", @{
+        @"ok": @YES,
+        @"pair": pair,
+        @"basename": dlBase ?: @"",
+        @"totalResidentBytes": @([mgr totalResidentBytes]),
+        @"dictionaries": [mgr dictionariesJSONArray] ?: @[],
+        @"wikdictCatalog": [mgr wikDictCatalogWithStatus] ?: @[]
     });
 }
 
@@ -2701,11 +2814,30 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
     });
 }
 
-#pragma mark - Reading Stats Endpoint (GET /api/stats)
+#pragma mark - Reading Stats Endpoints (/api/stats, /api/stats/reset, /api/stats/day/:date)
+
++ (BOOL)isValidISODateString:(nullable NSString *)dateStr {
+    if (!dateStr || dateStr.length != 10) return NO;
+    const char *s = dateStr.UTF8String;
+    if (!s || strlen(s) != 10) return NO;
+    if (s[4] != '-' || s[7] != '-') return NO;
+    for (int i = 0; i < 10; i++) {
+        if (i == 4 || i == 7) continue;
+        if (s[i] < '0' || s[i] > '9') return NO;
+    }
+    int year = (s[0] - '0') * 1000 + (s[1] - '0') * 100 + (s[2] - '0') * 10 + (s[3] - '0');
+    int month = (s[5] - '0') * 10 + (s[6] - '0');
+    int day = (s[8] - '0') * 10 + (s[9] - '0');
+    if (year < 1970 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) {
+        return NO;
+    }
+    return YES;
+}
 
 - (void)handleGetStatsFD:(int)fd queryParams:(NSDictionary<NSString *, NSString *> *)queryParams {
     (void)queryParams;
-    K93ReadingStatsSummary *summary = [[self activeDatabase] readingStatsSummary];
+    K93Database *db = [self activeDatabase];
+    K93ReadingStatsSummary *summary = [db readingStatsSummary];
     NSMutableDictionary *payload = summary
         ? [[summary toJSONDictionary] mutableCopy]
         : [@{
@@ -2718,15 +2850,171 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
             @"daily": @[],
             @"topBooks": @[]
         } mutableCopy];
+    NSArray<K93DailyReadingBucket *> *history = [db dailyReadingStatEntriesWithLimit:90] ?: @[];
+    NSMutableArray<NSDictionary *> *histJSON = [NSMutableArray arrayWithCapacity:history.count];
+    for (K93DailyReadingBucket *b in history) {
+        [histJSON addObject:[b toJSONDictionary]];
+    }
+    payload[@"dailyHistory"] = histJSON;
     payload[@"ok"] = @YES;
     k93_send_json_obj(fd, 200, "OK", payload);
 }
 
-#pragma mark - Custom Fonts Endpoints (/api/fonts)
+- (void)handleResetStatsFD:(int)fd
+                   headers:(NSDictionary<NSString *, NSString *> *)headers
+               initialBody:(const uint8_t *)initialBody
+            initialBodyLen:(size_t)initialBodyLen {
+    NSDictionary *body = [self readJSONDictionaryFromFD:fd headers:headers initialBody:initialBody initialBodyLen:initialBodyLen];
+    if (!body) return;
+
+    K93Database *db = [self activeDatabase];
+    id rawBookId = body[@"bookId"] ?: body[@"book_id"];
+    int64_t bookId = 0;
+    if ([rawBookId isKindOfClass:[NSNumber class]]) {
+        bookId = [(NSNumber *)rawBookId longLongValue];
+    } else if ([rawBookId isKindOfClass:[NSString class]]) {
+        bookId = [(NSString *)rawBookId longLongValue];
+    }
+
+    if (bookId > 0) {
+        if (![db resetReadingStatsForBookId:bookId]) {
+            k93_send_error(fd, 500, "Internal Server Error", @"Failed to reset reading stats for book");
+            return;
+        }
+        k93_send_json_obj(fd, 200, "OK", @{
+            @"ok": @YES,
+            @"scope": @"book",
+            @"bookId": @(bookId)
+        });
+        return;
+    }
+
+    if (![db resetAllReadingStats]) {
+        k93_send_error(fd, 500, "Internal Server Error", @"Failed to reset all reading stats");
+        return;
+    }
+    k93_send_json_obj(fd, 200, "OK", @{
+        @"ok": @YES,
+        @"scope": @"all"
+    });
+}
+
+- (void)handleDeleteStatsDayFD:(int)fd isoDate:(NSString *)rawDate {
+    NSString *decoded = [[rawDate stringByRemovingPercentEncoding] ?: rawDate
+                         stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (![K93WiFiServer isValidISODateString:decoded]) {
+        k93_send_error(fd, 400, "Bad Request", @"Invalid ISO date (expected YYYY-MM-DD)");
+        return;
+    }
+    if (![[self activeDatabase] deleteReadingStatsForISODate:decoded]) {
+        k93_send_error(fd, 500, "Internal Server Error", @"Failed to delete reading stats for date");
+        return;
+    }
+    k93_send_json_obj(fd, 200, "OK", @{
+        @"ok": @YES,
+        @"deletedDate": decoded
+    });
+}
+
+#pragma mark - Custom Fonts & Curated Static Google Fonts (/api/fonts, /api/fonts/import)
+
++ (NSArray<NSDictionary<NSString *, id> *> *)curatedStaticFontCatalog {
+    static NSArray<NSDictionary<NSString *, id> *> *sCatalog = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        sCatalog = @[
+            @{
+                @"id": @"ptserif",
+                @"name": @"PT Serif",
+                @"category": @"Serif",
+                @"scripts": @"Latin / Cyrillic / Polish",
+                @"license": @"OFL",
+                @"urls": @[
+                    @"https://raw.githubusercontent.com/google/fonts/main/ofl/ptserif/PT_Serif-Web-Regular.ttf",
+                    @"https://raw.githubusercontent.com/google/fonts/main/ofl/ptserif/PT_Serif-Web-Bold.ttf",
+                    @"https://raw.githubusercontent.com/google/fonts/main/ofl/ptserif/PT_Serif-Web-Italic.ttf",
+                    @"https://raw.githubusercontent.com/google/fonts/main/ofl/ptserif/PT_Serif-Web-BoldItalic.ttf"
+                ]
+            },
+            @{
+                @"id": @"ibmplexserif",
+                @"name": @"IBM Plex Serif",
+                @"category": @"Editorial Serif",
+                @"scripts": @"Latin / Polish",
+                @"license": @"OFL",
+                @"urls": @[
+                    @"https://raw.githubusercontent.com/google/fonts/main/ofl/ibmplexserif/IBMPlexSerif-Regular.ttf",
+                    @"https://raw.githubusercontent.com/google/fonts/main/ofl/ibmplexserif/IBMPlexSerif-Bold.ttf",
+                    @"https://raw.githubusercontent.com/google/fonts/main/ofl/ibmplexserif/IBMPlexSerif-Italic.ttf",
+                    @"https://raw.githubusercontent.com/google/fonts/main/ofl/ibmplexserif/IBMPlexSerif-BoldItalic.ttf"
+                ]
+            },
+            @{
+                @"id": @"gentiumbookplus",
+                @"name": @"Gentium Book Plus",
+                @"category": @"Book Serif",
+                @"scripts": @"Latin / Cyrillic / Greek",
+                @"license": @"OFL",
+                @"urls": @[
+                    @"https://raw.githubusercontent.com/google/fonts/main/ofl/gentiumbookplus/GentiumBookPlus-Regular.ttf",
+                    @"https://raw.githubusercontent.com/google/fonts/main/ofl/gentiumbookplus/GentiumBookPlus-Bold.ttf",
+                    @"https://raw.githubusercontent.com/google/fonts/main/ofl/gentiumbookplus/GentiumBookPlus-Italic.ttf",
+                    @"https://raw.githubusercontent.com/google/fonts/main/ofl/gentiumbookplus/GentiumBookPlus-BoldItalic.ttf"
+                ]
+            },
+            @{
+                @"id": @"spectral",
+                @"name": @"Spectral",
+                @"category": @"Screen Serif",
+                @"scripts": @"Latin / Cyrillic / Polish",
+                @"license": @"OFL",
+                @"urls": @[
+                    @"https://raw.githubusercontent.com/google/fonts/main/ofl/spectral/Spectral-Regular.ttf",
+                    @"https://raw.githubusercontent.com/google/fonts/main/ofl/spectral/Spectral-Bold.ttf",
+                    @"https://raw.githubusercontent.com/google/fonts/main/ofl/spectral/Spectral-Italic.ttf",
+                    @"https://raw.githubusercontent.com/google/fonts/main/ofl/spectral/Spectral-BoldItalic.ttf"
+                ]
+            },
+            @{
+                @"id": @"crimsontext",
+                @"name": @"Crimson Text",
+                @"category": @"Old-Style Serif",
+                @"scripts": @"Latin",
+                @"license": @"OFL",
+                @"urls": @[
+                    @"https://raw.githubusercontent.com/google/fonts/main/ofl/crimsontext/CrimsonText-Regular.ttf",
+                    @"https://raw.githubusercontent.com/google/fonts/main/ofl/crimsontext/CrimsonText-Bold.ttf",
+                    @"https://raw.githubusercontent.com/google/fonts/main/ofl/crimsontext/CrimsonText-Italic.ttf",
+                    @"https://raw.githubusercontent.com/google/fonts/main/ofl/crimsontext/CrimsonText-BoldItalic.ttf"
+                ]
+            },
+            @{
+                @"id": @"ptsans",
+                @"name": @"PT Sans",
+                @"category": @"Humanist Sans",
+                @"scripts": @"Latin / Cyrillic / Polish",
+                @"license": @"OFL",
+                @"urls": @[
+                    @"https://raw.githubusercontent.com/google/fonts/main/ofl/ptsans/PT_Sans-Web-Regular.ttf",
+                    @"https://raw.githubusercontent.com/google/fonts/main/ofl/ptsans/PT_Sans-Web-Bold.ttf",
+                    @"https://raw.githubusercontent.com/google/fonts/main/ofl/ptsans/PT_Sans-Web-Italic.ttf",
+                    @"https://raw.githubusercontent.com/google/fonts/main/ofl/ptsans/PT_Sans-Web-BoldItalic.ttf"
+                ]
+            }
+        ];
+    });
+    return sCatalog;
+}
 
 - (void)handleGetFontsFD:(int)fd {
     NSArray<K93CustomFontRecord *> *records = [K93FontManager installedCustomFontRecords];
     NSSet<NSURL *> *regSet = [NSSet setWithArray:[K93FontManager registeredCustomFontURLs]];
+    NSArray<NSString *> *customFams = [K93FontManager customFontFamilies] ?: @[];
+    NSMutableSet<NSString *> *installedLower = [NSMutableSet setWithCapacity:customFams.count];
+    for (NSString *cf in customFams) {
+        [installedLower addObject:cf.lowercaseString];
+    }
+
     NSMutableArray<NSDictionary *> *arr = [NSMutableArray arrayWithCapacity:records.count];
     for (K93CustomFontRecord *r in records) {
         NSURL *u = r.filePath.length > 0 ? [[NSURL fileURLWithPath:r.filePath] URLByStandardizingPath] : nil;
@@ -2741,12 +3029,179 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
             @"registered": @(u != nil && [regSet containsObject:u])
         }];
     }
+
+    NSArray<NSDictionary<NSString *, id> *> *catalog = [K93WiFiServer curatedStaticFontCatalog];
+    NSMutableArray<NSDictionary *> *curatedOut = [NSMutableArray arrayWithCapacity:catalog.count];
+    for (NSDictionary *entry in catalog) {
+        NSString *name = entry[@"name"] ?: @"";
+        NSArray *urls = entry[@"urls"];
+        [curatedOut addObject:@{
+            @"id": entry[@"id"] ?: @"",
+            @"name": name,
+            @"category": entry[@"category"] ?: @"",
+            @"scripts": entry[@"scripts"] ?: @"",
+            @"license": entry[@"license"] ?: @"OFL",
+            @"weightsCount": @(urls.count),
+            @"installed": @([installedLower containsObject:name.lowercaseString])
+        }];
+    }
+
     k93_send_json_obj(fd, 200, "OK", @{
         @"ok": @YES,
         @"activeCustomFamily": [K93FontManager activeCustomFontFamily] ?: @"",
         @"bundled": [K93FontManager bundledFontFamilies] ?: @[],
-        @"customFamilies": [K93FontManager customFontFamilies] ?: @[],
-        @"fonts": arr
+        @"customFamilies": customFams,
+        @"fonts": arr,
+        @"curatedCatalog": curatedOut
+    });
+}
+
+- (void)handleImportCuratedFontFD:(int)fd
+                          headers:(NSDictionary<NSString *, NSString *> *)headers
+                      initialBody:(const uint8_t *)initialBody
+                   initialBodyLen:(size_t)initialBodyLen {
+    NSDictionary *body = [self readJSONDictionaryFromFD:fd headers:headers initialBody:initialBody initialBodyLen:initialBodyLen];
+    if (!body) return;
+
+    NSString *fontId = [body[@"id"] isKindOfClass:[NSString class]]
+        ? [[body[@"id"] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString]
+        : @"";
+    NSString *directURL = [body[@"url"] isKindOfClass:[NSString class]]
+        ? [body[@"url"] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
+        : @"";
+
+    NSArray<NSString *> *urlsToFetch = nil;
+    NSString *displayFamily = @"";
+
+    if (fontId.length > 0) {
+        for (NSDictionary *entry in [K93WiFiServer curatedStaticFontCatalog]) {
+            if ([entry[@"id"] isEqualToString:fontId]) {
+                urlsToFetch = entry[@"urls"];
+                displayFamily = entry[@"name"] ?: fontId;
+                break;
+            }
+        }
+        if (urlsToFetch.count == 0) {
+            k93_send_error(fd, 400, "Bad Request", @"Unknown curated font id");
+            return;
+        }
+    } else if (directURL.length > 0) {
+        NSString *lower = directURL.lowercaseString;
+        BOOL allowedPrefix = [directURL hasPrefix:@"https://raw.githubusercontent.com/google/fonts/"];
+        BOOL allowedExt = ([lower hasSuffix:@".ttf"] || [lower hasSuffix:@".otf"]);
+        if (!allowedPrefix || !allowedExt ||
+            [directURL rangeOfString:@".."].location != NSNotFound ||
+            [directURL rangeOfString:@"?"].location != NSNotFound) {
+            k93_send_error(fd, 400, "Bad Request", @"Only verified static .ttf/.otf files from raw.githubusercontent.com/google/fonts/ are allowed");
+            return;
+        }
+        urlsToFetch = @[directURL];
+        displayFamily = directURL.lastPathComponent;
+    } else {
+        k93_send_error(fd, 400, "Bad Request", @"Provide curated font id or allowed static font url");
+        return;
+    }
+
+    struct timeval tv;
+    tv.tv_sec = 180;
+    tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *tmpDir = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                        [NSString stringWithFormat:@"k93_gfont_%d_%u", getpid(), arc4random()]];
+    if (![fm createDirectoryAtPath:tmpDir withIntermediateDirectories:YES attributes:nil error:nil]) {
+        k93_send_error(fd, 500, "Internal Server Error", @"Failed to create temp font directory");
+        return;
+    }
+
+    NSMutableArray<NSDictionary *> *installed = [NSMutableArray array];
+    NSString *firstError = nil;
+    int firstStatusCode = 502;
+
+    for (NSString *urlStr in urlsToFetch) {
+        NSString *fname = urlStr.lastPathComponent ?: @"font.ttf";
+        NSString *stagedPath = [tmpDir stringByAppendingPathComponent:fname];
+        [fm removeItemAtPath:stagedPath error:nil];
+
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        __block BOOL dlOK = NO;
+        __block NSInteger httpCode = 0;
+        __block NSError *dlErr = nil;
+
+        [[K93HTTPClient sharedClient] downloadURLString:urlStr
+                                             toFilePath:stagedPath
+                                                headers:nil
+                                               progress:nil
+                                             completion:^(BOOL success, NSInteger statusCode, NSError * _Nullable error) {
+            dlOK = success;
+            httpCode = statusCode;
+            dlErr = error;
+            dispatch_semaphore_signal(sem);
+        }];
+
+        long waitRes = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(45.0 * NSEC_PER_SEC)));
+        if (waitRes != 0 || !dlOK || ![fm fileExistsAtPath:stagedPath]) {
+            if (!firstError) {
+                firstError = dlErr.localizedDescription ?:
+                    [NSString stringWithFormat:@"Failed to download %@ (HTTP %ld)", fname, (long)httpCode];
+                firstStatusCode = (waitRes != 0) ? 504 : 502;
+            }
+            [fm removeItemAtPath:stagedPath error:nil];
+            continue;
+        }
+
+        /* Strict K93SFNTValidator check before installation (rejects variable fvar / WOFF / WOFF2). */
+        k93_sfnt_info_t sfntInfo;
+        char errBuf[256];
+        memset(&sfntInfo, 0, sizeof(sfntInfo));
+        errBuf[0] = '\0';
+        k93_sfnt_status_t valSt = k93_sfnt_validate_file(stagedPath.UTF8String, &sfntInfo, errBuf, sizeof(errBuf));
+        if (valSt != K93_SFNT_OK) {
+            if (!firstError) {
+                firstError = errBuf[0] ? [NSString stringWithUTF8String:errBuf] : @"Rejected non-static or corrupt font file";
+                firstStatusCode = 400;
+            }
+            [fm removeItemAtPath:stagedPath error:nil];
+            continue;
+        }
+
+        NSError *installErr = nil;
+        K93CustomFontRecord *saved = [K93FontManager installCustomFontFromPath:stagedPath
+                                                              originalFilename:fname
+                                                                         error:&installErr];
+        [fm removeItemAtPath:stagedPath error:nil];
+        if (!saved) {
+            if (!firstError) {
+                firstError = installErr.localizedDescription ?: @"Font installation rejected";
+                firstStatusCode = 400;
+            }
+            continue;
+        }
+
+        [installed addObject:@{
+            @"id": @(saved.fontId),
+            @"familyName": saved.familyName ?: @"",
+            @"styleName": saved.styleName ?: @"Regular",
+            @"postscriptName": saved.postscriptName ?: @"",
+            @"fileSize": @(saved.fileSize)
+        }];
+    }
+
+    [fm removeItemAtPath:tmpDir error:nil];
+
+    if (installed.count == 0) {
+        const char *stText = (firstStatusCode == 400) ? "Bad Request" :
+                             (firstStatusCode == 504) ? "Gateway Timeout" : "Bad Gateway";
+        k93_send_error(fd, firstStatusCode, stText, firstError ?: @"Unable to import static font");
+        return;
+    }
+
+    k93_send_json_obj(fd, 200, "OK", @{
+        @"ok": @YES,
+        @"familyName": displayFamily,
+        @"installedCount": @(installed.count),
+        @"installed": installed
     });
 }
 
@@ -2924,7 +3379,7 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
         return;
     }
 
-    [[K93Database sharedDatabase] deleteBookAtPath:fullPath];
+    [[self activeDatabase] deleteBookAtPath:fullPath];
     k93_send_json_obj(fd, 200, "OK", @{@"ok": @YES, @"deleted": safeName});
 
     __weak typeof(self) weakSelf = self;
@@ -2946,7 +3401,7 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
 #pragma mark - Bookmarks & Notes Endpoints
 
 - (NSDictionary *)collectBookmarksAndHighlightsFilteredBy:(nullable NSString *)query {
-    K93Database *db = [K93Database sharedDatabase];
+    K93Database *db = [self activeDatabase];
     NSArray<K93Book *> *books = [db allBooksSortedBy:K93SortOrderTitle searchQuery:nil];
     NSMutableDictionary<NSNumber *, K93Book *> *bookById = [NSMutableDictionary dictionary];
     for (K93Book *b in books) {
@@ -3043,7 +3498,7 @@ static int k93_on_upload_file_end(const char *sanitized_filename,
 
 - (void)handleExportHighlightsFD:(int)fd format:(nullable NSString *)format {
     NSString *fmt = format.lowercaseString.length > 0 ? format.lowercaseString : @"json";
-    NSArray<K93ExportableNote *> *notes = [[K93Database sharedDatabase] allExportableNotesAndHighlights] ?: @[];
+    NSArray<K93ExportableNote *> *notes = [[self activeDatabase] allExportableNotesAndHighlights] ?: @[];
     double nowEpoch = [[NSDate date] timeIntervalSince1970];
 
     if ([fmt isEqualToString:@"json"]) {

@@ -22,6 +22,9 @@ NS_ASSUME_NONNULL_BEGIN
 /* Synchronous cache lookup only (nil if not yet rendered). */
 - (nullable UIImage *)cachedCoverImageForBook:(K93Book *)book size:(CGSize)size;
 
+/* Evicts all cached sizes for a specific book from the in-memory LRU. */
+- (void)evictCoverForBook:(K93Book *)book;
+
 /* Clears in-memory generated cover cache. */
 - (void)clearCache;
 

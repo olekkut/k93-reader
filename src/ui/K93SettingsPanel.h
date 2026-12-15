@@ -39,6 +39,10 @@ typedef void (^K93SettingsChangedBlock)(K93BookSettings *settings);
 @property (nonatomic, assign) K93TapProfile tapProfile;
 @property (nonatomic, copy, nullable) void (^onTapProfileChanged)(K93TapProfile profile);
 
+/* v0.8.0 Optional Right Screen-Edge Gesture preference (Off default / Font Size / Page Scrub). */
+@property (nonatomic, assign) K93RightEdgeGesture rightEdgeGesture;
+@property (nonatomic, copy, nullable) void (^onRightEdgeGestureChanged)(K93RightEdgeGesture mode);
+
 - (instancetype)initWithSettings:(K93BookSettings *)settings mode:(K93SettingsPanelMode)mode;
 
 /*

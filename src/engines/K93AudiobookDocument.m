@@ -903,6 +903,21 @@ static NSArray<K93AudioChapter *> *k93_mp4_parse_chapters_from_file(NSString *fi
     return self.chapters[(NSUInteger)idx];
 }
 
+- (void)updateDurationSecondsIfNeeded:(double)durationSeconds {
+    if (isnan(durationSeconds) || isinf(durationSeconds) || durationSeconds <= 0.0) {
+        return;
+    }
+    if (self.durationSeconds <= 0.0 || durationSeconds > self.durationSeconds + 1.0) {
+        self.durationSeconds = durationSeconds;
+    }
+    if (self.chapters.count > 0) {
+        K93AudioChapter *last = self.chapters.lastObject;
+        if (last.durationSeconds <= 0.0 && self.durationSeconds > last.startSeconds) {
+            last.durationSeconds = self.durationSeconds - last.startSeconds;
+        }
+    }
+}
+
 + (nullable NSDictionary<NSString *, id> *)extractMetadataAtPath:(NSString *)filePath
                                                      artworkData:(NSData * _Nullable * _Nullable)outArtworkData {
     if (filePath.length == 0) return nil;

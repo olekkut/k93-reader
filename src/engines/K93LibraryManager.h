@@ -50,11 +50,20 @@ FOUNDATION_EXPORT NSString *const K93DefaultLibraryDirectory;
 - (BOOL)updateReadingStatus:(K93ReadingStatus)status forBook:(K93Book *)book;
 - (BOOL)updateSeriesName:(NSString *)seriesName seriesIndex:(double)seriesIndex forBook:(K93Book *)book;
 
-/* Invalidates cached in-memory thumbnail & miss flag for a single book (e.g. cover replaced). */
+/* Invalidates cached in-memory thumbnail & miss flag (and optionally disk JPEG) for a single book. */
 - (void)invalidateCoverCacheForBook:(K93Book *)book;
+- (void)invalidateCoverCacheForBook:(K93Book *)book removeDiskFile:(BOOL)removeDisk;
+
+/* Saves a crisp custom cover JPEG (up to 336x504, never upscaling), updates DB, evicts all caches, and notifies UI. */
+- (BOOL)saveCustomCoverData:(NSData *)imageData forBook:(K93Book *)book;
+
+/* Per-book cache size and single-book cache cleanup (cover JPEG + chapter_cache + RAM caches). */
+- (int64_t)coverCacheBytesForBook:(K93Book *)book;
+- (BOOL)clearCacheForBook:(K93Book *)book;
 
 /* Resets reading progress (page/chapter/offset/progress/lastOpened) in SQLite. */
 - (BOOL)resetProgressForBook:(K93Book *)book;
+- (BOOL)resetProgressForBook:(K93Book *)book alsoResetStats:(BOOL)resetStats;
 
 /* Returns cached or freshly extracted cover thumbnail (bounded memory & disk JPEG cache). */
 - (UIImage *)coverImageForBook:(K93Book *)book targetSize:(CGSize)targetSize;

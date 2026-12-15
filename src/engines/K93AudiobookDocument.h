@@ -33,6 +33,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (nullable K93AudioChapter *)chapterAtTime:(double)seconds;
 - (NSInteger)chapterIndexAtTime:(double)seconds;
 
+/* Updates track duration & last chapter's duration when AVPlayerItem reports duration lazily. */
+- (void)updateDurationSecondsIfNeeded:(double)durationSeconds;
+
 /* Fast metadata + optional embedded artwork extraction for library indexing. */
 + (nullable NSDictionary<NSString *, id> *)extractMetadataAtPath:(NSString *)filePath
                                                      artworkData:(NSData * _Nullable * _Nullable)outArtworkData;

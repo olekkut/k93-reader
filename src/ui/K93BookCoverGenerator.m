@@ -133,6 +133,34 @@ static const NSUInteger kK93CoverLRUMaxBytes = 2800000; /* Strict <= 2.8 MB RAM 
     [self clearCache];
 }
 
+- (void)evictCoverForBook:(K93Book *)book {
+    if (!book) return;
+    NSString *prefix = [NSString stringWithFormat:@"%ld|", (long)book.format];
+    NSString *title = book.title.length > 0 ? book.title : (book.fileName ?: @"");
+    NSString *author = book.author ?: @"";
+    NSString *suffix = [NSString stringWithFormat:@"|%@|%@", title, author];
+    NSString *altSuffix = (book.fileName.length > 0)
+        ? [NSString stringWithFormat:@"|%@|%@", book.fileName, author]
+        : nil;
+
+    [self.cacheLock lock];
+    NSMutableArray<NSString *> *toRemove = [NSMutableArray array];
+    for (NSString *key in self.lruOrder) {
+        if ([key hasPrefix:prefix] &&
+            ([key hasSuffix:suffix] || (altSuffix != nil && [key hasSuffix:altSuffix]))) {
+            [toRemove addObject:key];
+        }
+    }
+    for (NSString *key in toRemove) {
+        NSUInteger oldCost = [self.lruCosts[key] unsignedIntegerValue];
+        self.currentBytes = (self.currentBytes >= oldCost) ? (self.currentBytes - oldCost) : 0;
+        [self.lruImages removeObjectForKey:key];
+        [self.lruCosts removeObjectForKey:key];
+        [self.lruOrder removeObject:key];
+    }
+    [self.cacheLock unlock];
+}
+
 - (void)clearCache {
     [self.cacheLock lock];
     [self.lruImages removeAllObjects];

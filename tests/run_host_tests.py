@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
 """
-Host x86_64 Unit Test Suite for K93Reader v0.7.0 (Gate 2 Verification).
+Host x86_64 Unit Test Suite for K93Reader v0.8.0 (Gate 2 Verification).
 
 Compiles and runs all portable C modules under `-std=c99 -Wall -Wextra -Werror`
 (serialized with `flock /tmp/k93-reader-build.lock`), tests synthetic fixtures for
 every format (FB2, FB2.ZIP, MOBI PalmDOC + HuffCDIC + DRM, RTF Win1251 + 2.5MB \\pict,
 HTML, DOCX, TextEncoding, EPUB, CBZ, partialMD5, multipart, SQLite3 v0/v1/v2/v3/v4/v5->v6,
-Mozilla Root CA bundle integrity, K93CenterHTML+JS size/zero-CDN, Center security/exports,
-K93ArticleFlow, K93SFNTValidator, k93_fold_utf8 + FTS4 MATCH, K93StarDictCore DictZip/Stride-64,
-K93ReadingStats 120s dwell/50-turn ring/90-day streaks, and K93TapZoneConfig 4 profiles),
-enforces all 7 v0.7.0 automated static gates (Anti-Slop Unicode, Zero-Blur UIVisualEffectView,
-Zero Drop Shadows, Static non-fvar OFL Fonts, Privacy, CATiledLayer teardown safety,
-K93CenterHTML+JS), and automatically exercises any real test books present in
-`$K93_REAL_BOOKS_DIR (optional)` (read-only, never copied).
+Mozilla Root CA bundle integrity, K93CenterHTML+JS size/zero-CDN/zero-box-shadow, Center
+security/exports, K93ArticleFlow, K93SFNTValidator, k93_fold_utf8 + FTS4 MATCH,
+K93StarDictCore DictZip/Stride-64, K93ReadingStats 120s dwell/50-turn ring/90-day streaks +
+selective day/book/all reset, K93TapZoneConfig 4 profiles, PDF manual crop regression, and
+per-language (word, lang) dictionary_cache isolation), enforces all 7 v0.8.0 automated static
+gates (Anti-Slop Unicode, Zero-Blur UIVisualEffectView, Zero Drop Shadows, Static non-fvar
+OFL Fonts, Privacy, CATiledLayer teardown safety, K93CenterHTML+JS), and automatically
+exercises any real test books present in `$K93_REAL_BOOKS_DIR (optional)` (read-only,
+never copied).
 """
 
 import base64
@@ -957,7 +959,34 @@ def main():
         print(run_cmd([str(tap_bin)]).stdout.strip())
         suites_passed += 1
 
-        # 12. Automated v0.7.0 Static Gates (7/7: Anti-Slop, Zero-Blur, Zero Drop Shadows, CATiledLayer, Static Fonts, Privacy, K93CenterHTML)
+        # 11i. Manual PDF Crop Regression (K93PDFCropMath Odd/Even/Both normalization, clamping, PDF/DjVu projection, >1x draw scale & SQLite persistence)
+        crop_bin = tmp_dir / "test_pdf_crop_regression"
+        compile_c(
+            crop_bin,
+            [
+                REPO / "tests/test_pdf_crop_regression.c",
+                REPO / "src/engines/K93PDFCropMath.c",
+                REPO / "src/engines/K93ArticleFlow.c",
+                REPO / "src/engines/K93SQLiteSchema.c",
+            ],
+            [REPO / "src/engines", REPO / "tests/include"],
+            extra_libs=[sqlite_lib, "-lm"],
+        )
+        print(run_cmd([str(crop_bin)]).stdout.strip())
+        suites_passed += 1
+
+        # 11j. Dictionary Per-Language Cache Isolation ((word, lang) composite PK for en/pl/ru)
+        dcache_bin = tmp_dir / "test_dict_lang_cache"
+        compile_c(
+            dcache_bin,
+            [REPO / "tests/test_dict_lang_cache.c", REPO / "src/engines/K93SQLiteSchema.c"],
+            [REPO / "src/engines", REPO / "tests/include"],
+            extra_libs=[sqlite_lib, "-lm"],
+        )
+        print(run_cmd([str(dcache_bin)]).stdout.strip())
+        suites_passed += 1
+
+        # 12. Automated v0.8.0 Static Gates (7/7: Anti-Slop, Zero-Blur, Zero Drop Shadows, CATiledLayer, Static Fonts, Privacy, K93CenterHTML)
         gates_passed = 0
 
         verify_anti_slop_gate(REPO)

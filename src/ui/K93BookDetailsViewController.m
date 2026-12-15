@@ -3,6 +3,7 @@
 #import "K93LibraryManager.h"
 #import "K93Database.h"
 #import "K93TextEncoding.h"
+#import "K93ModalDismissHelper.h"
 
 static NSString *k93_detailsFormatBytes(int64_t bytes) {
     NSNumberFormatter *nf = [[NSNumberFormatter alloc] init];
@@ -130,6 +131,15 @@ static NSString *k93_detailsDateString(double ts) {
     return self;
 }
 
+static BOOL k93_bookIsAudio(K93Book *book) {
+    if (!book) return NO;
+    if (K93BookFormatIsAudiobook(book.format)) return YES;
+    NSString *ext = book.filePath.pathExtension.lowercaseString ?: @"";
+    return ([ext isEqualToString:@"m4b"] ||
+            [ext isEqualToString:@"m4a"] ||
+            [ext isEqualToString:@"mp3"]);
+}
+
 - (void)viewDidLoad {
     [super viewDidLoad];
 
@@ -140,6 +150,16 @@ static NSString *k93_detailsDateString(double ts) {
 
     [self applyThemeStyling];
     [self rebuildDataAndHeader];
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    [K93ModalDismissHelper attachTapOutsideToDismissForViewController:self];
+}
+
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    [K93ModalDismissHelper detachTapOutsideToDismissForViewController:self];
 }
 
 - (void)applyThemeStyling {
@@ -167,7 +187,7 @@ static NSString *k93_detailsDateString(double ts) {
 
 - (void)rebuildDataAndHeader {
     K93Book *b = self.book;
-    BOOL isAudio = K93BookFormatIsAudiobook(b.format);
+    BOOL isAudio = k93_bookIsAudio(b);
 
     NSString *pagesValue = nil;
     if (isAudio) {
@@ -212,11 +232,19 @@ static NSString *k93_detailsDateString(double ts) {
         NSString *pairedName = @"None";
         if (pairedId > 0) {
             K93Book *audioBook = [db bookForId:pairedId];
-            if (audioBook != nil && K93BookFormatIsAudiobook(audioBook.format)) {
+            if (audioBook != nil && k93_bookIsAudio(audioBook)) {
                 pairedName = (audioBook.title.length > 0) ? audioBook.title : audioBook.fileName;
             }
         }
         [rows addObject:@{ @"k": @"Paired Audiobook", @"v": pairedName, @"pairAudio": @"1" }];
+    } else if (isAudio && b.bookId > 0) {
+        K93Database *db = [K93Database sharedDatabase];
+        K93Book *pairedBook = [db bookPairedWithAudioBookId:b.bookId];
+        NSString *pairedName = @"None";
+        if (pairedBook != nil && !k93_bookIsAudio(pairedBook)) {
+            pairedName = (pairedBook.title.length > 0) ? pairedBook.title : pairedBook.fileName;
+        }
+        [rows addObject:@{ @"k": @"Paired Book", @"v": pairedName, @"pairBook": @"1" }];
     }
     [rows addObject:@{ @"k": @"Partial MD5", @"v": (b.partialMD5.length > 0 ? b.partialMD5 : @"-"), @"copy": @"1" }];
     [rows addObject:@{ @"k": @"Last Opened", @"v": k93_detailsDateString(b.lastOpened) }];
@@ -372,11 +400,12 @@ static NSString *k93_detailsDateString(double ts) {
         cell.detailTextLabel.font = multiLine
             ? ([UIFont fontWithName:@"Menlo-Regular" size:11.5] ?: [UIFont systemFontOfSize:11.5])
             : [UIFont systemFontOfSize:14.0];
-        cell.detailTextLabel.textColor = (row[@"pairAudio"] != nil) ? self.theme.accentColor : self.theme.secondaryTextColor;
+        BOOL isPairRow = (row[@"pairAudio"] != nil || row[@"pairBook"] != nil);
+        cell.detailTextLabel.textColor = isPairRow ? self.theme.accentColor : self.theme.secondaryTextColor;
         cell.detailTextLabel.numberOfLines = multiLine ? 2 : 1;
         cell.detailTextLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
-        cell.accessoryType = (row[@"pairAudio"] != nil) ? UITableViewCellAccessoryDisclosureIndicator : UITableViewCellAccessoryNone;
-        cell.selectionStyle = (row[@"copy"] != nil || row[@"pairAudio"] != nil)
+        cell.accessoryType = isPairRow ? UITableViewCellAccessoryDisclosureIndicator : UITableViewCellAccessoryNone;
+        cell.selectionStyle = (row[@"copy"] != nil || isPairRow)
             ? UITableViewCellSelectionStyleDefault
             : UITableViewCellSelectionStyleNone;
         return cell;
@@ -445,7 +474,7 @@ static NSString *k93_detailsDateString(double ts) {
         (void)action;
         __strong typeof(weakSelf) s = weakSelf;
         if (!s) return;
-        [[K93Database sharedDatabase] updatePairedAudioBookId:0 forBookId:s.book.bookId];
+        [[K93Database sharedDatabase] setPairedAudioBookId:0 forBookId:s.book.bookId];
         [s rebuildDataAndHeader];
         [s.tableView reloadData];
     }]];
@@ -475,7 +504,75 @@ static NSString *k93_detailsDateString(double ts) {
             (void)action;
             __strong typeof(weakSelf) s = weakSelf;
             if (!s) return;
-            [[K93Database sharedDatabase] updatePairedAudioBookId:chosenId forBookId:s.book.bookId];
+            [[K93Database sharedDatabase] setPairedAudioBookId:chosenId forBookId:s.book.bookId];
+            [s rebuildDataAndHeader];
+            [s.tableView reloadData];
+        }]];
+    }
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+
+    UIPopoverPresentationController *pop = sheet.popoverPresentationController;
+    if (pop) {
+        UITableViewCell *cell = [self.tableView cellForRowAtIndexPath:indexPath];
+        pop.sourceView = cell ?: self.tableView;
+        pop.sourceRect = cell ? cell.bounds : CGRectMake(CGRectGetMidX(self.tableView.bounds), 180.0, 1.0, 1.0);
+    }
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)presentPairedBookPickerFromIndexPath:(NSIndexPath *)indexPath {
+    if (self.book.bookId <= 0) return;
+    K93Database *db = [K93Database sharedDatabase];
+    K93Book *currentPaired = [db bookPairedWithAudioBookId:self.book.bookId];
+    int64_t currentPairedId = currentPaired ? currentPaired.bookId : 0;
+    NSArray<K93Book *> *allBooks = [db allBooksSortedBy:K93SortOrderTitle searchQuery:@""] ?: @[];
+
+    NSMutableArray<K93Book *> *ebooks = [NSMutableArray array];
+    for (K93Book *cand in allBooks) {
+        if (cand.bookId == self.book.bookId) continue;
+        if (!k93_bookIsAudio(cand)) {
+            [ebooks addObject:cand];
+        }
+    }
+
+    NSString *msg = (ebooks.count > 0)
+        ? @"Select a book from your Library to pair with this audiobook."
+        : @"No non-audio books found in your Library.";
+
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"Paired Book"
+                                                                   message:msg
+                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak typeof(self) weakSelf = self;
+
+    NSString *noneTitle = (currentPairedId <= 0) ? @"[Current] None" : @"None (Unpair)";
+    UIAlertActionStyle noneStyle = (currentPairedId > 0) ? UIAlertActionStyleDestructive : UIAlertActionStyleDefault;
+    [sheet addAction:[UIAlertAction actionWithTitle:noneTitle
+                                              style:noneStyle
+                                            handler:^(UIAlertAction *action) {
+        (void)action;
+        __strong typeof(weakSelf) s = weakSelf;
+        if (!s) return;
+        [[K93Database sharedDatabase] setPairedAudioBookId:s.book.bookId forBookId:0];
+        [s rebuildDataAndHeader];
+        [s.tableView reloadData];
+    }]];
+
+    for (K93Book *eb in ebooks) {
+        NSString *baseTitle = (eb.title.length > 0) ? eb.title : eb.fileName;
+        NSString *fmtLabel = K93BookFormatBadgeTitle(eb.format);
+        NSString *label = [NSString stringWithFormat:@"%@%@ (%@)",
+                           (eb.bookId == currentPairedId ? @"[Current] " : @""),
+                           baseTitle,
+                           fmtLabel];
+        int64_t chosenBookId = eb.bookId;
+        [sheet addAction:[UIAlertAction actionWithTitle:label
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *action) {
+            (void)action;
+            __strong typeof(weakSelf) s = weakSelf;
+            if (!s) return;
+            [[K93Database sharedDatabase] setPairedAudioBookId:s.book.bookId forBookId:chosenBookId];
             [s rebuildDataAndHeader];
             [s.tableView reloadData];
         }]];
@@ -498,6 +595,10 @@ static NSString *k93_detailsDateString(double ts) {
         NSDictionary *row = self.metadataRows[(NSUInteger)indexPath.row];
         if (row[@"pairAudio"] != nil) {
             [self presentPairedAudiobookPickerFromIndexPath:indexPath];
+            return;
+        }
+        if (row[@"pairBook"] != nil) {
+            [self presentPairedBookPickerFromIndexPath:indexPath];
             return;
         }
         if (row[@"copy"] != nil && [row[@"v"] length] > 0 && ![row[@"v"] isEqualToString:@"-"]) {

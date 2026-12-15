@@ -5,6 +5,7 @@
 NS_ASSUME_NONNULL_BEGIN
 
 FOUNDATION_EXPORT NSString *const K93TapProfileDidChangeNotification;
+FOUNDATION_EXPORT NSString *const K93RightEdgeGestureDidChangeNotification;
 
 typedef NS_ENUM(NSInteger, K93FooterDisplayMode) {
     K93FooterDisplayModeFull    = 0, /* 2px chapter-tick track + 11pt tabular metadata row */
@@ -61,6 +62,10 @@ typedef NS_ENUM(NSInteger, K93SelectionAction) {
 
 /* v0.7.0 optional callbacks (Paired Audiobook) */
 - (void)readerChromeDidTapAudio:(K93ReaderChrome *)chrome;
+
+/* v0.8.0 optional callbacks (Right-Edge Gesture & Tap Notification) */
+- (void)readerChrome:(K93ReaderChrome *)chrome didStepFontSize:(NSInteger)stepDelta;
+- (void)readerChromeDidTapPage:(K93ReaderChrome *)chrome;
 @end
 
 @interface K93ReaderChrome : NSObject <UIGestureRecognizerDelegate>
@@ -77,8 +82,10 @@ typedef NS_ENUM(NSInteger, K93SelectionAction) {
 @property (nonatomic, assign) BOOL showSyncButton;
 @property (nonatomic, assign) BOOL showAudioButton;
 @property (nonatomic, assign) K93TapProfile tapProfile;
+@property (nonatomic, assign) K93RightEdgeGesture rightEdgeGesture;
 @property (nonatomic, assign) BOOL currentPageBookmarked;
 @property (nonatomic, assign) BOOL totalPagesApproximate;
+@property (nonatomic, assign) BOOL repaginating;
 
 @property (nonatomic, strong, readonly) UIView *topBar;
 @property (nonatomic, strong, readonly) UIView *bottomScrubBar;
@@ -88,9 +95,11 @@ typedef NS_ENUM(NSInteger, K93SelectionAction) {
 @property (nonatomic, strong, readonly, nullable) UIButton *dictionaryButton;
 @property (nonatomic, strong, readonly, nullable) UIButton *audioButton;
 
-/* Global persisted tap-zone profile helpers (NSUserDefaults). */
+/* Global persisted tap-zone profile & right-edge gesture helpers (NSUserDefaults). */
 + (K93TapProfile)savedTapProfile;
 + (void)setSavedTapProfile:(K93TapProfile)profile;
++ (K93RightEdgeGesture)savedRightEdgeGesture;
++ (void)setSavedRightEdgeGesture:(K93RightEdgeGesture)mode;
 
 /* v0.5.0 chapter-tick footer state */
 @property (nonatomic, copy, readonly) NSArray<NSNumber *> *chapterTickPositions;

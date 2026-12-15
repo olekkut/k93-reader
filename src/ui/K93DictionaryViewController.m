@@ -1,6 +1,7 @@
 #import "K93DictionaryViewController.h"
 #import "../net/K93DictionaryService.h"
 #import "../engines/K93StarDictManager.h"
+#import "K93ModalDismissHelper.h"
 #import "K93Theme.h"
 
 @interface K93DictionaryViewController () <UISearchBarDelegate, UITableViewDataSource, UITableViewDelegate>
@@ -22,10 +23,15 @@
 @property (nonatomic, strong) UILabel *stateTitleLabel;
 @property (nonatomic, strong) UILabel *stateDetailLabel;
 @property (nonatomic, strong) UIButton *retryButton;
+@property (nonatomic, strong) UIButton *freeDictsButton;
+@property (nonatomic, strong) UIView *downloadBanner;
+@property (nonatomic, strong) UILabel *downloadBannerLabel;
 
 @property (nonatomic, strong, nullable) K93DictionaryEntry *currentEntry;
 @property (nonatomic, copy, nullable) NSString *errorMessage;
 @property (nonatomic, assign) BOOL isLoading;
+@property (nonatomic, assign) BOOL isDownloadingDict;
+@property (nonatomic, assign) NSUInteger lookupGeneration;
 @end
 
 @implementation K93DictionaryViewController
@@ -72,13 +78,20 @@
         [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
                                                       target:self
                                                       action:@selector(dismissSelf)];
-    self.navigationItem.rightBarButtonItem =
+    UIBarButtonItem *clearItem =
         [[UIBarButtonItem alloc] initWithTitle:@"Clear Cache"
                                          style:UIBarButtonItemStylePlain
                                         target:self
                                         action:@selector(promptClearCache)];
+    UIBarButtonItem *freeDictsItem =
+        [[UIBarButtonItem alloc] initWithTitle:@"Free Dicts"
+                                         style:UIBarButtonItemStylePlain
+                                        target:self
+                                        action:@selector(presentWikDictPickerFromBarItem:)];
+    self.navigationItem.rightBarButtonItems = @[clearItem, freeDictsItem];
 
     [self buildControlsBar];
+    [self buildDownloadBanner];
     [self buildTableView];
     [self buildHeaderCard];
     [self buildStateView];
@@ -100,6 +113,29 @@
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     [self applyTheme];
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    [K93ModalDismissHelper attachTapOutsideToDismissForViewController:self];
+}
+
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    [K93ModalDismissHelper detachTapOutsideToDismissForViewController:self];
+}
+
+- (void)buildDownloadBanner {
+    self.downloadBanner = [[UIView alloc] initWithFrame:CGRectZero];
+    self.downloadBanner.hidden = YES;
+    self.downloadBanner.layer.borderWidth = 1.0 / [UIScreen mainScreen].scale;
+
+    self.downloadBannerLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.downloadBannerLabel.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightMedium];
+    self.downloadBannerLabel.textAlignment = NSTextAlignmentCenter;
+    self.downloadBannerLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    [self.downloadBanner addSubview:self.downloadBannerLabel];
+    [self.view addSubview:self.downloadBanner];
 }
 
 - (void)buildControlsBar {
@@ -184,6 +220,14 @@
     [self.retryButton addTarget:self action:@selector(retryTapped) forControlEvents:UIControlEventTouchUpInside];
     [self.stateView addSubview:self.retryButton];
 
+    self.freeDictsButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.freeDictsButton.titleLabel.font = [UIFont boldSystemFontOfSize:13.5];
+    self.freeDictsButton.layer.cornerRadius = 8.0;
+    self.freeDictsButton.layer.borderWidth = 1.0;
+    [self.freeDictsButton setTitle:@"Get Free Dictionaries" forState:UIControlStateNormal];
+    [self.freeDictsButton addTarget:self action:@selector(presentWikDictPickerFromButton:) forControlEvents:UIControlEventTouchUpInside];
+    [self.stateView addSubview:self.freeDictsButton];
+
     self.tableView.backgroundView = self.stateView;
 }
 
@@ -198,7 +242,11 @@
     self.searchBar.frame = CGRectMake(8.0, 4.0, w - 16.0, 44.0);
     self.langSegment.frame = CGRectMake(16.0, 52.0, w - 32.0, 30.0);
 
-    self.tableView.frame = CGRectMake(0.0, barH, w, MAX(0.0, h - barH));
+    CGFloat bannerH = self.downloadBanner.hidden ? 0.0 : 34.0;
+    self.downloadBanner.frame = CGRectMake(0.0, barH, w, bannerH);
+    self.downloadBannerLabel.frame = CGRectMake(14.0, 0.0, MAX(40.0, w - 28.0), bannerH);
+
+    self.tableView.frame = CGRectMake(0.0, barH + bannerH, w, MAX(0.0, h - barH - bannerH));
     [self layoutHeaderCard];
     [self layoutStateView];
 }
@@ -230,7 +278,9 @@
     self.spinner.center = CGPointMake(floor(w * 0.5), topY - 14.0);
     self.stateTitleLabel.frame = CGRectMake(x, topY + 8.0, maxW, 26.0);
     self.stateDetailLabel.frame = CGRectMake(x, topY + 40.0, maxW, 60.0);
-    self.retryButton.frame = CGRectMake(floor((w - 140.0) * 0.5), topY + 110.0, 140.0, 36.0);
+    self.retryButton.frame = CGRectMake(floor((w - 140.0) * 0.5), topY + 110.0, 140.0, 38.0);
+    CGFloat freeY = self.retryButton.hidden ? (topY + 110.0) : (topY + 158.0);
+    self.freeDictsButton.frame = CGRectMake(floor((w - 210.0) * 0.5), freeY, 210.0, 40.0);
 }
 
 - (NSInteger)segmentIndexForLanguage:(NSString *)lang {
@@ -291,6 +341,12 @@
     self.stateDetailLabel.textColor = theme.secondaryTextColor;
     self.retryButton.backgroundColor = theme.accentColor;
     [self.retryButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    self.freeDictsButton.backgroundColor = theme.libraryCardColor;
+    self.freeDictsButton.layer.borderColor = theme.accentColor.CGColor;
+    [self.freeDictsButton setTitleColor:theme.accentColor forState:UIControlStateNormal];
+    self.downloadBanner.backgroundColor = theme.libraryCardColor;
+    self.downloadBanner.layer.borderColor = theme.borderColor.CGColor;
+    self.downloadBannerLabel.textColor = theme.accentColor;
 
     [self.tableView reloadData];
 }
@@ -333,8 +389,119 @@
     [self presentViewController:alert animated:YES completion:nil];
 }
 
+- (void)presentWikDictPickerFromBarItem:(UIBarButtonItem *)barItem {
+    [self presentWikDictPickerWithSourceView:nil sourceRect:CGRectZero barButtonItem:barItem];
+}
+
+- (void)presentWikDictPickerFromButton:(UIButton *)button {
+    [self presentWikDictPickerWithSourceView:button sourceRect:button.bounds barButtonItem:nil];
+}
+
+- (void)presentWikDictPickerWithSourceView:(nullable UIView *)sourceView
+                                sourceRect:(CGRect)sourceRect
+                             barButtonItem:(nullable UIBarButtonItem *)barItem {
+    if (self.isDownloadingDict) {
+        UIAlertController *busy = [UIAlertController alertControllerWithTitle:@"Download in Progress"
+                                                                      message:@"Please wait for the active WikDict download and indexing to finish."
+                                                               preferredStyle:UIAlertControllerStyleAlert];
+        [busy addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:busy animated:YES completion:nil];
+        return;
+    }
+
+    NSArray<NSDictionary<NSString *, id> *> *catalog = [[K93StarDictManager sharedManager] wikDictCatalogWithStatus];
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"Get Free Offline Dictionaries"
+                                                                   message:@"Open-source WikDict StarDict bundles (downloaded & indexed for instant offline lookup)."
+                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak typeof(self) weakSelf = self;
+    for (NSDictionary<NSString *, id> *entry in catalog) {
+        NSString *pair = entry[@"pair"] ?: @"";
+        NSString *title = entry[@"title"] ?: pair;
+        BOOL installed = [entry[@"installed"] boolValue];
+        NSString *label = installed
+            ? [NSString stringWithFormat:@"[Installed] %@ (%@)", pair.uppercaseString, title]
+            : [NSString stringWithFormat:@"%@ (%@)", pair.uppercaseString, title];
+        [sheet addAction:[UIAlertAction actionWithTitle:label
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *action) {
+            (void)action;
+            [weakSelf startWikDictDownloadForPair:pair title:title];
+        }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+
+    UIPopoverPresentationController *pop = sheet.popoverPresentationController;
+    if (pop) {
+        if (barItem) {
+            pop.barButtonItem = barItem;
+        } else {
+            pop.sourceView = sourceView ?: self.view;
+            pop.sourceRect = CGRectIsEmpty(sourceRect)
+                ? CGRectMake(CGRectGetMidX(self.view.bounds), 160.0, 1.0, 1.0)
+                : sourceRect;
+        }
+        pop.backgroundColor = [K93Theme themeForMode:self.themeMode].libraryCardColor;
+    }
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)startWikDictDownloadForPair:(NSString *)pair title:(NSString *)title {
+    if (self.isDownloadingDict || pair.length == 0) return;
+    self.isDownloadingDict = YES;
+    self.downloadBanner.hidden = NO;
+    self.downloadBannerLabel.text = [NSString stringWithFormat:@"Downloading %@ (%@)...", pair.uppercaseString, title];
+    [self.view setNeedsLayout];
+
+    __weak typeof(self) weakSelf = self;
+    [[K93StarDictManager sharedManager] downloadWikDictPair:pair
+                                                   progress:^(int64_t bytesReceived, int64_t expectedBytes) {
+        __strong typeof(weakSelf) s = weakSelf;
+        if (!s) return;
+        double recMB = (double)bytesReceived / (1024.0 * 1024.0);
+        if (expectedBytes > 0) {
+            double expMB = (double)expectedBytes / (1024.0 * 1024.0);
+            if (bytesReceived >= expectedBytes) {
+                s.downloadBannerLabel.text = [NSString stringWithFormat:@"Extracting & indexing %@...", pair.uppercaseString];
+            } else {
+                s.downloadBannerLabel.text = [NSString stringWithFormat:@"Downloading %@: %.1f / %.1f MB", pair.uppercaseString, recMB, expMB];
+            }
+        } else {
+            s.downloadBannerLabel.text = [NSString stringWithFormat:@"Downloading %@: %.1f MB", pair.uppercaseString, recMB];
+        }
+    }
+                                                 completion:^(BOOL success, NSString * _Nullable installedBasename, NSError * _Nullable error) {
+        __strong typeof(weakSelf) s = weakSelf;
+        if (!s) return;
+        s.isDownloadingDict = NO;
+        if (success) {
+            s.downloadBannerLabel.text = [NSString stringWithFormat:@"Installed offline dictionary: %@", installedBasename ?: pair.uppercaseString];
+            [s updateUIState];
+            NSString *word = [s.searchBar.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (word.length > 0) {
+                [s performLookupForWord:word];
+            }
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                if (!weakSelf.isDownloadingDict) {
+                    weakSelf.downloadBanner.hidden = YES;
+                    [weakSelf.view setNeedsLayout];
+                }
+            });
+        } else {
+            s.downloadBanner.hidden = YES;
+            [s.view setNeedsLayout];
+            UIAlertController *errAlert = [UIAlertController alertControllerWithTitle:@"WikDict Download Failed"
+                                                                            message:(error.localizedDescription ?: @"Unable to download dictionary.")
+                                                                     preferredStyle:UIAlertControllerStyleAlert];
+            [errAlert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+            [s presentViewController:errAlert animated:YES completion:nil];
+        }
+    }];
+}
+
 - (void)performLookupForWord:(NSString *)word {
     [self.searchBar resignFirstResponder];
+    self.lookupGeneration++;
+    NSUInteger myGen = self.lookupGeneration;
     self.isLoading = YES;
     self.errorMessage = nil;
     self.currentEntry = nil;
@@ -345,7 +512,7 @@
                                             language:self.selectedLanguage
                                           completion:^(K93DictionaryEntry * _Nullable entry, NSError * _Nullable error) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongSelf) return;
+        if (!strongSelf || strongSelf.lookupGeneration != myGen) return;
         strongSelf.isLoading = NO;
         if (error || !entry) {
             strongSelf.currentEntry = nil;
@@ -366,6 +533,7 @@
         self.stateTitleLabel.text = @"Looking Up Word...";
         self.stateDetailLabel.text = self.searchBar.text ?: @"";
         self.retryButton.hidden = YES;
+        self.freeDictsButton.hidden = YES;
         [self.tableView reloadData];
         return;
     }
@@ -405,6 +573,7 @@
         self.stateTitleLabel.text = @"Lookup Unavailable";
         self.stateDetailLabel.text = self.errorMessage;
         self.retryButton.hidden = NO;
+        self.freeDictsButton.hidden = NO;
     } else {
         NSInteger cachedCount = [[K93DictionaryService sharedService] cachedEntryCount];
         NSUInteger starDictCount = [[K93StarDictManager sharedManager] readyDictionaryCount];
@@ -419,7 +588,9 @@
                 (long)cachedCount];
         }
         self.retryButton.hidden = YES;
+        self.freeDictsButton.hidden = NO;
     }
+    [self layoutStateView];
     [self.tableView reloadData];
 }
 

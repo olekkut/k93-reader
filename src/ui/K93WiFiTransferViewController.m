@@ -2,6 +2,7 @@
 #import "K93Theme.h"
 #import "K93LibraryManager.h"
 #import "K93ModuleRegistry.h"
+#import "K93ModalDismissHelper.h"
 
 static NSString *k93_wifi_formatBytes(uint64_t bytes) {
     if (bytes < 1024ULL) {
@@ -98,6 +99,7 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
 @property (nonatomic, strong) NSArray<NSString *> *recentFilenames;
 @property (nonatomic, assign) BOOL copiedFeedbackActive;
 @property (nonatomic, assign) BOOL isScreenVisible;
+@property (nonatomic, assign) BOOL didNotifyDismiss;
 
 @property (nonatomic, strong) UIScrollView *scrollView;
 @property (nonatomic, strong) UIView *statusBadge;
@@ -223,13 +225,20 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     self.isScreenVisible = YES;
+    self.didNotifyDismiss = NO;
     [self applyTheme];
     [self refreshUIState];
     [self updateIdleTimerState];
 }
 
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    [K93ModalDismissHelper attachTapOutsideToDismissForViewController:self];
+}
+
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
+    [K93ModalDismissHelper detachTapOutsideToDismissForViewController:self];
     self.isScreenVisible = NO;
     [UIApplication sharedApplication].idleTimerDisabled = NO;
 }
@@ -238,6 +247,14 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
     [super viewDidDisappear:animated];
     self.isScreenVisible = NO;
     [UIApplication sharedApplication].idleTimerDisabled = NO;
+    if (!self.didNotifyDismiss && (self.isBeingDismissed || self.navigationController.isBeingDismissed)) {
+        self.didNotifyDismiss = YES;
+        BOOL stillRunning = (self.wifiServer != nil && self.wifiServer.isRunning);
+        id<K93WiFiTransferViewControllerDelegate> del = self.delegate;
+        if ([del respondsToSelector:@selector(wifiTransferViewControllerDidDismiss:serverStillRunning:)]) {
+            [del wifiTransferViewControllerDidDismiss:self serverStillRunning:stillRunning];
+        }
+    }
 }
 
 - (void)buildSubviews {
@@ -912,6 +929,7 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
 - (void)closeTapped {
     [self.view endEditing:YES];
     self.isScreenVisible = NO;
+    self.didNotifyDismiss = YES;
     [UIApplication sharedApplication].idleTimerDisabled = NO;
     BOOL stillRunning = (self.wifiServer != nil && self.wifiServer.isRunning);
     id<K93WiFiTransferViewControllerDelegate> del = self.delegate;

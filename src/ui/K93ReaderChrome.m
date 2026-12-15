@@ -3,6 +3,7 @@
 #import <math.h>
 
 NSString *const K93TapProfileDidChangeNotification = @"K93TapProfileDidChangeNotification";
+NSString *const K93RightEdgeGestureDidChangeNotification = @"K93RightEdgeGestureDidChangeNotification";
 
 static const CGFloat kK93TopBarHeight     = 68.0;
 static const CGFloat kK93ScrubBarHeight   = 112.0;
@@ -477,8 +478,13 @@ static UIImage *k93_iconSun(CGFloat size) {
 @property (nonatomic, strong) UISwipeGestureRecognizer *swipeLeftRecognizer;
 @property (nonatomic, strong) UISwipeGestureRecognizer *swipeRightRecognizer;
 @property (nonatomic, strong) UIPanGestureRecognizer *brightnessPanRecognizer;
+@property (nonatomic, strong) UIPanGestureRecognizer *rightEdgePanRecognizer;
 
 @property (nonatomic, assign) CGFloat brightnessStartValue;
+@property (nonatomic, assign) NSInteger rightEdgeLastFontStep;
+@property (nonatomic, assign) NSInteger rightEdgeStartPage;
+@property (nonatomic, assign) NSInteger rightEdgeTargetPage;
+@property (nonatomic, assign) BOOL isRightEdgeScrubbing;
 @property (nonatomic, assign) NSInteger currentPageIndex;
 @property (nonatomic, assign) NSInteger totalPageCount;
 @property (nonatomic, copy) NSString *bookTitleString;
@@ -508,6 +514,24 @@ static UIImage *k93_iconSun(CGFloat size) {
                                                       userInfo:@{ @"profile": @((NSInteger)norm) }];
 }
 
++ (K93RightEdgeGesture)savedRightEdgeGesture {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    NSString *key = @K93_RIGHT_EDGE_GESTURE_DEFAULTS_KEY;
+    if ([ud objectForKey:key] == nil) {
+        return K93RightEdgeGestureOff;
+    }
+    return k93_right_edge_gesture_normalize((int)[ud integerForKey:key]);
+}
+
++ (void)setSavedRightEdgeGesture:(K93RightEdgeGesture)mode {
+    K93RightEdgeGesture norm = k93_right_edge_gesture_normalize((int)mode);
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    [ud setInteger:(NSInteger)norm forKey:@K93_RIGHT_EDGE_GESTURE_DEFAULTS_KEY];
+    [[NSNotificationCenter defaultCenter] postNotificationName:K93RightEdgeGestureDidChangeNotification
+                                                        object:nil
+                                                      userInfo:@{ @"mode": @((NSInteger)norm) }];
+}
+
 - (instancetype)init {
     self = [super init];
     if (self) {
@@ -517,6 +541,7 @@ static UIImage *k93_iconSun(CGFloat size) {
         _showSyncButton = YES;
         _showAudioButton = NO;
         _tapProfile = [K93ReaderChrome savedTapProfile];
+        _rightEdgeGesture = [K93ReaderChrome savedRightEdgeGesture];
         _hudVisible = NO;
         _theme = [K93Theme themeForMode:K93ThemeModeDay];
         _timeFormatter = [[NSDateFormatter alloc] init];
@@ -581,7 +606,12 @@ static UIImage *k93_iconSun(CGFloat size) {
                                              selector:@selector(handleTapProfileDidChange:)
                                                  name:K93TapProfileDidChangeNotification
                                                object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(handleRightEdgeGestureDidChange:)
+                                                 name:K93RightEdgeGestureDidChangeNotification
+                                               object:nil];
     self.tapProfile = [K93ReaderChrome savedTapProfile];
+    self.rightEdgeGesture = [K93ReaderChrome savedRightEdgeGesture];
 
     /* Top HUD Bar (calibrated 95%-alpha elevated surface + exact 1px hairline) */
     self.topBar = [[UIView alloc] initWithFrame:CGRectZero];
@@ -873,6 +903,11 @@ static UIImage *k93_iconSun(CGFloat size) {
     self.brightnessPanRecognizer.delegate = self;
     [hostView addGestureRecognizer:self.brightnessPanRecognizer];
 
+    self.rightEdgePanRecognizer = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleRightEdgePan:)];
+    self.rightEdgePanRecognizer.maximumNumberOfTouches = 1;
+    self.rightEdgePanRecognizer.delegate = self;
+    [hostView addGestureRecognizer:self.rightEdgePanRecognizer];
+
     [self applyTheme:self.theme];
     [self updateFooterModeVisibility];
     [self refreshFooterStatusText];
@@ -895,6 +930,7 @@ static UIImage *k93_iconSun(CGFloat size) {
         if (self.swipeLeftRecognizer) [self.hostView removeGestureRecognizer:self.swipeLeftRecognizer];
         if (self.swipeRightRecognizer) [self.hostView removeGestureRecognizer:self.swipeRightRecognizer];
         if (self.brightnessPanRecognizer) [self.hostView removeGestureRecognizer:self.brightnessPanRecognizer];
+        if (self.rightEdgePanRecognizer) [self.hostView removeGestureRecognizer:self.rightEdgePanRecognizer];
     }
 
     [self.topBar removeFromSuperview];
@@ -923,6 +959,22 @@ static UIImage *k93_iconSun(CGFloat size) {
         self.tapProfile = k93_tap_profile_normalize((int)num.integerValue);
     } else {
         self.tapProfile = [K93ReaderChrome savedTapProfile];
+    }
+}
+
+- (void)handleRightEdgeGestureDidChange:(NSNotification *)note {
+    NSNumber *num = note.userInfo[@"mode"];
+    if (num != nil) {
+        self.rightEdgeGesture = k93_right_edge_gesture_normalize((int)num.integerValue);
+    } else {
+        self.rightEdgeGesture = [K93ReaderChrome savedRightEdgeGesture];
+    }
+}
+
+- (void)setRepaginating:(BOOL)repaginating {
+    if (_repaginating != repaginating) {
+        _repaginating = repaginating;
+        [self refreshFooterStatusText];
     }
 }
 
@@ -1524,13 +1576,17 @@ static UIImage *k93_iconSun(CGFloat size) {
 }
 
 - (void)refreshFooterStatusText {
-    NSInteger dispPage = MIN(self.currentPageIndex + 1, self.totalPageCount);
-    double pct = (self.totalPageCount > 0) ? ((double)dispPage * 100.0 / (double)self.totalPageCount) : 0.0;
-    NSString *totalPrefix = self.totalPagesApproximate ? @"~" : @"";
+    if (self.repaginating) {
+        self.footerPagePercentLabel.text = @"Updating pages...";
+    } else {
+        NSInteger dispPage = MIN(self.currentPageIndex + 1, self.totalPageCount);
+        double pct = (self.totalPageCount > 0) ? ((double)dispPage * 100.0 / (double)self.totalPageCount) : 0.0;
+        NSString *totalPrefix = self.totalPagesApproximate ? @"~" : @"";
 
-    /* Center-right tabular metadata: "142 / 380  37%" (pure whitespace, zero decorative dots/dashes) */
-    self.footerPagePercentLabel.text = [NSString stringWithFormat:@"%ld / %@%ld  %.0f%%",
-                                        (long)dispPage, totalPrefix, (long)self.totalPageCount, pct];
+        /* Center-right tabular metadata: "142 / 380  37%" (pure whitespace, zero decorative dots/dashes) */
+        self.footerPagePercentLabel.text = [NSString stringWithFormat:@"%ld / %@%ld  %.0f%%",
+                                            (long)dispPage, totalPrefix, (long)self.totalPageCount, pct];
+    }
 
     /* Far-right tabular metadata: "19:42  84%" */
     NSString *clock = [self.timeFormatter stringFromDate:[NSDate date]] ?: @"";
@@ -1878,12 +1934,30 @@ static UIImage *k93_iconSun(CGFloat size) {
         return fabs(vel.y) > fabs(vel.x) * 1.2;
     }
 
+    if (gestureRecognizer == self.rightEdgePanRecognizer) {
+        if (self.rightEdgeGesture == K93RightEdgeGestureOff) {
+            return NO;
+        }
+        if (self.rightEdgeGesture == K93RightEdgeGestureFontSize &&
+            ![self.delegate respondsToSelector:@selector(readerChrome:didStepFontSize:)]) {
+            return NO;
+        }
+        CGFloat w = CGRectGetWidth(self.hostView.bounds);
+        CGFloat edgeStart = w * (1.0 - kK93LeftEdgeFraction);
+        if (pt.x < edgeStart) {
+            return NO;
+        }
+        CGPoint vel = [self.rightEdgePanRecognizer velocityInView:self.hostView];
+        return fabs(vel.y) > fabs(vel.x) * 1.2;
+    }
+
     return YES;
 }
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
 shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
-    if (gestureRecognizer == self.brightnessPanRecognizer) {
+    if (gestureRecognizer == self.brightnessPanRecognizer ||
+        gestureRecognizer == self.rightEdgePanRecognizer) {
         return NO;
     }
     (void)otherGestureRecognizer;
@@ -1892,6 +1966,9 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 
 - (void)handleTap:(UITapGestureRecognizer *)gr {
     if (gr.state != UIGestureRecognizerStateEnded) return;
+    if ([self.delegate respondsToSelector:@selector(readerChromeDidTapPage:)]) {
+        [self.delegate readerChromeDidTapPage:self];
+    }
     CGPoint pt = [gr locationInView:self.hostView];
     CGFloat w = CGRectGetWidth(self.hostView.bounds);
     CGFloat h = CGRectGetHeight(self.hostView.bounds);
@@ -1960,6 +2037,79 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
                gr.state == UIGestureRecognizerStateCancelled ||
                gr.state == UIGestureRecognizerStateFailed) {
         [self scheduleHideBrightnessOSD];
+    }
+}
+
+- (void)handleRightEdgePan:(UIPanGestureRecognizer *)gr {
+    if (self.rightEdgeGesture == K93RightEdgeGestureOff || !self.hostView) return;
+
+    if (self.rightEdgeGesture == K93RightEdgeGestureFontSize) {
+        if (gr.state == UIGestureRecognizerStateBegan) {
+            self.rightEdgeLastFontStep = 0;
+        } else if (gr.state == UIGestureRecognizerStateChanged) {
+            CGPoint trans = [gr translationInView:self.hostView];
+            NSInteger step = (NSInteger)trunc(-trans.y / 30.0);
+            if (step != self.rightEdgeLastFontStep) {
+                NSInteger delta = step - self.rightEdgeLastFontStep;
+                self.rightEdgeLastFontStep = step;
+                if ([self.delegate respondsToSelector:@selector(readerChrome:didStepFontSize:)]) {
+                    [self.delegate readerChrome:self didStepFontSize:delta];
+                }
+            }
+        }
+        return;
+    }
+
+    if (self.rightEdgeGesture == K93RightEdgeGesturePageScrub) {
+        NSInteger maxPage = MAX(0, self.totalPageCount - 1);
+        if (gr.state == UIGestureRecognizerStateBegan) {
+            self.rightEdgeStartPage = self.currentPageIndex;
+            self.rightEdgeTargetPage = self.currentPageIndex;
+            self.isRightEdgeScrubbing = YES;
+            [self updateScrubPreviewForPageIndex:self.rightEdgeTargetPage];
+            CGFloat w = CGRectGetWidth(self.hostView.bounds);
+            CGFloat pillW = CGRectGetWidth(self.scrubPreviewPill.frame);
+            CGFloat pillH = CGRectGetHeight(self.scrubPreviewPill.frame);
+            self.scrubPreviewPill.frame = CGRectMake(floor((w - pillW) * 0.5),
+                                                     kK93TopBarHeight + 16.0,
+                                                     pillW,
+                                                     pillH);
+            [self.hostView bringSubviewToFront:self.scrubPreviewPill];
+            [UIView animateWithDuration:0.12 animations:^{
+                self.scrubPreviewPill.alpha = 1.0;
+            }];
+        } else if (gr.state == UIGestureRecognizerStateChanged && self.isRightEdgeScrubbing) {
+            CGPoint trans = [gr translationInView:self.hostView];
+            CGFloat dragSpan = MAX(220.0, CGRectGetHeight(self.hostView.bounds) * 0.65);
+            NSInteger pageRange = MAX(10, MIN(maxPage, MAX(24, self.totalPageCount / 3)));
+            NSInteger deltaPages = (NSInteger)llround((double)(-trans.y / dragSpan) * (double)pageRange);
+            NSInteger target = MAX(0, MIN(maxPage, self.rightEdgeStartPage + deltaPages));
+            self.rightEdgeTargetPage = target;
+            [self updateScrubPreviewForPageIndex:target];
+            CGFloat w = CGRectGetWidth(self.hostView.bounds);
+            CGFloat pillW = CGRectGetWidth(self.scrubPreviewPill.frame);
+            CGFloat pillH = CGRectGetHeight(self.scrubPreviewPill.frame);
+            self.scrubPreviewPill.frame = CGRectMake(floor((w - pillW) * 0.5),
+                                                     kK93TopBarHeight + 16.0,
+                                                     pillW,
+                                                     pillH);
+        } else if (gr.state == UIGestureRecognizerStateEnded) {
+            BOOL active = self.isRightEdgeScrubbing;
+            NSInteger target = self.rightEdgeTargetPage;
+            self.isRightEdgeScrubbing = NO;
+            [UIView animateWithDuration:0.18 animations:^{
+                self.scrubPreviewPill.alpha = 0.0;
+            }];
+            if (active && target != self.currentPageIndex) {
+                [self.delegate readerChrome:self didScrubToPageIndex:target];
+            }
+        } else if (gr.state == UIGestureRecognizerStateCancelled ||
+                   gr.state == UIGestureRecognizerStateFailed) {
+            self.isRightEdgeScrubbing = NO;
+            [UIView animateWithDuration:0.18 animations:^{
+                self.scrubPreviewPill.alpha = 0.0;
+            }];
+        }
     }
 }
 

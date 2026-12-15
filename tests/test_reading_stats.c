@@ -239,6 +239,82 @@ static void test_custom_opds_and_paired_audio(sqlite3 *db) {
           "paired_audio_book_id unpair failed");
 }
 
+static void test_selective_stats_reset_and_daily_delete(sqlite3 *db) {
+    char err[256] = {0};
+    const int64_t now_ts = 1781524800LL; /* 2026-06-15 12:00:00 UTC */
+
+    /* 1. Daily history query (ordered DESC, respects limit) */
+    K93DailyStatBucket hist[5];
+    size_t hist_count = 0;
+    int rc = k93_db_query_daily_reading_stats(db, 5, hist, &hist_count, err, sizeof(err));
+    CHECK(rc == SQLITE_OK && hist_count == 5, "daily history query with limit=5 failed");
+    CHECK(strcmp(hist[0].date_iso, "2026-06-15") == 0 && hist[0].total_seconds == 240,
+          "daily history[0] should be newest day 2026-06-15 (240s)");
+    for (size_t i = 1; i < hist_count; i++) {
+        CHECK(strcmp(hist[i - 1].date_iso, hist[i].date_iso) > 0,
+              "daily history must be sorted descending by date_iso");
+    }
+
+    /* 2. Reject invalid ISO dates cleanly */
+    int del_rows = -1;
+    CHECK(k93_db_delete_reading_stats_for_iso_date(db, NULL, &del_rows, err, sizeof(err)) != SQLITE_OK,
+          "NULL iso_date must fail");
+    CHECK(k93_db_delete_reading_stats_for_iso_date(db, "", &del_rows, err, sizeof(err)) != SQLITE_OK,
+          "empty iso_date must fail");
+    CHECK(k93_db_delete_reading_stats_for_iso_date(db, "2026/06/15", &del_rows, err, sizeof(err)) != SQLITE_OK,
+          "slash-separated date must fail");
+    CHECK(k93_db_delete_reading_stats_for_iso_date(db, "2026-13-01", &del_rows, err, sizeof(err)) != SQLITE_OK,
+          "month 13 iso_date must fail");
+    CHECK(k93_db_delete_reading_stats_for_iso_date(db, "2026-06-32", &del_rows, err, sizeof(err)) != SQLITE_OK,
+          "day 32 iso_date must fail");
+
+    /* 3. Delete single calendar day (today 2026-06-15 has 3 rows, 240s) */
+    int before_total_rows = query_int(db, "SELECT COUNT(*) FROM page_stat_data;");
+    del_rows = 0;
+    rc = k93_db_delete_reading_stats_for_iso_date(db, "2026-06-15", &del_rows, err, sizeof(err));
+    CHECK(rc == SQLITE_OK && del_rows == 3, "deleteReadingStatsForISODate('2026-06-15') should delete 3 rows");
+    CHECK(query_int(db, "SELECT COUNT(*) FROM page_stat_data;") == before_total_rows - 3,
+          "row count after single-day delete mismatch");
+
+    K93ReadingStatsSummaryC after_day;
+    CHECK(k93_db_query_reading_stats(db, now_ts, &after_day, err, sizeof(err)) == SQLITE_OK,
+          "summary query after single-day delete failed");
+    CHECK(after_day.today_seconds == 0, "today_seconds must be 0 after deleting 2026-06-15");
+    CHECK(after_day.total_seconds == 1310 - 240, "total_seconds after single-day delete mismatch");
+    /* Yesterday (-1d) and -2d remain -> current streak drops from 3 to 2 */
+    CHECK(after_day.current_streak_days == 2, "current_streak_days after deleting today should be 2");
+
+    /* 4. Selective per-book stats reset (book 1 has remaining rows on -1d, -20d, -100d = 3 rows, 360s) */
+    int b1_before = query_int(db, "SELECT COUNT(*) FROM page_stat_data WHERE book_id=1;");
+    int other_before = query_int(db, "SELECT COUNT(*) FROM page_stat_data WHERE book_id!=1;");
+    CHECK(b1_before == 3 && other_before > 0, "unexpected row counts before book 1 stats reset");
+
+    rc = k93_db_reset_reading_stats_for_book(db, 1, err, sizeof(err));
+    CHECK(rc == SQLITE_OK, "k93_db_reset_reading_stats_for_book(1) failed");
+    CHECK(query_int(db, "SELECT COUNT(*) FROM page_stat_data WHERE book_id=1;") == 0,
+          "book 1 stats should be 0 after resetReadingStatsForBookId:1");
+    CHECK(query_int(db, "SELECT COUNT(*) FROM page_stat_data WHERE book_id!=1;") == other_before,
+          "resetting book 1 stats must not touch other books");
+    CHECK(query_int(db, "SELECT COUNT(*) FROM books WHERE id=1;") == 1,
+          "resetting book 1 stats must not delete the book row");
+
+    /* 5. Reset ALL reading stats */
+    rc = k93_db_reset_all_reading_stats(db, err, sizeof(err));
+    CHECK(rc == SQLITE_OK, "k93_db_reset_all_reading_stats failed");
+    CHECK(query_int(db, "SELECT COUNT(*) FROM page_stat_data;") == 0,
+          "page_stat_data must be empty after resetAllReadingStats");
+    CHECK(query_int(db, "SELECT COUNT(*) FROM books;") >= 9,
+          "resetAllReadingStats must preserve books table");
+
+    K93ReadingStatsSummaryC after_all;
+    CHECK(k93_db_query_reading_stats(db, now_ts, &after_all, err, sizeof(err)) == SQLITE_OK,
+          "summary query after resetAllReadingStats failed");
+    CHECK(after_all.total_seconds == 0 && after_all.today_seconds == 0 &&
+          after_all.current_streak_days == 0 && after_all.longest_streak_days == 0 &&
+          after_all.daily_count == 0 && after_all.top_book_count == 0,
+          "summary must be all zeros after resetAllReadingStats");
+}
+
 int main(void) {
     sqlite3 *db = NULL;
     CHECK(sqlite3_open(":memory:", &db) == SQLITE_OK && db != NULL, "sqlite3_open(:memory:) failed");
@@ -257,8 +333,9 @@ int main(void) {
     test_dwell_cap_and_ring_debounce(db);
     test_90day_streaks_aggregates_and_top_books(db);
     test_custom_opds_and_paired_audio(db);
+    test_selective_stats_reset_and_daily_delete(db);
 
     sqlite3_close(db);
-    printf("PASS: test_reading_stats (v6 schema + 120s dwell cap + 50-turn ring flush + 90-day streaks/daily/top8 + custom_opds_feeds + paired_audio_book_id)\n");
+    printf("PASS: test_reading_stats (v6 schema + 120s dwell cap + 50-turn ring flush + 90-day streaks/daily/top8 + custom_opds_feeds + paired_audio_book_id + selective day/book/all stats reset)\n");
     return 0;
 }

@@ -4,6 +4,12 @@
 #import "K93LibraryManager.h"
 #import "K93BookCoverGenerator.h"
 #import "K93TOCBookmarksViewController.h"
+#import "K93TextReaderViewController.h"
+#import "K93PDFReaderViewController.h"
+#import "K93DjVuReaderViewController.h"
+#import "K93CBZReaderViewController.h"
+#import "K93MemoryCoordinator.h"
+#import "K93ModalDismissHelper.h"
 #import "K93Theme.h"
 
 #import <AVFoundation/AVFoundation.h>
@@ -18,7 +24,7 @@ NSString *const K93AudiobookSessionTimeDidChangeNotification  = @"K93AudiobookSe
 
 static const double kK93SleepFadeDurationSec = 15.0;
 static const double kK93SleepFadeIntervalSec = 0.1;
-static const NSInteger kK93SleepFadeTotalSteps = 150;
+static NSString *const kK93AudioCustomSleepMinsKey = @"K93AudioLastCustomSleepMinutes";
 
 static __weak K93AudioPlayerViewController *gActiveAudioPlayer = nil;
 
@@ -56,6 +62,7 @@ static UIImage *K93DownsampleAudioArtwork(NSData *data, CGFloat maxPixelSize) {
 @property (nonatomic, assign, readwrite) double durationSeconds;
 @property (nonatomic, assign, readwrite) NSInteger currentChapterIndex;
 @property (nonatomic, assign, readwrite) K93AudioSleepTimerMode sleepTimerMode;
+@property (nonatomic, assign, readwrite) double sleepTargetEndSeconds;
 @property (nonatomic, strong, readwrite, nullable) NSDate *sleepFireDate;
 @property (nonatomic, assign, readwrite) BOOL isSleepFading;
 @property (nonatomic, assign, readwrite) NSTimeInterval lastPauseTimestamp;
@@ -67,6 +74,7 @@ static UIImage *K93DownsampleAudioArtwork(NSData *data, CGFloat maxPixelSize) {
 @property (nonatomic, assign) NSInteger sleepTargetChapterIndex;
 @property (nonatomic, strong, nullable) dispatch_source_t sleepFadeTimer;
 @property (nonatomic, assign) NSInteger sleepFadeStep;
+@property (nonatomic, assign) NSInteger sleepFadeTotalSteps;
 
 @property (nonatomic, strong, nullable) MPMediaItemArtwork *nowPlayingArtwork;
 @property (nonatomic, strong) NSMutableArray *remoteCommandTargets;
@@ -75,6 +83,8 @@ static UIImage *K93DownsampleAudioArtwork(NSData *data, CGFloat maxPixelSize) {
 @end
 
 @implementation K93AudiobookSession
+
+@synthesize customSleepMinutes = _customSleepMinutes;
 
 + (instancetype)sharedSession {
     static K93AudiobookSession *shared = nil;
@@ -107,6 +117,46 @@ static UIImage *K93DownsampleAudioArtwork(NSData *data, CGFloat maxPixelSize) {
     if (t >= 1.0) return 0.0f;
     double rem = 1.0 - t;
     return (float)(rem * rem);
+}
+
++ (double)chapterEndSecondsForChapters:(nullable NSArray *)chapters
+                                atTime:(double)currentSeconds
+                         trackDuration:(double)trackDuration {
+    double safeTime = (isnan(currentSeconds) || isinf(currentSeconds) || currentSeconds < 0.0) ? 0.0 : currentSeconds;
+    double safeTrackDur = (isnan(trackDuration) || isinf(trackDuration) || trackDuration < 0.0) ? 0.0 : trackDuration;
+
+    if (chapters.count > 0) {
+        NSInteger matchIdx = 0;
+        for (NSUInteger i = 0; i < chapters.count; i++) {
+            K93AudioChapter *ch = chapters[i];
+            if (![ch isKindOfClass:[K93AudioChapter class]]) continue;
+            if (safeTime + 0.05 >= ch.startSeconds) {
+                matchIdx = (NSInteger)i;
+            } else {
+                break;
+            }
+        }
+        K93AudioChapter *cur = chapters[(NSUInteger)matchIdx];
+        if ([cur isKindOfClass:[K93AudioChapter class]]) {
+            if (cur.durationSeconds > 0.05) {
+                double endSec = cur.startSeconds + cur.durationSeconds;
+                if (safeTrackDur > 0.0 && endSec > safeTrackDur) {
+                    endSec = safeTrackDur;
+                }
+                return endSec;
+            }
+            if ((NSUInteger)(matchIdx + 1) < chapters.count) {
+                K93AudioChapter *next = chapters[(NSUInteger)(matchIdx + 1)];
+                if ([next isKindOfClass:[K93AudioChapter class]] && next.startSeconds > cur.startSeconds) {
+                    return next.startSeconds;
+                }
+            }
+            if (safeTrackDur > cur.startSeconds) {
+                return safeTrackDur;
+            }
+        }
+    }
+    return safeTrackDur;
 }
 
 - (instancetype)init {
@@ -202,6 +252,8 @@ static UIImage *K93DownsampleAudioArtwork(NSData *data, CGFloat maxPixelSize) {
     self.book = [book copy];
     self.currentChapterIndex = -1;
     self.sleepTimerMode = K93AudioSleepTimerOff;
+    _customSleepMinutes = 0;
+    self.sleepTargetEndSeconds = 0.0;
     self.sleepFireDate = nil;
     self.sleepTargetChapterIndex = -1;
     self.lastPauseTimestamp = 0.0;
@@ -349,6 +401,8 @@ static UIImage *K93DownsampleAudioArtwork(NSData *data, CGFloat maxPixelSize) {
     self.durationSeconds = 0.0;
     self.currentChapterIndex = -1;
     self.sleepTimerMode = K93AudioSleepTimerOff;
+    _customSleepMinutes = 0;
+    self.sleepTargetEndSeconds = 0.0;
     self.sleepFireDate = nil;
     self.sleepTargetChapterIndex = -1;
     self.lastPauseTimestamp = 0.0;
@@ -511,11 +565,31 @@ static UIImage *K93DownsampleAudioArtwork(NSData *data, CGFloat maxPixelSize) {
 
 #pragma mark - Sleep Timer, Rolling Pre-Sleep Bookmark & 15s Quadratic Fade-Out
 
+- (void)writeRollingSleepBookmarkAtSeconds:(double)tsSeconds {
+    if (self.book.bookId <= 0) return;
+    double safeTs = fmax(0.0, tsSeconds);
+    NSInteger chapIdx = self.document ? [self.document chapterIndexAtTime:safeTs] : self.currentChapterIndex;
+    NSString *chapTitle = @"";
+    if (self.document && chapIdx >= 0 && (NSUInteger)chapIdx < self.document.chapters.count) {
+        chapTitle = self.document.chapters[(NSUInteger)chapIdx].title ?: @"";
+    }
+    NSString *tsStr = K93FormatDurationSeconds(safeTs);
+    NSString *excerpt = chapTitle.length > 0
+        ? [NSString stringWithFormat:@"%@   %@", tsStr, chapTitle]
+        : tsStr;
+    [[K93Database sharedDatabase] upsertRollingSleepBookmarkForBookId:self.book.bookId
+                                                     timestampSeconds:safeTs
+                                                         chapterIndex:MAX(0, chapIdx)
+                                                              excerpt:excerpt];
+}
+
 - (void)setSleepMode:(K93AudioSleepTimerMode)mode {
     [self cancelSleepFadeOut];
     self.sleepTimerMode = mode;
+    _customSleepMinutes = 0;
     self.sleepFireDate = nil;
     self.sleepTargetChapterIndex = -1;
+    self.sleepTargetEndSeconds = 0.0;
 
     switch (mode) {
         case K93AudioSleepTimerOff:
@@ -535,31 +609,72 @@ static UIImage *K93DownsampleAudioArtwork(NSData *data, CGFloat maxPixelSize) {
         case K93AudioSleepTimer60Min:
             self.sleepFireDate = [NSDate dateWithTimeIntervalSinceNow:(60.0 * 60.0)];
             break;
-        case K93AudioSleepTimerEndOfChapter:
+        case K93AudioSleepTimerEndOfChapter: {
+            if (self.document) {
+                self.currentChapterIndex = [self.document chapterIndexAtTime:self.currentSeconds];
+            }
             self.sleepTargetChapterIndex = self.currentChapterIndex;
+            self.sleepTargetEndSeconds = [self currentChapterEndSeconds];
             break;
+        }
+        case K93AudioSleepTimerCustom: {
+            NSInteger saved = [[NSUserDefaults standardUserDefaults] integerForKey:kK93AudioCustomSleepMinsKey];
+            NSInteger clamped = (saved >= 1 && saved <= 240) ? saved : 20;
+            _customSleepMinutes = clamped;
+            self.sleepFireDate = [NSDate dateWithTimeIntervalSinceNow:((double)clamped * 60.0)];
+            break;
+        }
     }
 
     /* Write/update rolling "Sleep timer start" bookmark whenever a sleep timer starts */
-    if (mode != K93AudioSleepTimerOff && self.book.bookId > 0) {
-        NSString *chapTitle = [self currentChapterTitle];
-        NSString *tsStr = K93FormatDurationSeconds(self.currentSeconds);
-        NSString *excerpt = chapTitle.length > 0
-            ? [NSString stringWithFormat:@"%@   %@", tsStr, chapTitle]
-            : tsStr;
-        [[K93Database sharedDatabase] upsertRollingSleepBookmarkForBookId:self.book.bookId
-                                                         timestampSeconds:self.currentSeconds
-                                                             chapterIndex:MAX(0, self.currentChapterIndex)
-                                                                  excerpt:excerpt];
+    if (mode != K93AudioSleepTimerOff) {
+        [self writeRollingSleepBookmarkAtSeconds:self.currentSeconds];
+    }
+
+    /* If End-of-Chapter has <15s remaining right now while playing, begin fade immediately */
+    if (mode == K93AudioSleepTimerEndOfChapter && self.isPlaying && self.sleepTargetEndSeconds > 0.0) {
+        double remAudio = self.sleepTargetEndSeconds - self.currentSeconds;
+        if (remAudio <= 0.15) {
+            [self finishSleepFadeOut];
+            return;
+        }
+        double remWall = remAudio / fmax(0.75, (double)self.playbackRate);
+        if (remAudio <= kK93SleepFadeDurationSec || remWall <= kK93SleepFadeDurationSec) {
+            double fadeDur = fmax(0.5, fmin(kK93SleepFadeDurationSec, remWall));
+            [self startSleepFadeOutWithDuration:fadeDur];
+            return;
+        }
     }
 
     [self postStateChanged];
 }
 
+- (void)setCustomSleepMinutes:(NSInteger)minutes {
+    NSInteger clamped = MAX(1, MIN(240, minutes));
+    [self cancelSleepFadeOut];
+    self.sleepTimerMode = K93AudioSleepTimerCustom;
+    _customSleepMinutes = clamped;
+    self.sleepTargetChapterIndex = -1;
+    self.sleepTargetEndSeconds = 0.0;
+    self.sleepFireDate = [NSDate dateWithTimeIntervalSinceNow:((double)clamped * 60.0)];
+
+    [[NSUserDefaults standardUserDefaults] setInteger:clamped forKey:kK93AudioCustomSleepMinsKey];
+    [self writeRollingSleepBookmarkAtSeconds:self.currentSeconds];
+    [self postStateChanged];
+}
+
 - (void)startSleepFadeOutNow {
+    [self startSleepFadeOutWithDuration:kK93SleepFadeDurationSec];
+}
+
+- (void)startSleepFadeOutWithDuration:(NSTimeInterval)durationSeconds {
     if (self.isSleepFading || !self.player) return;
     self.isSleepFading = YES;
     self.sleepFadeStep = 0;
+
+    double clampedDur = (durationSeconds > 0.2) ? fmin(kK93SleepFadeDurationSec, durationSeconds) : 0.2;
+    NSInteger totalSteps = MAX(2, (NSInteger)llround(clampedDur / kK93SleepFadeIntervalSec));
+    self.sleepFadeTotalSteps = totalSteps;
 
     dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
     if (!timer) {
@@ -577,11 +692,12 @@ static UIImage *K93DownsampleAudioArtwork(NSData *data, CGFloat maxPixelSize) {
         if (!strongSelf || !strongSelf.isSleepFading) return;
 
         strongSelf.sleepFadeStep++;
-        double progress = (double)strongSelf.sleepFadeStep / (double)kK93SleepFadeTotalSteps;
+        NSInteger steps = MAX(1, strongSelf.sleepFadeTotalSteps);
+        double progress = (double)strongSelf.sleepFadeStep / (double)steps;
         float vol = [[strongSelf class] quadraticFadeVolumeForProgress:progress];
         strongSelf.player.volume = vol;
 
-        if (strongSelf.sleepFadeStep >= kK93SleepFadeTotalSteps) {
+        if (strongSelf.sleepFadeStep >= steps) {
             [strongSelf finishSleepFadeOut];
         }
     });
@@ -596,17 +712,24 @@ static UIImage *K93DownsampleAudioArtwork(NSData *data, CGFloat maxPixelSize) {
     }
     self.isSleepFading = NO;
     self.sleepTimerMode = K93AudioSleepTimerOff;
+    _customSleepMinutes = 0;
     self.sleepFireDate = nil;
     self.sleepTargetChapterIndex = -1;
+    self.sleepTargetEndSeconds = 0.0;
 
     if (self.player) {
         [self.player pause];
         self.isPlaying = NO;
         self.lastPauseTimestamp = [NSDate timeIntervalSinceReferenceDate];
 
-        /* Rewind 15.0s so the listener resumes where the fade began, then restore volume = 1.0 */
+        /* Rewind 15.0s so the listener resumes where the fade began, save pre-sleep bookmark, restore volume = 1.0 */
         double rewindTarget = fmax(0.0, self.currentSeconds - kK93SleepFadeDurationSec);
         self.currentSeconds = rewindTarget;
+        if (self.document) {
+            self.currentChapterIndex = [self.document chapterIndexAtTime:rewindTarget];
+        }
+        [self writeRollingSleepBookmarkAtSeconds:rewindTarget];
+
         CMTime cm = CMTimeMakeWithSeconds(rewindTarget, 600);
         __weak typeof(self) weakSelf = self;
         [self.player seekToTime:cm
@@ -637,6 +760,7 @@ static UIImage *K93DownsampleAudioArtwork(NSData *data, CGFloat maxPixelSize) {
     }
     self.isSleepFading = NO;
     self.sleepFadeStep = 0;
+    self.sleepFadeTotalSteps = 0;
     if (self.player) {
         self.player.volume = 1.0f;
     }
@@ -644,19 +768,23 @@ static UIImage *K93DownsampleAudioArtwork(NSData *data, CGFloat maxPixelSize) {
 
 #pragma mark - Timestamped Audio Notes & Chapter Helpers
 
+- (double)currentChapterEndSeconds {
+    double dur = self.durationSeconds;
+    if (dur <= 0.0 && self.document) {
+        dur = self.document.durationSeconds;
+    }
+    return [[self class] chapterEndSecondsForChapters:self.document.chapters
+                                               atTime:self.currentSeconds
+                                        trackDuration:dur];
+}
+
 - (double)currentChapterRemainingSeconds {
     double cur = self.currentSeconds;
-    if (self.document &&
-        self.currentChapterIndex >= 0 &&
-        (NSUInteger)self.currentChapterIndex < self.document.chapters.count) {
-        K93AudioChapter *ch = self.document.chapters[(NSUInteger)self.currentChapterIndex];
-        double endSec = ch.endSeconds;
-        if (endSec > cur) {
-            return endSec - cur;
-        }
-    }
-    if (self.durationSeconds > cur) {
-        return self.durationSeconds - cur;
+    double endSec = (self.sleepTimerMode == K93AudioSleepTimerEndOfChapter && self.sleepTargetEndSeconds > 0.0)
+        ? self.sleepTargetEndSeconds
+        : [self currentChapterEndSeconds];
+    if (endSec > cur) {
+        return endSec - cur;
     }
     return 0.0;
 }
@@ -719,6 +847,7 @@ static UIImage *K93DownsampleAudioArtwork(NSData *data, CGFloat maxPixelSize) {
             double d = CMTimeGetSeconds(itemDur);
             if (!isnan(d) && !isinf(d) && d > 0.0) {
                 self.durationSeconds = d;
+                [self.document updateDurationSecondsIfNeeded:d];
             }
         }
     }
@@ -729,20 +858,27 @@ static UIImage *K93DownsampleAudioArtwork(NSData *data, CGFloat maxPixelSize) {
         self.currentChapterIndex = [self.document chapterIndexAtTime:secs];
     }
 
-    /* Check End-of-Chapter sleep timer (start 15s fade as chapter end approaches) */
-    if (self.sleepTimerMode == K93AudioSleepTimerEndOfChapter && self.isPlaying && !self.isSleepFading) {
-        if (self.sleepTargetChapterIndex >= 0 &&
-            prevChapter >= 0 &&
-            self.currentChapterIndex != self.sleepTargetChapterIndex) {
-            self.sleepTimerMode = K93AudioSleepTimerOff;
-            self.sleepTargetChapterIndex = -1;
-            [self pauseAndSave:YES];
+    /* Check End-of-Chapter sleep timer: fade at end - 15s, pause cleanly at exact chapter boundary */
+    if (self.sleepTimerMode == K93AudioSleepTimerEndOfChapter && self.isPlaying) {
+        if (self.sleepTargetEndSeconds <= 0.0) {
+            self.sleepTargetEndSeconds = [self currentChapterEndSeconds];
+        }
+        double targetEnd = self.sleepTargetEndSeconds;
+        BOOL passedBoundary = ((targetEnd > 0.0 && secs >= targetEnd - 0.15) ||
+                               (self.sleepTargetChapterIndex >= 0 &&
+                                prevChapter >= 0 &&
+                                self.currentChapterIndex > self.sleepTargetChapterIndex));
+        if (passedBoundary) {
+            [self finishSleepFadeOut];
             return;
         }
-        double remChapAudio = [self currentChapterRemainingSeconds];
-        double remWall = remChapAudio / fmax(0.75, (double)self.playbackRate);
-        if (remChapAudio > 0.5 && remWall <= kK93SleepFadeDurationSec) {
-            [self startSleepFadeOutNow];
+        if (!self.isSleepFading && targetEnd > 0.0) {
+            double remChapAudio = targetEnd - secs;
+            double remWall = remChapAudio / fmax(0.75, (double)self.playbackRate);
+            if (remChapAudio <= kK93SleepFadeDurationSec || remWall <= kK93SleepFadeDurationSec) {
+                double fadeDur = fmax(0.5, fmin(kK93SleepFadeDurationSec, remWall));
+                [self startSleepFadeOutWithDuration:fadeDur];
+            }
         }
     }
 
@@ -1007,7 +1143,13 @@ static UIImage *K93DownsampleAudioArtwork(NSData *data, CGFloat maxPixelSize) {
 @interface K93AudioPlayerViewController () <UITableViewDataSource, UITableViewDelegate>
 
 @property (nonatomic, strong, readwrite) K93Book *book;
+@property (nonatomic, strong, nullable) K93Book *pairedBook;
 @property (nonatomic, assign) BOOL isScrubbing;
+
+@property (nonatomic, strong, nullable) UIBarButtonItem *doneBarItem;
+@property (nonatomic, strong) UIBarButtonItem *pairedBookBarItem;
+@property (nonatomic, strong) UIBarButtonItem *chaptersBarItem;
+@property (nonatomic, strong) UIBarButtonItem *notesBarItem;
 
 /* UI components (solid elevated theme surfaces, >= 44pt targets) */
 @property (nonatomic, strong) UIView *contentContainer;
@@ -1101,22 +1243,25 @@ static UIImage *K93DownsampleAudioArtwork(NSData *data, CGFloat maxPixelSize) {
 
     self.title = @"Audiobook";
     if (self.presentingViewController != nil || self.navigationController.presentingViewController != nil) {
-        self.navigationItem.leftBarButtonItem =
-            [[UIBarButtonItem alloc] initWithTitle:@"Done"
-                                             style:UIBarButtonItemStyleDone
-                                            target:self
-                                            action:@selector(closeSheetTapped)];
+        self.doneBarItem = [[UIBarButtonItem alloc] initWithTitle:@"Done"
+                                                            style:UIBarButtonItemStyleDone
+                                                           target:self
+                                                           action:@selector(closeSheetTapped)];
     }
 
-    UIBarButtonItem *chaptersItem = [[UIBarButtonItem alloc] initWithTitle:@"Chapters"
-                                                                     style:UIBarButtonItemStylePlain
-                                                                    target:self
-                                                                    action:@selector(toggleChapterDrawer)];
-    UIBarButtonItem *notesItem = [[UIBarButtonItem alloc] initWithTitle:@"Notes"
-                                                                  style:UIBarButtonItemStylePlain
-                                                                 target:self
-                                                                 action:@selector(openNotesAndBookmarksSheet)];
-    self.navigationItem.rightBarButtonItems = @[chaptersItem, notesItem];
+    self.pairedBookBarItem = [[UIBarButtonItem alloc] initWithTitle:@"Book"
+                                                              style:UIBarButtonItemStylePlain
+                                                             target:self
+                                                             action:@selector(openPairedBookTapped)];
+    self.chaptersBarItem = [[UIBarButtonItem alloc] initWithTitle:@"Chapters"
+                                                            style:UIBarButtonItemStylePlain
+                                                           target:self
+                                                           action:@selector(toggleChapterDrawer)];
+    self.notesBarItem = [[UIBarButtonItem alloc] initWithTitle:@"Notes"
+                                                         style:UIBarButtonItemStylePlain
+                                                        target:self
+                                                        action:@selector(openNotesAndBookmarksSheet)];
+    [self refreshPairedBookNavigationItems];
 
     [self buildUI];
     [self applyTheme];
@@ -1162,10 +1307,12 @@ static UIImage *K93DownsampleAudioArtwork(NSData *data, CGFloat maxPixelSize) {
     [super viewDidAppear:animated];
     [[UIApplication sharedApplication] beginReceivingRemoteControlEvents];
     [self becomeFirstResponder];
+    [K93ModalDismissHelper attachTapOutsideToDismissForViewController:self];
 }
 
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
+    [K93ModalDismissHelper detachTapOutsideToDismissForViewController:self];
     /* Persist progress, but keep audio playing seamlessly for the Library Mini-Bar! */
     [self.session persistCurrentProgress];
     if (self.isMovingFromParentViewController || self.isBeingDismissed) {
@@ -1185,6 +1332,93 @@ static UIImage *K93DownsampleAudioArtwork(NSData *data, CGFloat maxPixelSize) {
 
 - (void)closeSheetTapped {
     [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (void)refreshPairedBookNavigationItems {
+    K93Book *activeBook = self.session.book ?: self.book;
+    K93Book *paired = nil;
+    if (activeBook.bookId > 0) {
+        K93Book *candidate = [[K93Database sharedDatabase] bookPairedWithAudioBookId:activeBook.bookId];
+        if (candidate != nil &&
+            !K93BookFormatIsAudiobook(candidate.format) &&
+            candidate.filePath.length > 0 &&
+            [[NSFileManager defaultManager] fileExistsAtPath:candidate.filePath]) {
+            paired = candidate;
+        }
+    }
+    self.pairedBook = paired;
+
+    if (self.doneBarItem != nil) {
+        self.navigationItem.leftBarButtonItems = paired
+            ? @[self.doneBarItem, self.pairedBookBarItem]
+            : @[self.doneBarItem];
+        self.navigationItem.rightBarButtonItems = @[self.chaptersBarItem, self.notesBarItem];
+    } else {
+        self.navigationItem.rightBarButtonItems = paired
+            ? @[self.chaptersBarItem, self.notesBarItem, self.pairedBookBarItem]
+            : @[self.chaptersBarItem, self.notesBarItem];
+    }
+}
+
+- (void)openPairedBookTapped {
+    if (!self.pairedBook) {
+        [self refreshPairedBookNavigationItems];
+        if (!self.pairedBook) return;
+    }
+    [self.session persistCurrentProgress];
+
+    K93Book *freshBook = [[K93Database sharedDatabase] bookForId:self.pairedBook.bookId] ?: self.pairedBook;
+    UIViewController *presenter = self.navigationController.presentingViewController ?: self.presentingViewController;
+    UINavigationController *hostNav = [presenter isKindOfClass:[UINavigationController class]]
+        ? (UINavigationController *)presenter
+        : presenter.navigationController;
+
+    void (^openReaderBlock)(void) = ^{
+        if (!hostNav || !freshBook) return;
+        UIViewController *topVC = hostNav.topViewController;
+        BOOL topIsReader = ([topVC isKindOfClass:[K93TextReaderViewController class]] ||
+                            [topVC isKindOfClass:[K93PDFReaderViewController class]] ||
+                            [topVC isKindOfClass:[K93DjVuReaderViewController class]] ||
+                            [topVC isKindOfClass:[K93CBZReaderViewController class]]);
+        if (topIsReader) {
+            id topBookObj = nil;
+            @try {
+                topBookObj = [topVC valueForKey:@"book"];
+            } @catch (NSException *ex) {
+                (void)ex;
+            }
+            if ([topBookObj isKindOfClass:[K93Book class]] &&
+                ((K93Book *)topBookObj).bookId == freshBook.bookId) {
+                return;
+            }
+            [hostNav popToRootViewControllerAnimated:NO];
+        }
+
+        [[K93MemoryCoordinator sharedCoordinator] notifyDidEnterReader];
+        UIViewController *readerVC = nil;
+        if (freshBook.format == K93BookFormatPDF) {
+            readerVC = [[K93PDFReaderViewController alloc] initWithBook:freshBook];
+        } else if (freshBook.format == K93BookFormatDjVu) {
+#if defined(HAVE_DJVULIBRE) && HAVE_DJVULIBRE
+            readerVC = [[K93DjVuReaderViewController alloc] initWithBook:freshBook];
+#else
+            readerVC = nil;
+#endif
+        } else if (freshBook.format == K93BookFormatCBZ) {
+            readerVC = [[K93CBZReaderViewController alloc] initWithBook:freshBook];
+        } else {
+            readerVC = [[K93TextReaderViewController alloc] initWithBook:freshBook];
+        }
+        if (readerVC) {
+            [hostNav pushViewController:readerVC animated:YES];
+        }
+    };
+
+    if (presenter != nil) {
+        [self dismissViewControllerAnimated:YES completion:openReaderBlock];
+    } else {
+        openReaderBlock();
+    }
 }
 
 #pragma mark - UI Construction
@@ -1587,9 +1821,8 @@ static UIImage *K93DownsampleAudioArtwork(NSData *data, CGFloat maxPixelSize) {
     BOOL hasChapters = (doc.chapters.count > 0);
     self.prevChapterButton.enabled = hasChapters;
     self.nextChapterButton.enabled = hasChapters;
-    if (self.navigationItem.rightBarButtonItems.count > 0) {
-        self.navigationItem.rightBarButtonItems[0].enabled = hasChapters;
-    }
+    self.chaptersBarItem.enabled = hasChapters;
+    [self refreshPairedBookNavigationItems];
 
     if (hasChapters) {
         self.drawerHeaderLabel.text = [NSString stringWithFormat:@"Chapters (%lu)", (unsigned long)doc.chapters.count];
@@ -1618,7 +1851,10 @@ static UIImage *K93DownsampleAudioArtwork(NSData *data, CGFloat maxPixelSize) {
     if (s.isSleepFading) {
         title = @"Fading...";
     } else if (s.sleepTimerMode == K93AudioSleepTimerEndOfChapter) {
-        title = @"End Ch.";
+        double rem = [s currentChapterRemainingSeconds];
+        title = (rem > 0.5)
+            ? [NSString stringWithFormat:@"Ch %@", K93FormatDurationSeconds(rem)]
+            : @"End Ch.";
     } else if (s.sleepFireDate != nil) {
         NSTimeInterval rem = [s.sleepFireDate timeIntervalSinceNow];
         if (rem < 0.0) rem = 0.0;
@@ -1764,17 +2000,52 @@ static UIImage *K93DownsampleAudioArtwork(NSData *data, CGFloat maxPixelSize) {
         (void)a;
         [self.session setSleepMode:K93AudioSleepTimer60Min];
     }]];
-    if (self.session.document.chapters.count > 0) {
-        [sheet addAction:[UIAlertAction actionWithTitle:@"End of chapter" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+    if (self.session.document.chapters.count > 0 || self.session.durationSeconds > 1.0) {
+        NSString *eocTitle = (self.session.document.chapters.count > 0) ? @"End of chapter" : @"End of track";
+        [sheet addAction:[UIAlertAction actionWithTitle:eocTitle style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
             (void)a;
             [self.session setSleepMode:K93AudioSleepTimerEndOfChapter];
         }]];
     }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Custom..." style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        (void)a;
+        [self promptCustomSleepMinutes];
+    }]];
     [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
     sheet.popoverPresentationController.sourceView = sender;
     sheet.popoverPresentationController.sourceRect = sender.bounds;
     sheet.popoverPresentationController.backgroundColor = [K93Theme currentGlobalTheme].elevatedColor;
     [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)promptCustomSleepMinutes {
+    NSInteger lastCustom = [[NSUserDefaults standardUserDefaults] integerForKey:kK93AudioCustomSleepMinsKey];
+    if (lastCustom < 1 || lastCustom > 240) {
+        lastCustom = (self.session.customSleepMinutes >= 1 && self.session.customSleepMinutes <= 240)
+            ? self.session.customSleepMinutes
+            : 20;
+    }
+
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Custom Sleep Timer"
+                                                                   message:@"Enter duration in minutes (1 to 240)."
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.keyboardType = UIKeyboardTypeNumberPad;
+        tf.placeholder = @"Minutes (1-240)";
+        tf.text = [NSString stringWithFormat:@"%ld", (long)lastCustom];
+        tf.clearButtonMode = UITextFieldViewModeWhileEditing;
+    }];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Start" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        (void)a;
+        NSString *raw = [alert.textFields.firstObject.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        NSInteger mins = [raw integerValue];
+        if (mins < 1) mins = 1;
+        if (mins > 240) mins = 240;
+        [weakSelf.session setCustomSleepMinutes:mins];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
 }
 
 - (void)addAudioNoteTapped {

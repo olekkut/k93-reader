@@ -72,6 +72,15 @@ FOUNDATION_EXPORT NSString * const K93StarDictDidChangeNotification;
 - (nullable K93StarDictLookupResult *)lookupWord:(NSString *)word;
 
 /*
+ * Language-aware Tier-1 offline lookup:
+ * - When preferredLanguage is nil or @"auto", searches all ready dictionaries.
+ * - When preferredLanguage is explicit (e.g. @"en", @"pl", @"ru"), prefers dictionaries
+ *   matching that language or untagged custom dictionaries, skipping explicitly unrelated pairs.
+ */
+- (nullable K93StarDictLookupResult *)lookupWord:(NSString *)word
+                               preferredLanguage:(nullable NSString *)preferredLanguage;
+
+/*
  * Deletes all files belonging to the given bundle basename (.ifo, .idx, .idx.gz,
  * .dict, .dict.dz, .syn, .k93idx, .k93syn) and refreshes the active list.
  */
@@ -80,6 +89,31 @@ FOUNDATION_EXPORT NSString * const K93StarDictDidChangeNotification;
 
 /* Closes open C handles to release stride tables (e.g. on memory pressure). */
 - (void)releaseResidentTables;
+
+/*
+ * Curated open-source WikDict StarDict catalog (en-pl, pl-en, en-ru, ru-en, en-de, de-en, en-fr, en-es).
+ * Each entry dictionary contains keys:
+ *   @"pair"      : NSString (e.g. @"en-pl")
+ *   @"title"     : NSString (e.g. @"English to Polish")
+ *   @"url"       : NSString (https://download.wikdict.com/dictionaries/stardict/wikdict-<pair>.zip)
+ * wikDictCatalogWithStatus adds @"installed" : @(BOOL).
+ */
++ (NSArray<NSDictionary<NSString *, id> *> *)wikDictCatalog;
+- (NSArray<NSDictionary<NSString *, id> *> *)wikDictCatalogWithStatus;
++ (nullable NSString *)wikDictURLStringForPair:(NSString *)pair;
+
+/*
+ * Downloads a curated WikDict StarDict zip bundle via K93HTTPClient (64 KB streaming to temp .zip),
+ * extracts allowed StarDict files (.ifo/.idx/.idx.gz/.dict/.dict.dz/.syn) via miniz into
+ * dictionariesDirectory, and runs background Stride-64 indexing.
+ * progress (optional) and completion run on main queue.
+ */
+- (void)downloadWikDictPair:(NSString *)pair
+                   progress:(nullable void (^)(int64_t bytesReceived, int64_t expectedBytes))progress
+                 completion:(void (^)(BOOL success, NSString * _Nullable installedBasename, NSError * _Nullable error))completion;
+
+- (void)downloadWikDictPair:(NSString *)pair
+                 completion:(void (^)(BOOL success, NSString * _Nullable installedBasename, NSError * _Nullable error))completion;
 
 @end
 

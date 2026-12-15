@@ -1,4 +1,46 @@
 #import "K93TOCBookmarksViewController.h"
+#import "K93ModalDismissHelper.h"
+
+static NSAttributedString *k93_attributedSearchSnippet(NSString *snippet,
+                                                       NSString *query,
+                                                       UIFont *regularFont,
+                                                       UIFont *boldFont,
+                                                       UIColor *textColor) {
+    NSString *safeSnip = snippet ?: @"";
+    NSMutableAttributedString *attr = [[NSMutableAttributedString alloc] initWithString:safeSnip
+                                                                             attributes:@{
+        NSFontAttributeName: regularFont,
+        NSForegroundColorAttributeName: textColor
+    }];
+    NSString *trimmedQuery = [query stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (safeSnip.length == 0 || trimmedQuery.length == 0) {
+        return attr;
+    }
+
+    NSStringCompareOptions opts = (NSCaseInsensitiveSearch | NSDiacriticInsensitiveSearch);
+    NSArray<NSString *> *rawTokens = [trimmedQuery componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSMutableArray<NSString *> *tokens = [NSMutableArray array];
+    if (rawTokens.count > 1) {
+        [tokens addObject:trimmedQuery];
+    }
+    for (NSString *t in rawTokens) {
+        if (t.length > 0) {
+            [tokens addObject:t];
+        }
+    }
+
+    NSUInteger len = safeSnip.length;
+    for (NSString *tok in tokens) {
+        NSUInteger loc = 0;
+        while (loc < len) {
+            NSRange found = [safeSnip rangeOfString:tok options:opts range:NSMakeRange(loc, len - loc)];
+            if (found.location == NSNotFound || found.length == 0) break;
+            [attr addAttribute:NSFontAttributeName value:boldFont range:found];
+            loc = NSMaxRange(found);
+        }
+    }
+    return attr;
+}
 
 static UIImage *k93_tocEmptyIcon(NSInteger segmentIndex) {
     CGSize sz = CGSizeMake(44.0, 44.0);
@@ -57,7 +99,11 @@ static UIImage *k93_tocEmptyIcon(NSInteger segmentIndex) {
 @property (nonatomic, strong) NSMutableArray<K93AudioNote *> *audioNotes;
 @property (nonatomic, strong) NSArray<K93SearchResult *> *searchResults;
 @property (nonatomic, assign) BOOL searchEnabled;
-@property (nonatomic, copy) NSString *activeSearchQuery;
+@property (nonatomic, copy, readwrite) NSString *activeSearchQuery;
+@property (nonatomic, strong) dispatch_queue_t searchQueue;
+@property (nonatomic, assign) NSUInteger searchGeneration;
+@property (nonatomic, assign) BOOL isSearching;
+@property (nonatomic, strong) UILabel *searchStatusFooterLabel;
 
 @property (nonatomic, strong) UISegmentedControl *segmentControl;
 @property (nonatomic, strong) UISearchBar *searchBar;
@@ -97,6 +143,9 @@ static UIImage *k93_tocEmptyIcon(NSInteger segmentIndex) {
         _searchResults = @[];
         _searchEnabled = searchEnabled;
         _activeSearchQuery = @"";
+        _searchQueue = dispatch_queue_create("org.olekkut.k93reader.inbook-search", DISPATCH_QUEUE_SERIAL);
+        _searchGeneration = 0;
+        _isSearching = NO;
         _currentChapterIndex = -1;
         _currentPageIndex = -1;
         _initialSegmentIndex = 0;
@@ -154,6 +203,10 @@ static UIImage *k93_tocEmptyIcon(NSInteger segmentIndex) {
     self.tableView.tableFooterView = [[UIView alloc] initWithFrame:CGRectZero];
     [self.view addSubview:self.tableView];
 
+    self.searchStatusFooterLabel = [[UILabel alloc] initWithFrame:CGRectMake(0.0, 0.0, 320.0, 38.0)];
+    self.searchStatusFooterLabel.font = [UIFont systemFontOfSize:12.5];
+    self.searchStatusFooterLabel.textAlignment = NSTextAlignmentCenter;
+
     /* Crisp Empty State View */
     self.emptyStateView = [[UIView alloc] initWithFrame:CGRectZero];
     self.emptyIconView = [[UIImageView alloc] initWithFrame:CGRectZero];
@@ -179,9 +232,20 @@ static UIImage *k93_tocEmptyIcon(NSInteger segmentIndex) {
 
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
+    [K93ModalDismissHelper attachTapOutsideToDismissForViewController:self];
     if (self.searchEnabled && self.segmentControl.selectedSegmentIndex == 3) {
         [self.searchBar becomeFirstResponder];
     }
+}
+
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    self.searchGeneration++;
+    [K93ModalDismissHelper detachTapOutsideToDismissForViewController:self];
+}
+
+- (void)dealloc {
+    self.searchGeneration++;
 }
 
 - (void)applyThemeStyling:(K93Theme *)theme {
@@ -205,6 +269,8 @@ static UIImage *k93_tocEmptyIcon(NSInteger segmentIndex) {
     self.emptyIconView.tintColor = [theme.mutedColor colorWithAlphaComponent:0.55];
     self.emptyTitleLabel.textColor = theme.inkColor;
     self.emptySubtitleLabel.textColor = theme.mutedColor;
+    self.searchStatusFooterLabel.textColor = theme.mutedColor;
+    self.searchStatusFooterLabel.backgroundColor = theme.elevatedColor;
 }
 
 - (void)viewDidLayoutSubviews {
@@ -235,6 +301,17 @@ static UIImage *k93_tocEmptyIcon(NSInteger segmentIndex) {
 - (void)updateEmptyState {
     NSInteger seg = self.segmentControl.selectedSegmentIndex;
     NSInteger count = [self tableView:self.tableView numberOfRowsInSection:0];
+
+    if (seg == 3 && count > 0) {
+        self.searchStatusFooterLabel.text = self.isSearching
+            ? @"Searching..."
+            : [NSString stringWithFormat:@"%ld %@ found",
+               (long)count, (count == 1 ? @"match" : @"matches")];
+        self.tableView.tableFooterView = self.searchStatusFooterLabel;
+    } else {
+        self.tableView.tableFooterView = [[UIView alloc] initWithFrame:CGRectZero];
+    }
+
     self.emptyStateView.hidden = (count > 0);
     if (count > 0) return;
 
@@ -259,16 +336,21 @@ static UIImage *k93_tocEmptyIcon(NSInteger segmentIndex) {
                 self.emptySubtitleLabel.text = @"Tap the marker icon while reading to save passages and notes.";
             }
             break;
-        case 3:
-            if (self.activeSearchQuery.length >= 2) {
+        case 3: {
+            NSString *trimmed = [self.activeSearchQuery stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (self.isSearching && trimmed.length >= 2) {
+                self.emptyTitleLabel.text = @"Searching...";
+                self.emptySubtitleLabel.text = [NSString stringWithFormat:@"Looking for \"%@\" across chapters.", trimmed];
+            } else if (trimmed.length >= 2) {
                 self.emptyTitleLabel.text = @"No Matches Found";
                 self.emptySubtitleLabel.text = [NSString stringWithFormat:@"No occurrences of \"%@\" in this book.",
-                                                self.activeSearchQuery];
+                                                trimmed];
             } else {
                 self.emptyTitleLabel.text = @"Search Inside Book";
                 self.emptySubtitleLabel.text = @"Enter at least 2 characters to search across chapters.";
             }
             break;
+        }
         default:
             break;
     }
@@ -286,34 +368,65 @@ static UIImage *k93_tocEmptyIcon(NSInteger segmentIndex) {
     [self updateEmptyState];
 }
 
-#pragma mark - UISearchBarDelegate
+#pragma mark - UISearchBarDelegate (Async 200ms Debounced Background Search)
 
 - (void)searchBarSearchButtonClicked:(UISearchBar *)searchBar {
     [searchBar resignFirstResponder];
-    [self runSearchWithQuery:searchBar.text];
+    [self scheduleAsyncSearchWithQuery:(searchBar.text ?: @"") debounceSeconds:0.0];
 }
 
 - (void)searchBar:(UISearchBar *)searchBar textDidChange:(NSString *)searchText {
     (void)searchBar;
-    self.activeSearchQuery = searchText ?: @"";
-    if (searchText.length >= 2) {
-        [self runSearchWithQuery:searchText];
-    } else {
+    [self scheduleAsyncSearchWithQuery:(searchText ?: @"") debounceSeconds:0.20];
+}
+
+- (void)scheduleAsyncSearchWithQuery:(NSString *)query debounceSeconds:(double)debounceSeconds {
+    NSString *raw = query ?: @"";
+    NSString *trimmed = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    self.activeSearchQuery = raw;
+    NSUInteger gen = ++self.searchGeneration;
+
+    if (!self.searchHandler || trimmed.length < 2) {
+        self.isSearching = NO;
         self.searchResults = @[];
         [self.tableView reloadData];
         [self updateEmptyState];
+        return;
     }
-}
 
-- (void)runSearchWithQuery:(NSString *)query {
-    self.activeSearchQuery = query ?: @"";
-    if (!self.searchHandler || query.length == 0) {
-        self.searchResults = @[];
-    } else {
-        self.searchResults = self.searchHandler(query) ?: @[];
-    }
-    [self.tableView reloadData];
+    self.isSearching = YES;
     [self updateEmptyState];
+
+    K93SearchHandlerBlock handler = [self.searchHandler copy];
+    NSString *queryCopy = [trimmed copy];
+    __weak typeof(self) weakSelf = self;
+
+    void (^dispatchWork)(void) = ^{
+        __strong typeof(weakSelf) s = weakSelf;
+        if (!s || s.searchGeneration != gen) return;
+        dispatch_async(s.searchQueue, ^{
+            NSArray<K93SearchResult *> *hits = nil;
+            @autoreleasepool {
+                hits = handler(queryCopy) ?: @[];
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                __strong typeof(weakSelf) mainSelf = weakSelf;
+                if (!mainSelf || mainSelf.searchGeneration != gen) return;
+                mainSelf.isSearching = NO;
+                mainSelf.searchResults = hits;
+                [mainSelf.tableView reloadData];
+                [mainSelf updateEmptyState];
+            });
+        });
+    };
+
+    if (debounceSeconds > 0.001) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(debounceSeconds * (double)NSEC_PER_SEC)),
+                       dispatch_get_main_queue(),
+                       dispatchWork);
+    } else {
+        dispatchWork();
+    }
 }
 
 #pragma mark - UITableViewDataSource
@@ -340,6 +453,8 @@ static UIImage *k93_tocEmptyIcon(NSInteger segmentIndex) {
     K93Theme *theme = [self resolvedTheme];
     cell.backgroundColor = theme.surfaceColor;
     cell.contentView.backgroundColor = theme.surfaceColor;
+    cell.textLabel.attributedText = nil;
+    cell.textLabel.numberOfLines = 1;
     cell.textLabel.textColor = theme.textColor;
     cell.textLabel.font = [UIFont systemFontOfSize:15.0];
     cell.detailTextLabel.font = [UIFont systemFontOfSize:12.0];
@@ -416,7 +531,13 @@ static UIImage *k93_tocEmptyIcon(NSInteger segmentIndex) {
         }
         case 3: {
             K93SearchResult *res = self.searchResults[row];
-            cell.textLabel.text = res.snippet ?: @"";
+            cell.textLabel.numberOfLines = 2;
+            cell.textLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+            cell.textLabel.attributedText = k93_attributedSearchSnippet(res.snippet ?: @"",
+                                                                        self.activeSearchQuery ?: @"",
+                                                                        [UIFont systemFontOfSize:14.0],
+                                                                        [UIFont boldSystemFontOfSize:14.0],
+                                                                        theme.inkColor);
             cell.detailTextLabel.text = [NSString stringWithFormat:@"%@   Page %ld",
                                          res.chapterTitle ?: @"", (long)(res.pageIndex + 1)];
             break;
@@ -467,10 +588,17 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
 
 #pragma mark - UITableViewDelegate
 
+- (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath {
+    (void)tableView;
+    (void)indexPath;
+    return (self.segmentControl.selectedSegmentIndex == 3) ? 72.0 : 60.0;
+}
+
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     NSUInteger row = (NSUInteger)indexPath.row;
     NSInteger seg = self.segmentControl.selectedSegmentIndex;
+    NSString *selectedQuery = [self.activeSearchQuery stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
 
     [self dismissViewControllerAnimated:YES completion:^{
         if (seg == 0 && row < self.flatTOC.count && self.onSelectTOCItem) {
@@ -486,8 +614,13 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
                     self.onSelectAudioNote(self.audioNotes[aIdx]);
                 }
             }
-        } else if (seg == 3 && row < self.searchResults.count && self.onSelectSearchResult) {
-            self.onSelectSearchResult(self.searchResults[row]);
+        } else if (seg == 3 && row < self.searchResults.count) {
+            K93SearchResult *res = self.searchResults[row];
+            if (self.onSelectSearchResultWithQuery) {
+                self.onSelectSearchResultWithQuery(res, selectedQuery);
+            } else if (self.onSelectSearchResult) {
+                self.onSelectSearchResult(res);
+            }
         }
     }];
 }

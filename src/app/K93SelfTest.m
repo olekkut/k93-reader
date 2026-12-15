@@ -29,6 +29,7 @@
 #import "K93MarkupParser.h"
 #import "K93CoreTextPaginator.h"
 #import "K93PDFDocument.h"
+#import "K93PDFCropMath.h"
 #import "K93TiledPDFView.h"
 #import "K93ArticleFlow.h"
 #import "K93ScanEnhancer.h"
@@ -777,7 +778,7 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
         fflush(stdout);
     };
 
-    printf("=== K93Reader v0.7.0 On-Device Silicon Self-Test ===\n");
+    printf("=== K93Reader v0.8.0 On-Device Silicon Self-Test ===\n");
     printf("Books directory: %s\n", rootDir.UTF8String);
     if (realBooksDir.length > 0) {
         printf("Real books directory: %s\n", realBooksDir.UTF8String);
@@ -2473,8 +2474,27 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
     @autoreleasepool {
         NSString *tmpHardDir = [NSTemporaryDirectory() stringByAppendingPathComponent:
                                 [NSString stringWithFormat:@"k93_hard_st_%d", getpid()]];
+        NSString *hardDBPath = [tmpHardDir stringByAppendingPathComponent:@"hard_center.sqlite"];
         [fm removeItemAtPath:tmpHardDir error:nil];
         [fm createDirectoryAtPath:tmpHardDir withIntermediateDirectories:YES attributes:nil error:nil];
+
+        K93Database *hardDB = [[K93Database alloc] initWithPath:hardDBPath error:nil];
+        K93Book *hb = [[K93Book alloc] init];
+        hb.filePath = [tmpHardDir stringByAppendingPathComponent:@"hard_sample.epub"];
+        hb.fileName = @"hard_sample.epub";
+        hb.title = @"Hardening Sample";
+        hb.author = @"Tester";
+        hb.format = K93BookFormatEPUB;
+        K93Book *savedHB = [hardDB upsertBook:hb];
+        if (savedHB && savedHB.bookId > 0) {
+            K93Highlight *hl = [[K93Highlight alloc] init];
+            hl.bookId = savedHB.bookId;
+            hl.pageIndex = 3;
+            hl.selectedText = @"Isolated backup and export highlight";
+            hl.note = @"Self-test note";
+            hl.colorHex = @"#FFE58F";
+            [hardDB addHighlight:hl];
+        }
 
         K93ModuleRegistry *reg = [K93ModuleRegistry sharedRegistry];
         BOOL prevCCEnabled = [reg isModuleEnabled:K93ModuleIdControlCenter];
@@ -2484,6 +2504,7 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
         [reg setModule:K93ModuleIdControlCenter enabled:YES];
 
         K93WiFiServer *hSrv = [[K93WiFiServer alloc] initWithRootDirectory:tmpHardDir];
+        hSrv.database = hardDB;
         hSrv.pinEnabled = YES;
         hSrv.pinCode = @"7391";
         NSError *hErr = nil;
@@ -2609,6 +2630,7 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
             [hSrv stop];
         }
 
+        [hardDB close];
         [K93WiFiServer setSavedServerMode:prevMode];
         [K93WiFiServer setSavedPinEnabled:prevPinEnabled];
         [K93WiFiServer setSavedPinCode:prevPinCode];
@@ -2628,8 +2650,11 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
         NSString *tmpV6Dir = [NSTemporaryDirectory() stringByAppendingPathComponent:
                               [NSString stringWithFormat:@"k93_center_v6_%d", getpid()]];
         NSString *tmpFontsDir = [tmpV6Dir stringByAppendingPathComponent:@".fonts"];
+        NSString *v6DBPath = [tmpV6Dir stringByAppendingPathComponent:@"v6_center.sqlite"];
         [fm removeItemAtPath:tmpV6Dir error:nil];
         [fm createDirectoryAtPath:tmpFontsDir withIntermediateDirectories:YES attributes:nil error:nil];
+
+        K93Database *v6DB = [[K93Database alloc] initWithPath:v6DBPath error:nil];
 
         NSString *prevFontsDir = [K93FontManager customFontsDirectory];
         [K93FontManager setCustomFontsDirectory:tmpFontsDir];
@@ -2642,6 +2667,7 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
         [reg setModule:K93ModuleIdControlCenter enabled:YES];
 
         K93WiFiServer *v6Srv = [[K93WiFiServer alloc] initWithRootDirectory:tmpV6Dir];
+        v6Srv.database = v6DB;
         v6Srv.pinEnabled = NO;
         NSError *v6Err = nil;
         BOOL v6Started = [v6Srv startWithMode:K93ServerModeFullControl port:0 loopbackOnly:YES error:&v6Err];
@@ -2713,13 +2739,12 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
             relPathOK = (nestedCode == 200 && [fm fileExistsAtPath:expectedNested]);
 
             /* 5. PUT /api/books/{id}/cover (valid JPEG -> 200 + .covers/book.jpg; invalid non-JPEG -> 400) */
-            K93Database *sharedDB = [K93Database sharedDatabase];
             K93Book *tmpBook = [[K93Book alloc] init];
             tmpBook.filePath = expectedNested;
             tmpBook.fileName = @"vol1.txt";
             tmpBook.title = @"SelfTest Cover Target";
             tmpBook.format = K93BookFormatTXT;
-            K93Book *savedTmp = [sharedDB upsertBook:tmpBook];
+            K93Book *savedTmp = [v6DB upsertBook:tmpBook];
             if (savedTmp && savedTmp.bookId > 0) {
                 NSString *coverRoute = [NSString stringWithFormat:@"/api/books/%lld/cover", savedTmp.bookId];
                 uint8_t fakeJpeg[32];
@@ -2744,12 +2769,13 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
                                                                  badCov, nil);
                 coverBad400OK = (badCovCode == 400);
 
-                [sharedDB deleteBookWithId:savedTmp.bookId];
+                [v6DB deleteBookWithId:savedTmp.bookId];
             }
 
             [v6Srv stop];
         }
 
+        [v6DB close];
         [K93FontManager setCustomFontsDirectory:prevFontsDir];
         [K93FontManager invalidateCustomFontCache];
         [K93WiFiServer setSavedServerMode:prevMode];
@@ -2923,6 +2949,137 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
                 jsOK, dictsGetOK, dictsTrav400OK, dictsUpDelOK, statsGetOK, batchPostOK]);
     }
 
+    /* 7f. K93Center v0.8.0 (/api/collections, /api/books/batch unread reset, /api/stats/day/:date, /api/stats/reset, wikdict & font catalogs) */
+    @autoreleasepool {
+        NSString *tmpV8Dir = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                              [NSString stringWithFormat:@"k93_center_v8_%d", getpid()]];
+        NSString *tmpV8DictsDir = [tmpV8Dir stringByAppendingPathComponent:@".dicts"];
+        NSString *tmpV8DBPath = [tmpV8Dir stringByAppendingPathComponent:@"v8_center.sqlite"];
+        [fm removeItemAtPath:tmpV8Dir error:nil];
+        [fm createDirectoryAtPath:tmpV8DictsDir withIntermediateDirectories:YES attributes:nil error:nil];
+
+        K93Database *v8DB = [[K93Database alloc] initWithPath:tmpV8DBPath error:nil];
+        K93StarDictManager *v8SDMgr = [[K93StarDictManager alloc] initWithDirectory:tmpV8DictsDir];
+
+        K93Book *b1 = [[K93Book alloc] init];
+        b1.filePath = [tmpV8Dir stringByAppendingPathComponent:@"v8_a.txt"];
+        b1.fileName = @"v8_a.txt";
+        b1.title = @"V8 Batch A";
+        b1.author = @"Tester";
+        b1.format = K93BookFormatTXT;
+        K93Book *s1 = [v8DB upsertBook:b1];
+
+        K93Book *b2 = [[K93Book alloc] init];
+        b2.filePath = [tmpV8Dir stringByAppendingPathComponent:@"v8_b.txt"];
+        b2.fileName = @"v8_b.txt";
+        b2.title = @"V8 Batch B";
+        b2.author = @"Tester";
+        b2.format = K93BookFormatTXT;
+        K93Book *s2 = [v8DB upsertBook:b2];
+
+        [v8DB createCollectionWithName:@"Classics"];
+        [v8DB createCollectionWithName:@"Polish Lit"];
+
+        if (s1 && s1.bookId > 0) {
+            [v8DB updateProgressForBookId:s1.bookId currentPage:42 totalPages:100 currentChapter:3 charOffset:1200 progress:0.42];
+            [v8DB updateReadingStatus:K93ReadingStatusReading forBookId:s1.bookId];
+            /* 2026-06-14 12:00:00 UTC = 1781438400, 2026-06-15 12:00:00 UTC = 1781524800 */
+            [v8DB insertPageStatForBookId:s1.bookId page:1 startTs:1781438400LL durationS:60 totalPages:100];
+            [v8DB insertPageStatForBookId:s1.bookId page:2 startTs:1781524800LL durationS:90 totalPages:100];
+        }
+        if (s2 && s2.bookId > 0) {
+            [v8DB insertPageStatForBookId:s2.bookId page:1 startTs:1781438400LL durationS:45 totalPages:80];
+        }
+
+        K93ModuleRegistry *reg = [K93ModuleRegistry sharedRegistry];
+        BOOL prevCCEnabled = [reg isModuleEnabled:K93ModuleIdControlCenter];
+        K93ServerMode prevMode = [K93WiFiServer savedServerMode];
+        BOOL prevPinEnabled = [K93WiFiServer savedPinEnabled];
+        NSString *prevPinCode = [K93WiFiServer savedPinCode];
+        [reg setModule:K93ModuleIdControlCenter enabled:YES];
+
+        K93WiFiServer *v8Srv = [[K93WiFiServer alloc] initWithRootDirectory:tmpV8Dir];
+        v8Srv.database = v8DB;
+        v8Srv.starDictManager = v8SDMgr;
+        v8Srv.pinEnabled = NO;
+        NSError *v8Err = nil;
+        BOOL v8Started = [v8Srv startWithMode:K93ServerModeFullControl port:0 loopbackOnly:YES error:&v8Err];
+
+        BOOL colOK = NO, batchUnreadOK = NO, catalogsOK = NO;
+        BOOL dayBad400OK = NO, dayDelOK = NO, statsResetOK = NO;
+
+        if (v8Started && v8Srv.boundPort > 0 && s1 && s2) {
+            usleep(40000);
+            uint16_t p = v8Srv.boundPort;
+
+            /* 1. GET /api/collections */
+            NSString *colBody = nil;
+            NSInteger colCode = k93_loopback_http_request(p, @"GET", @"/api/collections", nil, nil, &colBody);
+            colOK = (colCode == 200 &&
+                     [colBody rangeOfString:@"Classics"].location != NSNotFound &&
+                     [colBody rangeOfString:@"Polish Lit"].location != NSNotFound);
+
+            /* 2. POST /api/books/batch with reading_status=0 (Unread) resets progress/page/chapter */
+            NSString *unreadJSON = [NSString stringWithFormat:@"{\"ids\":[%lld],\"reading_status\":0}", s1.bookId];
+            NSString *unreadResp = nil;
+            NSInteger unreadCode = k93_loopback_http_request(p, @"POST", @"/api/books/batch",
+                                                             @{@"X-K93-CSRF": @"1", @"Content-Type": @"application/json"},
+                                                             [unreadJSON dataUsingEncoding:NSUTF8StringEncoding],
+                                                             &unreadResp);
+            K93Book *afterUnread = [v8DB bookForId:s1.bookId];
+            batchUnreadOK = (unreadCode == 200 &&
+                             afterUnread != nil &&
+                             afterUnread.readingStatus == K93ReadingStatusUnread &&
+                             fabs(afterUnread.progress) < 0.0001 &&
+                             afterUnread.currentPage == 0 &&
+                             afterUnread.currentChapter == 0);
+
+            /* 3. GET /api/dicts (wikdictCatalog) & GET /api/fonts (curatedCatalog) */
+            NSString *dBody = nil, *fBody = nil;
+            NSInteger dCode = k93_loopback_http_request(p, @"GET", @"/api/dicts", nil, nil, &dBody);
+            NSInteger fCode = k93_loopback_http_request(p, @"GET", @"/api/fonts", nil, nil, &fBody);
+            catalogsOK = (dCode == 200 && [dBody rangeOfString:@"\"wikdictCatalog\""].location != NSNotFound &&
+                          [dBody rangeOfString:@"en-pl"].location != NSNotFound &&
+                          fCode == 200 && [fBody rangeOfString:@"\"curatedCatalog\""].location != NSNotFound);
+
+            /* 4. DELETE /api/stats/day/bad-date -> 400; DELETE /api/stats/day/2026-06-15 -> 200 */
+            NSInteger badDayCode = k93_loopback_http_request(p, @"DELETE", @"/api/stats/day/not-a-date",
+                                                             @{@"X-K93-CSRF": @"1"}, nil, nil);
+            dayBad400OK = (badDayCode == 400);
+
+            NSInteger goodDayCode = k93_loopback_http_request(p, @"DELETE", @"/api/stats/day/2026-06-15",
+                                                              @{@"X-K93-CSRF": @"1"}, nil, nil);
+            dayDelOK = (goodDayCode == 200 && [v8DB pageStatRowCount] == 2);
+
+            /* 5. POST /api/stats/reset (single bookId, then all) */
+            NSString *resetBookJSON = [NSString stringWithFormat:@"{\"bookId\":%lld}", s2.bookId];
+            NSInteger rbCode = k93_loopback_http_request(p, @"POST", @"/api/stats/reset",
+                                                         @{@"X-K93-CSRF": @"1", @"Content-Type": @"application/json"},
+                                                         [resetBookJSON dataUsingEncoding:NSUTF8StringEncoding], nil);
+            BOOL afterBookReset = (rbCode == 200 && [v8DB pageStatRowCount] == 1);
+
+            NSInteger raCode = k93_loopback_http_request(p, @"POST", @"/api/stats/reset",
+                                                         @{@"X-K93-CSRF": @"1", @"Content-Type": @"application/json"},
+                                                         [@"{\"all\":true}" dataUsingEncoding:NSUTF8StringEncoding], nil);
+            statsResetOK = (afterBookReset && raCode == 200 && [v8DB pageStatRowCount] == 0);
+
+            [v8Srv stop];
+        }
+
+        [v8SDMgr releaseResidentTables];
+        [v8DB close];
+        [K93WiFiServer setSavedServerMode:prevMode];
+        [K93WiFiServer setSavedPinEnabled:prevPinEnabled];
+        [K93WiFiServer setSavedPinCode:prevPinCode];
+        [reg setModule:K93ModuleIdControlCenter enabled:prevCCEnabled];
+        [fm removeItemAtPath:tmpV8Dir error:nil];
+
+        record(colOK && batchUnreadOK && catalogsOK && dayBad400OK && dayDelOK && statsResetOK,
+               @"K93Center v0.8.0 (/api/collections, Batch Unread Reset, /api/stats/day & /api/stats/reset)",
+               [NSString stringWithFormat:@"collections=%d batchUnread=%d catalogs=%d dayBad400=%d dayDel=%d statsReset=%d",
+                colOK, batchUnreadOK, catalogsOK, dayBad400OK, dayDelOK, statsResetOK]);
+    }
+
     /* 8. PartialMD5 / kosync Payload + Embedded TLS 1.3 Context (Full Mozilla CA) + OPDS Parser */
     @autoreleasepool {
         NSString *hash = [fm fileExistsAtPath:epubPath]
@@ -3001,7 +3158,11 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
     @autoreleasepool {
         NSString *dictDBPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
                                 [NSString stringWithFormat:@"k93_dict_st_%d.sqlite", getpid()]];
+        NSString *emptyDictsDir = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                                   [NSString stringWithFormat:@"k93_empty_dicts_%d", getpid()]];
         k93_remove_sqlite_files(fm, dictDBPath);
+        [fm removeItemAtPath:emptyDictsDir error:nil];
+        [fm createDirectoryAtPath:emptyDictsDir withIntermediateDirectories:YES attributes:nil error:nil];
 
         K93ModuleRegistry *reg = [K93ModuleRegistry sharedRegistry];
         BOOL prevDictEnabled = [reg isModuleEnabled:K93ModuleIdDictionary];
@@ -3009,7 +3170,8 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
 
         NSError *dictDBErr = nil;
         K93Database *dictDB = [[K93Database alloc] initWithPath:dictDBPath error:&dictDBErr];
-        K93DictionaryService *dictSvc = dictDB ? [[K93DictionaryService alloc] initWithDatabase:dictDB] : nil;
+        K93StarDictManager *emptySD = [[K93StarDictManager alloc] initWithDirectory:emptyDictsDir];
+        K93DictionaryService *dictSvc = dictDB ? [[K93DictionaryService alloc] initWithDatabase:dictDB starDictManager:emptySD] : nil;
 
         BOOL langDetectOK = ([[K93DictionaryService detectLanguageForWord:@"reader"] isEqualToString:@"en"] &&
                              [[K93DictionaryService detectLanguageForWord:@"ksi\u0105\u017cka"] isEqualToString:@"pl"] &&
@@ -3044,8 +3206,10 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
         BOOL cacheOK = (fin2 && err2 == nil && entry2 != nil && entry2.fromCache &&
                         entry2.meanings.count > 0 && syncCached != nil);
 
+        [emptySD releaseResidentTables];
         [dictDB close];
         k93_remove_sqlite_files(fm, dictDBPath);
+        [fm removeItemAtPath:emptyDictsDir error:nil];
         [reg setModule:K93ModuleIdDictionary enabled:prevDictEnabled];
 
         record(langDetectOK && liveOK && cacheOK,
@@ -3189,6 +3353,291 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
     }
     k93_print_rss_checkpoint("After Real Audiobook (.m4b)");
 
+    /* 8f. v0.8.0 Manual PDF Crop Apply/Persist (Odd/Even/Both) & >1x Draw Scale */
+    @autoreleasepool {
+        NSString *cropDBPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                                [NSString stringWithFormat:@"k93_crop_v8_%d.sqlite", getpid()]];
+        k93_remove_sqlite_files(fm, cropDBPath);
+        K93Database *cropDB = [[K93Database alloc] initWithPath:cropDBPath error:nil];
+
+        K93Book *cb = [[K93Book alloc] init];
+        cb.filePath = [fm fileExistsAtPath:pdfPath] ? pdfPath : @"/tmp/v8_crop_test.pdf";
+        cb.fileName = @"v8_crop_test.pdf";
+        cb.title = @"Manual Crop Test";
+        cb.format = K93BookFormatPDF;
+        K93Book *savedCB = [cropDB upsertBook:cb];
+
+        int mode = K93_CROP_MODE_AUTO_CROP;
+        K93NormRect oddN = {0}, evenN = {0};
+        K93NormRect bothPick = { 0.14, 0.12, 0.72, 0.76 };
+        k93_crop_apply_target(K93_CROP_TARGET_BOTH, bothPick, &mode, &oddN, &evenN);
+        CGRect oddCG = CGRectMake((CGFloat)oddN.x, (CGFloat)oddN.y, (CGFloat)oddN.w, (CGFloat)oddN.h);
+        CGRect evenCG = CGRectMake((CGFloat)evenN.x, (CGFloat)evenN.y, (CGFloat)evenN.w, (CGFloat)evenN.h);
+
+        BOOL bothPersistOK = NO;
+        BOOL oddEvenPersistOK = NO;
+        BOOL renderOK = YES;
+        BOOL scaleOK = NO;
+
+        if (savedCB && savedCB.bookId > 0) {
+            [cropDB updatePDFCropMode:mode
+                              oddCrop:K93CropRectToString(oddCG)
+                             evenCrop:K93CropRectToString(evenCG)
+                            forBookId:savedCB.bookId];
+            K93BookSettings *reBoth = [cropDB settingsForBookId:savedCB.bookId];
+            bothPersistOK = (reBoth.pdfCropMode == K93PDFCropModeManual &&
+                             reBoth.cropMode == K93PDFCropModeManual &&
+                             fabs(reBoth.oddCropRect.origin.x - 0.14) < 0.002 &&
+                             fabs(reBoth.oddCropRect.size.width - 0.72) < 0.002 &&
+                             fabs(reBoth.evenCropRect.size.height - 0.76) < 0.002);
+
+            K93NormRect oddPick = { 0.18, 0.10, 0.70, 0.78 };
+            K93NormRect evenPick = { 0.08, 0.10, 0.70, 0.78 };
+            k93_crop_apply_target(K93_CROP_TARGET_ODD, oddPick, &mode, &oddN, &evenN);
+            k93_crop_apply_target(K93_CROP_TARGET_EVEN, evenPick, &mode, &oddN, &evenN);
+            oddCG = CGRectMake((CGFloat)oddN.x, (CGFloat)oddN.y, (CGFloat)oddN.w, (CGFloat)oddN.h);
+            evenCG = CGRectMake((CGFloat)evenN.x, (CGFloat)evenN.y, (CGFloat)evenN.w, (CGFloat)evenN.h);
+
+            [cropDB updatePDFCropMode:mode
+                              oddCrop:K93CropRectToString(oddCG)
+                             evenCrop:K93CropRectToString(evenCG)
+                            forBookId:savedCB.bookId];
+            K93BookSettings *reOE = [cropDB settingsForBookId:savedCB.bookId];
+            oddEvenPersistOK = (reOE.pdfCropMode == K93PDFCropModeManualOddEven &&
+                                reOE.cropMode == K93PDFCropModeManualOddEven &&
+                                fabs(reOE.oddCropRect.origin.x - 0.18) < 0.002 &&
+                                fabs(reOE.evenCropRect.origin.x - 0.08) < 0.002);
+
+            /* Verify tight crop scales UP > 1.0x into 768x960 iPad viewport */
+            K93CropRectD tightPDF = { 180.0, 220.0, 250.0, 320.0 };
+            double tw = 0.0, th = 0.0, sx = 0.0, sy = 0.0;
+            k93_crop_compute_target_size(tightPDF, 768.0, 960.0, K93_CROP_MODE_MANUAL, &tw, &th);
+            k93_crop_compute_draw_scale(tightPDF, tw, th, &sx, &sy);
+            scaleOK = (sx > 2.5 && sy > 2.5);
+
+            if ([fm fileExistsAtPath:pdfPath]) {
+                K93PDFDocument *pdf = [[K93PDFDocument alloc] initWithFilePath:pdfPath];
+                CGRect media = [pdf mediaBoxForPage:0];
+                CGRect rOdd = [pdf cropRectForPage:0
+                                              mode:K93PDFCropModeManualOddEven
+                                       oddNormCrop:reOE.oddCropRect
+                                      evenNormCrop:reOE.evenCropRect];
+                CGRect rEven = [pdf cropRectForPage:1
+                                               mode:K93PDFCropModeManualOddEven
+                                        oddNormCrop:reOE.oddCropRect
+                                       evenNormCrop:reOE.evenCropRect];
+                CGSize tSz = [K93PDFDocument targetSizeForCropRect:rOdd
+                                                        inViewport:CGSizeMake(768.0, 960.0)
+                                                          cropMode:K93PDFCropModeManualOddEven];
+                UIImage *img = [pdf renderUnderlayForPage:0 cropRect:rOdd targetSize:tSz theme:K93ThemeModeDay];
+                [pdf invalidatePreheatCache];
+                renderOK = (pdf != nil &&
+                            rOdd.size.width < media.size.width * 0.75 &&
+                            fabs(rOdd.origin.x - rEven.origin.x) > 10.0 &&
+                            img != nil && img.size.width > 300.0 &&
+                            pdf.preheatCacheCount == 0);
+                [pdf clearCache];
+            }
+        }
+
+        [cropDB close];
+        k93_remove_sqlite_files(fm, cropDBPath);
+        record(bothPersistOK && oddEvenPersistOK && scaleOK && renderOK,
+               @"v0.8.0 Manual PDF Crop Apply/Persist (Odd/Even/Both) & >1x Scale",
+               [NSString stringWithFormat:@"both=%d oddEven=%d upscale=%d render=%d",
+                bothPersistOK, oddEvenPersistOK, scaleOK, renderOK]);
+    }
+
+    /* 8g. v0.8.0 Audiobook End-of-Chapter Sleep Timer + Custom Minutes & Bi-Directional Pairing */
+    @autoreleasepool {
+        K93AudioChapter *c0 = [[K93AudioChapter alloc] init];
+        c0.index = 0; c0.title = @"Ch 1"; c0.startSeconds = 0.0; c0.durationSeconds = 120.0;
+        K93AudioChapter *c1 = [[K93AudioChapter alloc] init];
+        c1.index = 1; c1.title = @"Ch 2"; c1.startSeconds = 120.0; c1.durationSeconds = 180.0;
+        K93AudioChapter *c2 = [[K93AudioChapter alloc] init];
+        c2.index = 2; c2.title = @"Ch 3"; c2.startSeconds = 300.0; c2.durationSeconds = 200.0;
+        NSArray<K93AudioChapter *> *chs = @[c0, c1, c2];
+
+        double end0 = [K93AudiobookSession chapterEndSecondsForChapters:chs atTime:45.0 trackDuration:500.0];
+        double end1 = [K93AudiobookSession chapterEndSecondsForChapters:chs atTime:150.0 trackDuration:500.0];
+        double end2 = [K93AudiobookSession chapterEndSecondsForChapters:chs atTime:350.0 trackDuration:500.0];
+        double endFb = [K93AudiobookSession chapterEndSecondsForChapters:nil atTime:45.0 trackDuration:500.0];
+        BOOL chEndOK = (fabs(end0 - 120.0) < 0.01 &&
+                        fabs(end1 - 300.0) < 0.01 &&
+                        fabs(end2 - 500.0) < 0.01 &&
+                        fabs(endFb - 500.0) < 0.01);
+
+        K93AudiobookSession *sess = [K93AudiobookSession sharedSession];
+        [sess setCustomSleepMinutes:25];
+        BOOL custom25OK = (sess.sleepTimerMode == K93AudioSleepTimerCustom &&
+                           sess.customSleepMinutes == 25 &&
+                           sess.sleepFireDate != nil);
+        [sess setCustomSleepMinutes:999];
+        BOOL clampHiOK = (sess.customSleepMinutes == 240);
+        [sess setCustomSleepMinutes:0];
+        BOOL clampLoOK = (sess.customSleepMinutes == 1);
+        [sess setSleepMode:K93AudioSleepTimerOff];
+        BOOL resetOffOK = (sess.sleepTimerMode == K93AudioSleepTimerOff && sess.sleepFireDate == nil);
+
+        /* Bi-directional Book <-> Audiobook pairing */
+        NSString *pairDBPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                                [NSString stringWithFormat:@"k93_pair_v8_%d.sqlite", getpid()]];
+        k93_remove_sqlite_files(fm, pairDBPath);
+        K93Database *pairDB = [[K93Database alloc] initWithPath:pairDBPath error:nil];
+
+        K93Book *eb = [[K93Book alloc] init];
+        eb.filePath = @"/tmp/v8_pair_book.epub";
+        eb.fileName = @"v8_pair_book.epub";
+        eb.title = @"Paired Novel";
+        eb.format = K93BookFormatEPUB;
+        K93Book *savedEB = [pairDB upsertBook:eb];
+
+        K93Book *ab = [[K93Book alloc] init];
+        ab.filePath = @"/tmp/v8_pair_audio.m4b";
+        ab.fileName = @"v8_pair_audio.m4b";
+        ab.title = @"Paired Novel Audio";
+        ab.format = K93BookFormatM4B;
+        K93Book *savedAB = [pairDB upsertBook:ab];
+
+        BOOL biPairOK = NO;
+        if (savedEB && savedAB) {
+            BOOL linked = [pairDB setPairedAudioBookId:savedAB.bookId forBookId:savedEB.bookId];
+            int64_t fwd = [pairDB pairedAudioBookIdForBookId:savedEB.bookId];
+            K93Book *rev = [pairDB bookPairedWithAudioBookId:savedAB.bookId];
+            BOOL unlinked = [pairDB setPairedAudioBookId:savedAB.bookId forBookId:0];
+            int64_t fwdAfter = [pairDB pairedAudioBookIdForBookId:savedEB.bookId];
+            K93Book *revAfter = [pairDB bookPairedWithAudioBookId:savedAB.bookId];
+            biPairOK = (linked && fwd == savedAB.bookId && rev != nil && rev.bookId == savedEB.bookId &&
+                        unlinked && fwdAfter == 0 && revAfter == nil);
+        }
+
+        [pairDB close];
+        k93_remove_sqlite_files(fm, pairDBPath);
+        record(chEndOK && custom25OK && clampHiOK && clampLoOK && resetOffOK && biPairOK,
+               @"v0.8.0 Audiobook End-of-Chapter Sleep Timer, Custom Minutes & Bi-Directional Pairing",
+               [NSString stringWithFormat:@"chEnd=%d custom(25=%d,hi=%d,lo=%d,off=%d) biPair=%d",
+                chEndOK, custom25OK, clampHiOK, clampLoOK, resetOffOK, biPairOK]);
+    }
+
+    /* 8h. v0.8.0 Native EN/PL/RU Wiktionary Routing, Per-Language Cache & WikDict Catalog */
+    @autoreleasepool {
+        NSString *enURL = [K93DictionaryService onlineEndpointURLStringForWord:@"book" language:@"en"];
+        NSString *plURL = [K93DictionaryService onlineEndpointURLStringForWord:@"stajemy" language:@"pl"];
+        NSString *ruURL = [K93DictionaryService onlineEndpointURLStringForWord:@"\u043a\u043d\u0438\u0433\u0430" language:@"ru"];
+        BOOL routesOK = ([enURL rangeOfString:@"api.dictionaryapi.dev/api/v2/entries/en/"].location != NSNotFound &&
+                         [plURL rangeOfString:@"pl.wiktionary.org/w/api.php"].location != NSNotFound &&
+                         [ruURL rangeOfString:@"ru.wiktionary.org/w/api.php"].location != NSNotFound);
+
+        /* MediaWiki extracts parser for PL and RU */
+        NSString *plJSON = @"{\"query\":{\"pages\":{\"101\":{\"title\":\"stajemy\",\"extract\":\"== stajemy (j\u0119zyk polski) ==\\n=== znaczenia ===\\nczasownik\\n(1.1) zatrzymywa\u0107 si\u0119 w miejscu\"}}}}";
+        NSString *ruJSON = @"{\"query\":{\"pages\":{\"202\":{\"title\":\"\u043a\u043d\u0438\u0433\u0430\",\"extract\":\"== \u0420\u0443\u0441\u0441\u043a\u0438\u0439 ==\\n=== \u0417\u043d\u0430\u0447\u0435\u043d\u0438\u0435 ===\\n\u043f\u0435\u0447\u0430\u0442\u043d\u043e\u0435 \u0438\u0437\u0434\u0430\u043d\u0438\u0435 \u0432 \u0432\u0438\u0434\u0435 \u0441\u0431\u0440\u043e\u0448\u044e\u0440\u043e\u0432\u0430\u043d\u043d\u044b\u0445 \u043b\u0438\u0441\u0442\u043e\u0432\"}}}}";
+        K93DictionaryEntry *plParsed = [K93DictionaryService parseMediaWikiExtractJSON:[plJSON dataUsingEncoding:NSUTF8StringEncoding]
+                                                                                  word:@"stajemy"
+                                                                              language:@"pl"
+                                                                                source:@"pl.wiktionary.org"];
+        K93DictionaryEntry *ruParsed = [K93DictionaryService parseMediaWikiExtractJSON:[ruJSON dataUsingEncoding:NSUTF8StringEncoding]
+                                                                                  word:@"\u043a\u043d\u0438\u0433\u0430"
+                                                                              language:@"ru"
+                                                                                source:@"ru.wiktionary.org"];
+        BOOL parseOK = (plParsed != nil && plParsed.meanings.count > 0 && [plParsed.source isEqualToString:@"pl.wiktionary.org"] &&
+                        ruParsed != nil && ruParsed.meanings.count > 0 && [ruParsed.source isEqualToString:@"ru.wiktionary.org"]);
+
+        /* Isolated per-language SQLite dictionary_cache for same word across en/pl/ru */
+        NSString *dlDBPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                              [NSString stringWithFormat:@"k93_dict_lang_v8_%d.sqlite", getpid()]];
+        NSString *dlEmptySDDir = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                                  [NSString stringWithFormat:@"k93_dict_lang_sd_%d", getpid()]];
+        k93_remove_sqlite_files(fm, dlDBPath);
+        [fm removeItemAtPath:dlEmptySDDir error:nil];
+        [fm createDirectoryAtPath:dlEmptySDDir withIntermediateDirectories:YES attributes:nil error:nil];
+        K93Database *dlDB = [[K93Database alloc] initWithPath:dlDBPath error:nil];
+        K93StarDictManager *dlEmptySD = [[K93StarDictManager alloc] initWithDirectory:dlEmptySDDir];
+        K93DictionaryService *dlSvc = dlDB ? [[K93DictionaryService alloc] initWithDatabase:dlDB starDictManager:dlEmptySD] : nil;
+
+        BOOL cacheIsoOK = NO;
+        if (dlSvc && plParsed) {
+            K93DictionaryMeaning *mEn = [[K93DictionaryMeaning alloc] init];
+            mEn.partOfSpeech = @"verb"; mEn.definitions = @[@"English gloss"]; mEn.examples = @[];
+            K93DictionaryEntry *eEn = [[K93DictionaryEntry alloc] init];
+            eEn.word = @"stajemy"; eEn.language = @"en"; eEn.phonetic = @"";
+            eEn.meanings = @[mEn]; eEn.source = @"en.wiktionary.org";
+
+            K93DictionaryMeaning *mRu = [[K93DictionaryMeaning alloc] init];
+            mRu.partOfSpeech = @"verb"; mRu.definitions = @[@"\u0440\u0443\u0441\u0441\u043a\u043e\u0435 \u043e\u043f\u0440\u0435\u0434\u0435\u043b\u0435\u043d\u0438\u0435"]; mRu.examples = @[];
+            K93DictionaryEntry *eRu = [[K93DictionaryEntry alloc] init];
+            eRu.word = @"stajemy"; eRu.language = @"ru"; eRu.phonetic = @"";
+            eRu.meanings = @[mRu]; eRu.source = @"ru.wiktionary.org";
+
+            [dlSvc storeEntryInCache:eEn normalizedWord:@"stajemy"];
+            [dlSvc storeEntryInCache:plParsed normalizedWord:@"stajemy"];
+            [dlSvc storeEntryInCache:eRu normalizedWord:@"stajemy"];
+
+            K93DictionaryEntry *cEn = [dlSvc cachedEntryForWord:@"stajemy" language:@"en"];
+            K93DictionaryEntry *cPl = [dlSvc cachedEntryForWord:@"stajemy" language:@"pl"];
+            K93DictionaryEntry *cRu = [dlSvc cachedEntryForWord:@"stajemy" language:@"ru"];
+            cacheIsoOK = (dlSvc.cachedEntryCount == 3 &&
+                          [cEn.source isEqualToString:@"en.wiktionary.org"] &&
+                          [cPl.source isEqualToString:@"pl.wiktionary.org"] &&
+                          [cRu.source isEqualToString:@"ru.wiktionary.org"]);
+        }
+
+        NSArray<NSDictionary<NSString *, id> *> *wikCat = [K93StarDictManager wikDictCatalog];
+        NSString *enPlURL = [K93StarDictManager wikDictURLStringForPair:@"en-pl"];
+        BOOL wikCatOK = (wikCat.count == 8 &&
+                         [enPlURL isEqualToString:@"https://download.wikdict.com/dictionaries/stardict/wikdict-en-pl.zip"]);
+
+        [dlEmptySD releaseResidentTables];
+        [dlDB close];
+        k93_remove_sqlite_files(fm, dlDBPath);
+        [fm removeItemAtPath:dlEmptySDDir error:nil];
+        record(routesOK && parseOK && cacheIsoOK && wikCatOK,
+               @"v0.8.0 Native EN/PL/RU Wiktionary Routing, Per-Lang Cache & WikDict Catalog",
+               [NSString stringWithFormat:@"routes=%d parse=%d perLangCache=%d wikDictPairs=%lu",
+                routesOK, parseOK, cacheIsoOK, (unsigned long)wikCat.count]);
+    }
+
+    /* 8i. v0.8.0 Reading Stats Selective Day / Book / All Delete (ObjC K93Database) */
+    @autoreleasepool {
+        NSString *stDBPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                              [NSString stringWithFormat:@"k93_stats_v8_%d.sqlite", getpid()]];
+        k93_remove_sqlite_files(fm, stDBPath);
+        K93Database *stDB = [[K93Database alloc] initWithPath:stDBPath error:nil];
+
+        K93Book *sb1 = [[K93Book alloc] init];
+        sb1.filePath = @"/tmp/v8_st1.epub"; sb1.fileName = @"v8_st1.epub"; sb1.title = @"Stats 1"; sb1.format = K93BookFormatEPUB;
+        K93Book *saved1 = [stDB upsertBook:sb1];
+
+        K93Book *sb2 = [[K93Book alloc] init];
+        sb2.filePath = @"/tmp/v8_st2.epub"; sb2.fileName = @"v8_st2.epub"; sb2.title = @"Stats 2"; sb2.format = K93BookFormatEPUB;
+        K93Book *saved2 = [stDB upsertBook:sb2];
+
+        BOOL stResetOK = NO;
+        if (saved1 && saved2) {
+            [stDB insertPageStatForBookId:saved1.bookId page:1 startTs:1781438400LL durationS:60 totalPages:100]; /* 2026-06-14 */
+            [stDB insertPageStatForBookId:saved2.bookId page:1 startTs:1781438460LL durationS:80 totalPages:100]; /* 2026-06-14 */
+            [stDB insertPageStatForBookId:saved1.bookId page:2 startTs:1781524800LL durationS:90 totalPages:100]; /* 2026-06-15 */
+
+            NSArray<K93DailyReadingBucket *> *hist1 = [stDB dailyReadingStatEntriesWithLimit:10];
+            BOOL histOK = (hist1.count == 2 &&
+                           [hist1[0].dateISO isEqualToString:@"2026-06-15"] &&
+                           [hist1[1].dateISO isEqualToString:@"2026-06-14"]);
+            BOOL dayOK = [stDB deleteReadingStatsForISODate:@"2026-06-15"] &&
+                         ([stDB dailyReadingStatEntriesWithLimit:10].count == 1) &&
+                         ([stDB pageStatRowCount] == 2);
+            BOOL bookOK = [stDB resetReadingStatsForBookId:saved1.bookId] &&
+                          ([stDB pageStatRowCount] == 1);
+            BOOL allOK = [stDB resetAllReadingStats] &&
+                         ([stDB pageStatRowCount] == 0);
+            stResetOK = (histOK && dayOK && bookOK && allOK);
+        }
+
+        [stDB close];
+        k93_remove_sqlite_files(fm, stDBPath);
+        record(stResetOK,
+               @"v0.8.0 Reading Stats Selective Day / Book / All Delete",
+               [NSString stringWithFormat:@"selectiveDelete=%d", stResetOK]);
+    }
+
     /* 8b. Sample EPUB Cold-Open vs Warm-Open Page 1 Latency */
     if ([fm fileExistsAtPath:epubPath]) {
         @autoreleasepool {
@@ -3218,7 +3667,7 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
 
     /* 9. Real-World Multi-Format Library Verification (--real-books-dir / --test-dir) */
     if (realBooksDir.length > 0) {
-        printf("\n--- Real-World v0.7.0 Latency & Multi-Format Verification (%s) ---\n", realBooksDir.UTF8String);
+        printf("\n--- Real-World v0.8.0 Latency & Multi-Format Verification (%s) ---\n", realBooksDir.UTF8String);
         fflush(stdout);
 
         NSString *benchDBPath = [NSTemporaryDirectory() stringByAppendingPathComponent:

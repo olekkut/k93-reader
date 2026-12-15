@@ -9,7 +9,7 @@ extern "C" {
 
 /* Returns self-contained K93Reader Control Center HTML shell (served at /).
  * Combined with k93_center_js() and k93_center_simple_html(), total assets stay
- * well under 64 KB with zero external CDNs. */
+ * well under 80 KB with zero external CDNs. */
 const char *k93_center_full_html(size_t *out_len);
 
 /* Returns modular K93Reader Control Center client JavaScript (served at /k93center.js). */

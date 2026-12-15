@@ -127,6 +127,12 @@ typedef void (^K93WiFiServerChangeBlock)(NSString * _Nullable affectedFilePath);
 + (nullable NSString *)sanitizeDictionaryFilename:(nullable NSString *)rawFilename;
 + (nullable NSString *)sanitizeDictionaryBasename:(nullable NSString *)rawBasename;
 
+/* Curated static OFL Google Fonts catalog (verified non-variable .ttf files for iOS 8 CoreText). */
++ (NSArray<NSDictionary<NSString *, id> *> *)curatedStaticFontCatalog;
+
+/* Validates strict YYYY-MM-DD ISO calendar dates for /api/stats/day/:date. */
++ (BOOL)isValidISODateString:(nullable NSString *)dateStr;
+
 @end
 
 NS_ASSUME_NONNULL_END

@@ -47,6 +47,19 @@ const char *k93_tap_profile_short_name(K93TapProfile profile);
 const char *k93_tap_profile_description(K93TapProfile profile);
 const char *k93_tap_action_name(K93TapAction action);
 
+#define K93_RIGHT_EDGE_GESTURE_DEFAULTS_KEY "K93PrefRightEdgeGesture"
+
+typedef enum {
+    K93RightEdgeGestureOff       = 0, /* Disabled (default) */
+    K93RightEdgeGestureFontSize  = 1, /* Vertical drag on right edge adjusts text size */
+    K93RightEdgeGesturePageScrub = 2, /* Vertical drag on right edge scrubs pages */
+    K93RightEdgeGestureCount     = 3
+} K93RightEdgeGesture;
+
+K93RightEdgeGesture k93_right_edge_gesture_normalize(int raw_mode);
+const char *k93_right_edge_gesture_name(K93RightEdgeGesture mode);
+const char *k93_right_edge_gesture_description(K93RightEdgeGesture mode);
+
 #ifdef __cplusplus
 }
 #endif

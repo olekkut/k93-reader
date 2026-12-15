@@ -2,10 +2,10 @@
 
 A fast, lean, **native Objective-C / C99 UIKit** e-book, PDF, DjVu, comic, and audiobook reader engineered specifically for 32-bit **Apple A5 / 512 MB RAM / 132 PPI 1x IPS** hardware (built and verified on **Apple iPad 2 Mid 2012, `iPad2,4` / `K93aAP`, untethered jailbroken iOS 8.4.1**). Zero `UIWebView`, zero Swift runtime, zero `UIVisualEffectView` blur, zero drop shadows, razor-sharp `CATiledLayer` zoom, **11 formats**, **112 modern Root CAs via embedded Mbed TLS 3.6.8 (TLS 1.3)**, and a built-in browser **K93Center** control panel.
 
-> **Hardware-Verified Footprint (`iPad2,4`, iOS 8.4.1, 512 MB RAM, `v0.7.0`):**
-> - Installable `.deb` package: **`2.4 MB`** (includes static Mbed TLS 3.6.8, DjVuLibre, and 8 bundled static OFL fonts)
-> - Measured Peak RSS: **`15.37 MB`** steady / **`23.77 MB`** peak across all 16 real-world corpus books (including 10.55 MB RTF, 501-page PDF, and 246 MB M4B audiobook; strictly under the 25 MB budget)
-> - Verification: **25/25** host test suites + **7/7** static gates + **54/54** on-device silicon checks PASS, **0 compiler warnings** (`-Wall -Wextra -Os -fobjc-arc`), **0 crashes**
+> **Hardware-Verified Footprint (`iPad2,4`, iOS 8.4.1, 512 MB RAM, `v0.8.0`):**
+> - Installable `.deb` package: **`2.6 MB`** (includes static Mbed TLS 3.6.8, DjVuLibre, and 8 bundled static OFL fonts)
+> - Measured Peak RSS: **`15.54 MB`** steady / **`23.82 MB`** peak across all 16 real-world corpus books (including 10.55 MB RTF, 501-page PDF, and 246 MB M4B audiobook; strictly under the 25 MB budget)
+> - Verification: **27/27** host test suites + **7/7** static gates + **59/59** on-device silicon checks PASS, **0 compiler warnings** (`-Wall -Wextra -Os -fobjc-arc`), **0 crashes**
 
 ---
 
@@ -27,19 +27,16 @@ A fast, lean, **native Objective-C / C99 UIKit** e-book, PDF, DjVu, comic, and a
 
 ---
 
-## Architecture & UX Highlights (`v0.7.0`)
+## Architecture & UX Highlights (`v0.8.0`)
 
-- **Offline StarDict Engine (`< 40 KB` Resident RAM):** Pure C99 `.ifo`/`.idx`/`.idx.gz`/`.dict.dz`/`.syn` engine using one-time Stride-64 `.k93idx` sidecars and `miniz` RFC 1952 DictZip random-access chunk inflation (`0.43 ms` live lookup on iPad 2, `30.99 KB` resident for 500k words), HTML/XDXF stripping, English stemmer + Polish/Cyrillic prefix fallback, wired as Tier-1 offline dictionary ahead of SQLite cache and Mbed TLS online DictionaryAPI.
-- **Zero-Cloud Reading Telemetry & SVG Stats Dashboard:** KOReader-compatible SQLite `v6` `page_stat_data` with debounced ring buffer (`120s` dwell cap, flushed every 50 turns & on background), compact Diagnostics stats summary, and vanilla inline SVG 30/90-day reading chart + streak cards in `K93Center`.
-- **CoreText Soft Hyphenation, Tap-Zone Profiles, Custom OPDS & Book-Audiobook Pairing:** Native `CFStringGetHyphenationLocationBeforeIndex` + zero-RAM Polish orthographic syllable fallback, `Paragraph Spacing` / `First-Line Indent` / `Override Publisher Styles`, 4 configurable Tap-Zone Profiles (`Classic`, `One-Hand Right`, `One-Hand Left`, `Vertical`), manual Book <-> Audiobook pairing with Reader HUD `Audio` jump button, and Custom OPDS catalog add/delete.
-- **Academic PDF & DjVu Study Suite:** Deterministic **Article Flow** (`Off / 2-Column LTR & RTL / 2x2 Quadrant` with 12% vertical overlap), interactive flat `1px` proportional manual crop (`Odd / Even / Both`), **Zoom Lock** + `52x52pt` top-left Full-Page Peek, ARMv7 NEON `Accelerate / vImage` single-pass 256-byte LUT (Contrast + White-Clip Dewatermark + Theme) + pre-inversion `3x3` Ink Boldness, lazy PDF internal link & footnote quick-peek popover (`360x220pt`) with back-stack, and adaptive PDF/DjVu `Aa` popover.
-- **Scalable 1,000+ Library IA & Hybrid FTS4 Search:** Relational browse (`Books | Series | Authors | Collections` + `Folders`), 4 media scopes (`All / Books / Documents / Comics / Audio`) + reading status filter, automatic Series extraction (EPUB OPF, FB2 `<sequence>`, CBZ `ComicInfo.xml`, subfolders) with flat stacked Series cards, compact `92pt` Continue Reading strip, and SQLite 3.8.5-safe `tokenize=simple` FTS4 (`library_fts` + ephemeral `active_book_fts`) powered by pure C99 `k93_fold_utf8` (Polish `ł/Ł -> l`, Cyrillic `ё/Ё -> е`, German `ß -> ss`).
-- **Zero-Lag CoreText Selection & Highlights:** Long-press `CFStringTokenizer` word & sentence selection across 1-col and 2-col layouts, flat `CAShapeLayer` 4-color highlights, two-tap passage `Range` selection, right-margin lined note indicators (`44x44pt` hit zones), `< Return to p. X` jump-back pill, and inline Dictionary lookup.
-- **132 PPI Integer-Pixel CoreText & Custom Font Sideloading:** Bundled static OFL **Literata (12pt optical)** and **Atkinson Hyperlegible Next** (with Cyrillic cascade), plus pure C99 **SFNT validator** (rejecting WOFF/WOFF2/variable `fvar`) and lazy `CTFontManagerRegisterFontsForURL` single-family custom font sideloading via `K93Center`.
-- **Three-Tier `K93MemoryCoordinator` & 60-FPS Flat GPU UI:** Zero `UIVisualEffectView` blur, zero drop shadows app-wide, zero per-cell `clipsToBounds + cornerRadius` FBO masks, full opaque compositing, 1x `168x252` covers, and automatic Tier 1/2/3 memory eviction.
-- **5 Calibrated WCAG 2.1 IPS Themes & Landscape 2-Column Reflow:** *Day Paper*, *Warm Sepia*, *E-Ink High-Contrast*, *Night IPS Slate*, and *OLED Black*; explicit `Columns: Auto | 1 | 2` with dual portrait/landscape SQLite cache.
-- **K93Center Browser Control Center (Port `8080`):** 4 modes (*Off*, *Read-Only*, *Simple*, *Full Control*) + PIN rate-limiting (`5/60s`), DNS-rebinding `Host` + `X-K93-CSRF` / `Origin` guards, iOS 8 `beginBackgroundTask` upload guard + `Keep Screen Awake` toggle, 64 KB chunked drag-and-drop & `webkitdirectory` folder/series upload, `/api/fonts`, `/api/dicts`, `/api/stats`, `/api/books/batch`, client `<canvas>` `400x600` cover replacement, atomic `sqlite3_backup_init` hot ZIP backup/restore, Obsidian YAML ZIP & Readwise CSV exports, and Light/Dark toggle.
-- **OPDS 1.2, Dictionary & KoSync over Native TLS 1.3:** Embedded static **Mbed TLS 3.6.8** with **112 Mozilla NSS Root CAs** + `K93ModuleRegistry` runtime format/feature toggles.
+- **Apple-Books-Caliber Selection, Notes & Footnotes:** Draggable start/end CoreText selection pins (alongside Two-Tap Range), flat color-matched multi-line sticky note editor (`K93NoteEditorViewController`), async debounced FTS4 search with bold result snippets & on-page match highlights, EPUB/FB2/HTML footnote quick-peek popover, quiet re-pagination status, optional Right-Edge gesture, and tap-outside-to-dismiss modals (`K93ModalDismissHelper`).
+- **Offline StarDict (`< 40 KB` RAM) + One-Click WikDict & Native `EN/PL/RU` Wiktionary:** Pure C99 `.ifo`/`.idx`/`.idx.gz`/`.dict.dz`/`.syn` engine using Stride-64 `.k93idx` sidecars and `miniz` DictZip random-access inflate (`0.43 ms` lookup, `30.99 KB` resident for 500k words), built-in one-click open-source **WikDict** downloader (`EN-PL`, `PL-EN`, `EN-RU`, `RU-EN`, `EN-DE`, `DE-EN`, `EN-FR`, `EN-ES`), and native `en`/`pl`/`ru` Wiktionary routing with per-language SQLite cache keys `(word, lang)`.
+- **GNOME-Style Storage Inspector & Zero-Cloud Telemetry:** Tap `Library Total Size` in Diagnostics to inspect disk usage (flat segmented bar + sortable per-book file/cache table with clean/reset/delete), KOReader-compatible SQLite `v6` `page_stat_data` with selective per-day / per-book / full stats reset, and inline SVG 30/90-day reading chart + streak cards in `K93Center`.
+- **Bi-Directional Book <-> Audiobook Pairing & Audiobook Polish:** Pair from either the ebook or audiobook side, jump smoothly both ways, fixed `End of Chapter` + custom minutes sleep timer (`1-240 min`), `TimeDomain` pitch, `56pt` Library Mini-Bar, and timestamped audio notes.
+- **Academic PDF & DjVu Study Suite:** Verified persistent Manual Crop (`Odd / Even / Both`), Deterministic **Article Flow** (`Off / 2-Column LTR & RTL / 2x2 Quadrant`, 12% overlap), **Zoom Lock** + `52x52pt` Full-Page Peek, ARMv7 NEON `Accelerate / vImage` single-pass 256-byte LUT + pre-inversion `3x3` Ink Boldness, lazy PDF link/footnote quick-peek popover, and adaptive PDF/DjVu `Aa` popover.
+- **Scalable 1,000+ Library IA & 60-FPS Flat GPU UI:** Debounced background FTS4 search (`k93_fold_utf8` Polish/Cyrillic folding), crisp replaced covers, subtle `0.95x` cover long-press animation, Library `Select` multi-select mode + list swipe-to-delete, decluttered `Tools` bar + full 5-theme Library control, custom editorial iOS app icon, **0 drop shadows**, **0 blur**, **0 per-cell FBO masks**, and three-tier `K93MemoryCoordinator`.
+- **132 PPI CoreText Typography & Custom Static Fonts:** Bundled static OFL **Literata (12pt optical)** and **Atkinson Hyperlegible Next**, CoreText soft hyphenation + zero-RAM Polish syllable fallback, Landscape 2-column reflow, 4 Tap-Zone Profiles, and pure C99 SFNT validator + lazy `CTFontManagerRegisterFontsForURL` sideloading.
+- **K93Center Browser Control Center (Port `8080`):** 4 modes + PIN rate-limiting (`5/60s`), Host/CSRF/Origin guards, iOS 8 `beginBackgroundTask` + `Keep Screen Awake`, recursive `webkitGetAsEntry()` folder drag-and-drop, Batch `Unread` reset + existing Collections dropdown, single-row inline `<svg>` action icons + SVG favicon (`63.26 KB` total, `0` CDNs), one-click WikDict & curated static Google Fonts panels, atomic `sqlite3_backup_init` hot ZIP backup/restore, and Obsidian YAML ZIP & Readwise CSV exports.
 
 ---
 
@@ -48,7 +45,7 @@ A fast, lean, **native Objective-C / C99 UIKit** e-book, PDF, DjVu, comic, and a
 Download a release `.deb` from [Releases](https://github.com/olekkut/k93-reader/releases) (or build from source below), copy it to your iPad via SSH/SCP, and run:
 
 ```sh
-dpkg -i org.olekkut.k93reader_0.7.0_iphoneos-arm.deb
+dpkg -i org.olekkut.k93reader_0.8.0_iphoneos-arm.deb
 ```
 
 `postinst` automatically runs `su mobile -c uicache`. Books and audiobooks live in `/var/mobile/Documents/K93Reader/`.
@@ -60,7 +57,7 @@ dpkg -i org.olekkut.k93reader_0.7.0_iphoneos-arm.deb
 No Mac or Xcode required. Builds cleanly on Linux with `clang`, `ld64` (`darwin-tools`), `ldid`, `dpkg-deb`, and an open iOS 9.3 SDK (`theos/sdks`):
 
 ```bash
-# 1. Generate synthetic sample books & run host test suite (25/25 suites + 7 static gates)
+# 1. Generate synthetic sample books & run host test suite (27/27 suites + 7 static gates)
 python3 scripts/generate_sample_books.py
 python3 tests/run_host_tests.py
 

@@ -1475,3 +1475,136 @@ int k93_db_query_reading_stats(sqlite3 *db,
 
     return SQLITE_OK;
 }
+
+static int k93_is_valid_iso_date(const char *iso_date) {
+    if (iso_date == NULL || strlen(iso_date) != 10) {
+        return 0;
+    }
+    if (iso_date[4] != '-' || iso_date[7] != '-') {
+        return 0;
+    }
+    for (int i = 0; i < 10; i++) {
+        if (i == 4 || i == 7) continue;
+        if (iso_date[i] < '0' || iso_date[i] > '9') {
+            return 0;
+        }
+    }
+    int year = (iso_date[0] - '0') * 1000 + (iso_date[1] - '0') * 100 +
+               (iso_date[2] - '0') * 10 + (iso_date[3] - '0');
+    int month = (iso_date[5] - '0') * 10 + (iso_date[6] - '0');
+    int day = (iso_date[8] - '0') * 10 + (iso_date[9] - '0');
+    if (year < 1970 || year > 2999) return 0;
+    if (month < 1 || month > 12) return 0;
+    if (day < 1 || day > 31) return 0;
+    return 1;
+}
+
+int k93_db_reset_all_reading_stats(sqlite3 *db, char *err_buf, size_t err_cap) {
+    if (db == NULL) {
+        k93_set_err(err_buf, err_cap, "db handle is NULL");
+        return SQLITE_MISUSE;
+    }
+    return k93_exec_sql(db, "DELETE FROM page_stat_data;", err_buf, err_cap);
+}
+
+int k93_db_reset_reading_stats_for_book(sqlite3 *db,
+                                        int64_t book_id,
+                                        char *err_buf,
+                                        size_t err_cap) {
+    if (db == NULL || book_id <= 0) {
+        k93_set_err(err_buf, err_cap, "invalid arguments to k93_db_reset_reading_stats_for_book");
+        return SQLITE_MISUSE;
+    }
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(db, "DELETE FROM page_stat_data WHERE book_id=?;", -1, &stmt, NULL);
+    if (rc != SQLITE_OK) {
+        k93_set_err(err_buf, err_cap, sqlite3_errmsg(db));
+        return rc;
+    }
+    sqlite3_bind_int64(stmt, 1, book_id);
+    rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    if (rc != SQLITE_DONE) {
+        k93_set_err(err_buf, err_cap, sqlite3_errmsg(db));
+        return rc;
+    }
+    return SQLITE_OK;
+}
+
+int k93_db_delete_reading_stats_for_iso_date(sqlite3 *db,
+                                             const char *iso_date,
+                                             int *out_deleted_rows,
+                                             char *err_buf,
+                                             size_t err_cap) {
+    if (out_deleted_rows != NULL) {
+        *out_deleted_rows = 0;
+    }
+    if (db == NULL || !k93_is_valid_iso_date(iso_date)) {
+        k93_set_err(err_buf, err_cap, "invalid ISO date (expected YYYY-MM-DD)");
+        return SQLITE_MISUSE;
+    }
+    const char *sql =
+        "DELETE FROM page_stat_data "
+        "WHERE strftime('%Y-%m-%d', start_ts, 'unixepoch') = ?;";
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
+    if (rc != SQLITE_OK) {
+        k93_set_err(err_buf, err_cap, sqlite3_errmsg(db));
+        return rc;
+    }
+    sqlite3_bind_text(stmt, 1, iso_date, -1, SQLITE_TRANSIENT);
+    rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    if (rc != SQLITE_DONE) {
+        k93_set_err(err_buf, err_cap, sqlite3_errmsg(db));
+        return rc;
+    }
+    if (out_deleted_rows != NULL) {
+        *out_deleted_rows = sqlite3_changes(db);
+    }
+    return SQLITE_OK;
+}
+
+int k93_db_query_daily_reading_stats(sqlite3 *db,
+                                     size_t limit,
+                                     K93DailyStatBucket *out_buckets,
+                                     size_t *out_count,
+                                     char *err_buf,
+                                     size_t err_cap) {
+    if (out_count != NULL) {
+        *out_count = 0;
+    }
+    if (db == NULL || out_buckets == NULL || out_count == NULL || limit == 0) {
+        k93_set_err(err_buf, err_cap, "invalid arguments to k93_db_query_daily_reading_stats");
+        return SQLITE_MISUSE;
+    }
+    const char *sql =
+        "SELECT strftime('%Y-%m-%d', start_ts, 'unixepoch') AS day_iso, "
+        "       COALESCE(SUM(duration_s), 0) AS dur_s, "
+        "       COUNT(*) AS page_cnt "
+        "FROM page_stat_data "
+        "WHERE duration_s > 0 AND start_ts >= 0 "
+        "GROUP BY day_iso "
+        "ORDER BY day_iso DESC "
+        "LIMIT ?;";
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
+    if (rc != SQLITE_OK) {
+        k93_set_err(err_buf, err_cap, sqlite3_errmsg(db));
+        return rc;
+    }
+    sqlite3_bind_int(stmt, 1, (int)limit);
+    size_t count = 0;
+    while (sqlite3_step(stmt) == SQLITE_ROW && count < limit) {
+        K93DailyStatBucket *b = &out_buckets[count++];
+        memset(b, 0, sizeof(*b));
+        const unsigned char *iso = sqlite3_column_text(stmt, 0);
+        snprintf(b->date_iso, sizeof(b->date_iso), "%s", iso ? (const char *)iso : "");
+        b->total_seconds = (int32_t)sqlite3_column_int64(stmt, 1);
+        b->minutes = (double)b->total_seconds / 60.0;
+        b->pages = (int32_t)sqlite3_column_int(stmt, 2);
+    }
+    sqlite3_finalize(stmt);
+    *out_count = count;
+    return SQLITE_OK;
+}

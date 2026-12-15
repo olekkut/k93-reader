@@ -1,6 +1,7 @@
 #import "K93ModulesViewController.h"
 #import "K93ModuleRegistry.h"
 #import "K93LibraryManager.h"
+#import "K93ModalDismissHelper.h"
 
 @interface K93ModulesViewController ()
 @property (nonatomic, strong) K93Theme *theme;
@@ -42,6 +43,16 @@
 
     [self applyThemeStyling];
     [self reloadModules];
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    [K93ModalDismissHelper attachTapOutsideToDismissForViewController:self];
+}
+
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    [K93ModalDismissHelper detachTapOutsideToDismissForViewController:self];
 }
 
 - (void)applyThemeStyling {

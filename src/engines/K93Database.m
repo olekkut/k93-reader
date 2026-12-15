@@ -731,6 +731,14 @@ static size_t K93FoldNSStringIntoBuffer(NSString *raw, char **outHeapBuf, char s
 }
 
 - (BOOL)resetProgressForBookId:(int64_t)bookId {
+    return [self resetProgressForBookId:bookId alsoResetStats:NO];
+}
+
+- (BOOL)resetProgressForBook:(int64_t)bookId alsoResetStats:(BOOL)resetStats {
+    return [self resetProgressForBookId:bookId alsoResetStats:resetStats];
+}
+
+- (BOOL)resetProgressForBookId:(int64_t)bookId alsoResetStats:(BOOL)resetStats {
     if (bookId <= 0) return NO;
     __block BOOL ok = NO;
     dispatch_sync(_queue, ^{
@@ -744,6 +752,9 @@ static size_t K93FoldNSStringIntoBuffer(NSString *raw, char **outHeapBuf, char s
             sqlite3_bind_int64(stmt, 1, bookId);
             ok = (sqlite3_step(stmt) == SQLITE_DONE);
             sqlite3_finalize(stmt);
+        }
+        if (ok && resetStats) {
+            ok = (k93_db_reset_reading_stats_for_book(self->_db, bookId, NULL, 0) == SQLITE_OK);
         }
     });
     return ok;
@@ -2213,6 +2224,22 @@ static NSArray<NSNumber *> *K93DecodePageCountsJSON(NSString *json) {
     return list;
 }
 
+- (NSArray<NSString *> *)allCollectionNames {
+    __block NSMutableArray<NSString *> *names = [NSMutableArray array];
+    dispatch_sync(_queue, ^{
+        if (self->_db == NULL) return;
+        const char *sql = "SELECT name FROM collections ORDER BY name COLLATE NOCASE ASC;";
+        sqlite3_stmt *stmt = NULL;
+        if (sqlite3_prepare_v2(self->_db, sql, -1, &stmt, NULL) != SQLITE_OK) return;
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            NSString *n = K93ColString(stmt, 0);
+            if (n.length > 0) [names addObject:n];
+        }
+        sqlite3_finalize(stmt);
+    });
+    return names;
+}
+
 - (BOOL)addBookId:(int64_t)bookId toCollectionId:(int64_t)collectionId {
     if (bookId <= 0 || collectionId <= 0) return NO;
     __block BOOL ok = NO;
@@ -2766,9 +2793,31 @@ static K93CustomFontRecord *K93CustomFontFromStmt(sqlite3_stmt *stmt) {
 }
 
 - (BOOL)updatePairedAudioBookId:(int64_t)audioBookId forBookId:(int64_t)bookId {
-    if (bookId <= 0) return NO;
+    return [self setPairedAudioBookId:audioBookId forBookId:bookId];
+}
+
+- (BOOL)setPairedAudioBookId:(int64_t)audioBookId forBookId:(int64_t)bookId {
+    if (bookId <= 0 && audioBookId <= 0) return NO;
     __block BOOL ok = NO;
     dispatch_sync(_queue, ^{
+        if (self->_db == NULL) return;
+        if (audioBookId > 0) {
+            sqlite3_stmt *clr = NULL;
+            const char *clrSQL = (bookId > 0)
+                ? "UPDATE book_settings SET paired_audio_book_id=0 WHERE paired_audio_book_id=? AND book_id!=?;"
+                : "UPDATE book_settings SET paired_audio_book_id=0 WHERE paired_audio_book_id=?;";
+            if (sqlite3_prepare_v2(self->_db, clrSQL, -1, &clr, NULL) == SQLITE_OK) {
+                sqlite3_bind_int64(clr, 1, audioBookId);
+                if (bookId > 0) {
+                    sqlite3_bind_int64(clr, 2, bookId);
+                }
+                ok = (sqlite3_step(clr) == SQLITE_DONE);
+                sqlite3_finalize(clr);
+            }
+            if (bookId <= 0) {
+                return;
+            }
+        }
         K93BookSettings *s = [self settingsForBookIdLocked:bookId];
         s.pairedAudioBookId = (audioBookId > 0) ? audioBookId : 0;
         ok = [self saveSettingsLocked:s];
@@ -2793,6 +2842,30 @@ static K93CustomFontRecord *K93CustomFontFromStmt(sqlite3_stmt *stmt) {
         }
     });
     return paired;
+}
+
+- (K93Book *)bookPairedWithAudioBookId:(int64_t)audioBookId {
+    if (audioBookId <= 0) return nil;
+    __block K93Book *result = nil;
+    dispatch_sync(_queue, ^{
+        if (self->_db == NULL) return;
+        const char *sql =
+            "SELECT b.id, b.path, b.filename, b.title, b.author, b.language, b.format, b.file_size, b.file_mtime, "
+            "b.partial_md5, b.cover_path, b.total_pages, b.current_page, b.current_chapter, b.char_offset, "
+            "b.progress, b.last_opened, b.added_at, b.duration_sec, b.last_position_sec, b.playback_rate, "
+            "b.series_name, b.series_index, b.reading_status, b.tags, b.folder_relpath "
+            "FROM books b INNER JOIN book_settings bs ON bs.book_id = b.id "
+            "WHERE bs.paired_audio_book_id = ? LIMIT 1;";
+        sqlite3_stmt *stmt = NULL;
+        if (sqlite3_prepare_v2(self->_db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+            sqlite3_bind_int64(stmt, 1, audioBookId);
+            if (sqlite3_step(stmt) == SQLITE_ROW) {
+                result = K93BookFromStmt(stmt);
+            }
+            sqlite3_finalize(stmt);
+        }
+    });
+    return result;
 }
 
 #pragma mark - Custom OPDS Feeds (Schema v6)
@@ -2911,6 +2984,20 @@ static BOOL K93IsValidOPDSURL(NSString *url) {
                      seriesName:(NSString *)seriesName
                   readingStatus:(NSNumber *)readingStatus
                  collectionName:(NSString *)collectionName {
+    return [self batchUpdateBookIds:bookIds
+                         seriesName:seriesName
+                      readingStatus:readingStatus
+                     collectionName:collectionName
+            resetProgressWhenUnread:NO
+                     alsoResetStats:NO];
+}
+
+- (NSInteger)batchUpdateBookIds:(NSArray<NSNumber *> *)bookIds
+                     seriesName:(NSString *)seriesName
+                  readingStatus:(NSNumber *)readingStatus
+                 collectionName:(NSString *)collectionName
+        resetProgressWhenUnread:(BOOL)resetProgressWhenUnread
+                 alsoResetStats:(BOOL)alsoResetStats {
     if (bookIds.count == 0) return -1;
 
     NSMutableOrderedSet<NSNumber *> *uniqueIds = [NSMutableOrderedSet orderedSetWithCapacity:bookIds.count];
@@ -2937,6 +3024,8 @@ static BOOL K93IsValidOPDSURL(NSString *url) {
         safeStatus = (rawSt >= K93ReadingStatusUnread && rawSt <= K93ReadingStatusFinished)
                      ? (int)rawSt : (int)K93ReadingStatusUnread;
     }
+    BOOL shouldResetUnreadProgress = (hasStatus && safeStatus == (int)K93ReadingStatusUnread && resetProgressWhenUnread);
+    BOOL shouldResetStats = (shouldResetUnreadProgress && alsoResetStats);
 
     __block NSInteger updatedCount = -1;
     dispatch_sync(_queue, ^{
@@ -2972,13 +3061,20 @@ static BOOL K93IsValidOPDSURL(NSString *url) {
         sqlite3_stmt *serStmt = NULL;
         sqlite3_stmt *stStmt  = NULL;
         sqlite3_stmt *colStmt = NULL;
+        sqlite3_stmt *rstStmt = NULL;
 
         BOOL prepOK = (sqlite3_prepare_v2(self->_db, "SELECT 1 FROM books WHERE id=? LIMIT 1;", -1, &chkStmt, NULL) == SQLITE_OK);
         if (prepOK && cleanSeries != nil) {
             prepOK = (sqlite3_prepare_v2(self->_db, "UPDATE books SET series_name=? WHERE id=?;", -1, &serStmt, NULL) == SQLITE_OK);
         }
         if (prepOK && hasStatus) {
-            prepOK = (sqlite3_prepare_v2(self->_db, "UPDATE books SET reading_status=? WHERE id=?;", -1, &stStmt, NULL) == SQLITE_OK);
+            const char *stSQL = shouldResetUnreadProgress
+                ? "UPDATE books SET reading_status=?, current_page=0, current_chapter=0, char_offset=0, progress=0.0, last_opened=0, last_position_sec=0.0 WHERE id=?;"
+                : "UPDATE books SET reading_status=? WHERE id=?;";
+            prepOK = (sqlite3_prepare_v2(self->_db, stSQL, -1, &stStmt, NULL) == SQLITE_OK);
+        }
+        if (prepOK && shouldResetStats) {
+            prepOK = (sqlite3_prepare_v2(self->_db, "DELETE FROM page_stat_data WHERE book_id=?;", -1, &rstStmt, NULL) == SQLITE_OK);
         }
         if (prepOK && collectionId > 0) {
             prepOK = (sqlite3_prepare_v2(self->_db, "INSERT OR IGNORE INTO book_collections(book_id, collection_id) VALUES(?, ?);", -1, &colStmt, NULL) == SQLITE_OK);
@@ -3014,6 +3110,14 @@ static BOOL K93IsValidOPDSURL(NSString *url) {
                     break;
                 }
             }
+            if (rstStmt != NULL) {
+                sqlite3_reset(rstStmt);
+                sqlite3_bind_int64(rstStmt, 1, bid);
+                if (sqlite3_step(rstStmt) != SQLITE_DONE) {
+                    stepOK = NO;
+                    break;
+                }
+            }
             if (colStmt != NULL) {
                 sqlite3_reset(colStmt);
                 sqlite3_bind_int64(colStmt, 1, bid);
@@ -3032,6 +3136,7 @@ static BOOL K93IsValidOPDSURL(NSString *url) {
         if (chkStmt) sqlite3_finalize(chkStmt);
         if (serStmt) sqlite3_finalize(serStmt);
         if (stStmt)  sqlite3_finalize(stStmt);
+        if (rstStmt) sqlite3_finalize(rstStmt);
         if (colStmt) sqlite3_finalize(colStmt);
 
         if (stepOK && sqlite3_exec(self->_db, "COMMIT;", NULL, NULL, NULL) == SQLITE_OK) {
@@ -3135,11 +3240,59 @@ static BOOL K93IsValidOPDSURL(NSString *url) {
     return count;
 }
 
+- (NSArray<K93DailyReadingBucket *> *)dailyReadingStatEntriesWithLimit:(NSInteger)limit {
+    NSInteger clamped = (limit > 0) ? limit : 90;
+    if (clamped > 365) clamped = 365;
+    __block NSMutableArray<K93DailyReadingBucket *> *entries = [NSMutableArray array];
+    dispatch_sync(_queue, ^{
+        if (self->_db == NULL) return;
+        K93DailyStatBucket *buf = (K93DailyStatBucket *)calloc((size_t)clamped, sizeof(K93DailyStatBucket));
+        if (buf == NULL) return;
+        size_t count = 0;
+        if (k93_db_query_daily_reading_stats(self->_db, (size_t)clamped, buf, &count, NULL, 0) == SQLITE_OK) {
+            for (size_t i = 0; i < count; i++) {
+                K93DailyReadingBucket *b = [[K93DailyReadingBucket alloc] init];
+                b.dateISO = [NSString stringWithUTF8String:buf[i].date_iso] ?: @"";
+                b.totalSeconds = (NSInteger)buf[i].total_seconds;
+                b.minutes = buf[i].minutes;
+                b.pages = (NSInteger)buf[i].pages;
+                [entries addObject:b];
+            }
+        }
+        free(buf);
+    });
+    return entries;
+}
+
 - (BOOL)clearPageStats {
+    return [self resetAllReadingStats];
+}
+
+- (BOOL)resetAllReadingStats {
     __block BOOL ok = NO;
     dispatch_sync(_queue, ^{
         if (self->_db == NULL) return;
-        ok = (sqlite3_exec(self->_db, "DELETE FROM page_stat_data;", NULL, NULL, NULL) == SQLITE_OK);
+        ok = (k93_db_reset_all_reading_stats(self->_db, NULL, 0) == SQLITE_OK);
+    });
+    return ok;
+}
+
+- (BOOL)resetReadingStatsForBookId:(int64_t)bookId {
+    if (bookId <= 0) return NO;
+    __block BOOL ok = NO;
+    dispatch_sync(_queue, ^{
+        if (self->_db == NULL) return;
+        ok = (k93_db_reset_reading_stats_for_book(self->_db, bookId, NULL, 0) == SQLITE_OK);
+    });
+    return ok;
+}
+
+- (BOOL)deleteReadingStatsForISODate:(NSString *)isoDate {
+    if (isoDate.length != 10) return NO;
+    __block BOOL ok = NO;
+    dispatch_sync(_queue, ^{
+        if (self->_db == NULL) return;
+        ok = (k93_db_delete_reading_stats_for_iso_date(self->_db, isoDate.UTF8String, NULL, NULL, 0) == SQLITE_OK);
     });
     return ok;
 }

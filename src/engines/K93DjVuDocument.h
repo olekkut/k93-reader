@@ -138,6 +138,14 @@ NS_ASSUME_NONNULL_BEGIN
                                  enhanceConfig:(K93ScanEnhanceConfig)enhanceConfig
                                    outCropRect:(nullable CGRect *)outCropRect;
 
+- (nullable UIImage *)preheatedUnderlayForPage:(NSInteger)pageIndex
+                                  viewportSize:(CGSize)viewportSize
+                                      cropMode:(K93PDFCropMode)cropMode
+                                   oddNormCrop:(CGRect)oddNormCrop
+                                  evenNormCrop:(CGRect)evenNormCrop
+                                 enhanceConfig:(K93ScanEnhanceConfig)enhanceConfig
+                                   outCropRect:(nullable CGRect *)outCropRect;
+
 /*
  * Seeds an already-rendered 1x underlay & cropRect into the pre-heat cache (e.g., promoting
  * the previous page as the (page-1) neighbor on turn) while enforcing the strict 2-page LRU cap.
@@ -156,8 +164,20 @@ NS_ASSUME_NONNULL_BEGIN
                    cropMode:(K93PDFCropMode)cropMode
               enhanceConfig:(K93ScanEnhanceConfig)enhanceConfig;
 
+- (void)seedPreheatUnderlay:(UIImage *)image
+                   cropRect:(CGRect)cropRect
+                    forPage:(NSInteger)pageIndex
+               viewportSize:(CGSize)viewportSize
+                   cropMode:(K93PDFCropMode)cropMode
+                oddNormCrop:(CGRect)oddNormCrop
+               evenNormCrop:(CGRect)evenNormCrop
+              enhanceConfig:(K93ScanEnhanceConfig)enhanceConfig;
+
 /* Cancels any pending/in-flight background pre-heat work via generation token bump. */
 - (void)cancelPendingPreheat;
+
+/* Cancels pending pre-heat AND evicts cached pre-heated underlays (call when manual crop/mode changes). */
+- (void)invalidatePreheatCache;
 
 /* Pre-heat cache introspection & deterministic test synchronization (thread-safe). */
 @property (nonatomic, readonly) NSUInteger preheatCacheCount;

@@ -1,5 +1,6 @@
 #import "K93PDFDocument.h"
 #import "K93ArticleFlow.h"
+#import "K93PDFCropMath.h"
 #import <math.h>
 #import <stdlib.h>
 #import <string.h>
@@ -46,6 +47,8 @@ static NSUInteger K93PDFImageByteCost(UIImage *image) {
 @property (nonatomic, assign) NSInteger viewportW;
 @property (nonatomic, assign) NSInteger viewportH;
 @property (nonatomic, assign) K93PDFCropMode cropMode;
+@property (nonatomic, assign) CGRect oddNormCrop;
+@property (nonatomic, assign) CGRect evenNormCrop;
 @property (nonatomic, assign) K93ScanEnhanceConfig enhanceConfig;
 @property (nonatomic, assign) CGRect cropRect;
 @property (nonatomic, strong) UIImage *image;
@@ -798,8 +801,10 @@ static CGPDFArrayRef k93_pdf_lookup_name_tree(CGPDFDictionaryRef node,
     }
 
     CGContextSetInterpolationQuality(ctx, kCGInterpolationLow);
-    CGRect thumbRect = CGRectMake(0, 0, (CGFloat)thumbW, (CGFloat)thumbH);
-    CGAffineTransform xform = CGPDFPageGetDrawingTransform(page, kCGPDFMediaBox, thumbRect, 0, true);
+    CGFloat thumbSX = (CGFloat)thumbW / fullRect.size.width;
+    CGFloat thumbSY = (CGFloat)thumbH / fullRect.size.height;
+    CGContextScaleCTM(ctx, thumbSX, thumbSY);
+    CGAffineTransform xform = CGPDFPageGetDrawingTransform(page, kCGPDFMediaBox, fullRect, 0, true);
     CGContextConcatCTM(ctx, xform);
     CGContextDrawPDFPage(ctx, page);
     CGContextRelease(ctx);
@@ -968,26 +973,17 @@ static CGPDFArrayRef k93_pdf_lookup_name_tree(CGPDFDictionaryRef node,
         CGRect fullRect = [self mediaBoxForPage:pageIndex];
         if (CGRectIsEmpty(fullRect)) return CGRectZero;
 
-        CGRect norm = CGRectZero;
-        if (cropMode == K93PDFCropModeManual) {
-            norm = !CGRectIsEmpty(oddNormCrop) ? oddNormCrop : evenNormCrop;
-        } else {
-            /* 1-based page parity: pageIndex 0,2,4 = Odd pages (1,3,5); pageIndex 1,3,5 = Even pages (2,4,6) */
-            BOOL isOddPage = ((pageIndex % 2) == 0);
-            norm = isOddPage ? oddNormCrop : evenNormCrop;
-        }
-        if (CGRectIsEmpty(norm) || norm.size.width <= 0.01 || norm.size.height <= 0.01) {
+        K93NormRect oddN = { (double)oddNormCrop.origin.x, (double)oddNormCrop.origin.y,
+                             (double)oddNormCrop.size.width, (double)oddNormCrop.size.height };
+        K93NormRect evenN = { (double)evenNormCrop.origin.x, (double)evenNormCrop.origin.y,
+                              (double)evenNormCrop.size.width, (double)evenNormCrop.size.height };
+        K93CropRectD fullD = { (double)fullRect.origin.x, (double)fullRect.origin.y,
+                               (double)fullRect.size.width, (double)fullRect.size.height };
+        K93CropRectD resD = k93_crop_resolve_manual_rect((int)pageIndex, (int)cropMode, oddN, evenN, fullD, 0);
+        if (resD.w <= 0.5 || resD.h <= 0.5) {
             return fullRect;
         }
-        K93NormRect raw = { (double)norm.origin.x, (double)norm.origin.y, (double)norm.size.width, (double)norm.size.height };
-        K93NormRect c = k93_norm_rect_clamp(raw);
-        /* Convert top-left normalized [0..1] to bottom-left upright PDF coordinates */
-        CGFloat x = (CGFloat)c.x * fullRect.size.width;
-        CGFloat y = (CGFloat)(1.0 - (c.y + c.h)) * fullRect.size.height;
-        CGFloat w = (CGFloat)c.w * fullRect.size.width;
-        CGFloat h = (CGFloat)c.h * fullRect.size.height;
-        CGRect res = CGRectIntersection(CGRectMake(x, y, w, h), fullRect);
-        return CGRectIsEmpty(res) ? fullRect : res;
+        return CGRectMake((CGFloat)resD.x, (CGFloat)resD.y, (CGFloat)resD.w, (CGFloat)resD.h);
     }
     return [self autoCropBoxForPage:pageIndex mode:cropMode];
 }
@@ -1117,10 +1113,15 @@ static CGPDFArrayRef k93_pdf_lookup_name_tree(CGPDFDictionaryRef node,
     CGFloat sx = (CGFloat)w / cropRect.size.width;
     CGFloat sy = (CGFloat)h / cropRect.size.height;
 
+    /*
+     * Map PDF page into 1:1 fullUpright via CGPDFPageGetDrawingTransform (which never scales up
+     * past 1.0x on iOS CoreGraphics), then apply explicit scale & crop offset so tight manual
+     * and auto crops fill the full target viewport cleanly.
+     */
     CGContextSaveGState(ctx);
-    CGContextTranslateCTM(ctx, -cropRect.origin.x * sx, -cropRect.origin.y * sy);
-    CGRect scaledFull = CGRectMake(0, 0, fullUpright.size.width * sx, fullUpright.size.height * sy);
-    CGAffineTransform xform = CGPDFPageGetDrawingTransform(page, kCGPDFMediaBox, scaledFull, 0, true);
+    CGContextScaleCTM(ctx, sx, sy);
+    CGContextTranslateCTM(ctx, -cropRect.origin.x, -cropRect.origin.y);
+    CGAffineTransform xform = CGPDFPageGetDrawingTransform(page, kCGPDFMediaBox, fullUpright, 0, true);
     CGContextConcatCTM(ctx, xform);
     CGContextDrawPDFPage(ctx, page);
     CGContextRestoreGState(ctx);
@@ -1316,9 +1317,9 @@ static CGPDFArrayRef k93_pdf_lookup_name_tree(CGPDFDictionaryRef node,
                         CGFloat sy = viewBounds.size.height / effectiveCrop.size.height;
                         CGContextTranslateCTM(tctx, viewBounds.origin.x, viewBounds.origin.y + viewBounds.size.height);
                         CGContextScaleCTM(tctx, 1.0, -1.0);
-                        CGContextTranslateCTM(tctx, -effectiveCrop.origin.x * sx, -effectiveCrop.origin.y * sy);
-                        CGRect scaledFull = CGRectMake(0.0, 0.0, fullUpright.size.width * sx, fullUpright.size.height * sy);
-                        CGAffineTransform xform = CGPDFPageGetDrawingTransform(page, kCGPDFMediaBox, scaledFull, 0, true);
+                        CGContextScaleCTM(tctx, sx, sy);
+                        CGContextTranslateCTM(tctx, -effectiveCrop.origin.x, -effectiveCrop.origin.y);
+                        CGAffineTransform xform = CGPDFPageGetDrawingTransform(page, kCGPDFMediaBox, fullUpright, 0, true);
                         CGContextConcatCTM(tctx, xform);
                         CGContextDrawPDFPage(tctx, page);
 
@@ -1372,10 +1373,10 @@ static CGPDFArrayRef k93_pdf_lookup_name_tree(CGPDFDictionaryRef node,
         CGContextTranslateCTM(ctx, viewBounds.origin.x, viewBounds.origin.y + viewBounds.size.height);
         CGContextScaleCTM(ctx, 1.0, -1.0);
 
-        /* Apply Smart Auto-Crop / Odd-Even / Manual crop origin offset and page rotation transform */
-        CGContextTranslateCTM(ctx, -effectiveCrop.origin.x * sx, -effectiveCrop.origin.y * sy);
-        CGRect scaledFull = CGRectMake(0.0, 0.0, fullUpright.size.width * sx, fullUpright.size.height * sy);
-        CGAffineTransform xform = CGPDFPageGetDrawingTransform(page, kCGPDFMediaBox, scaledFull, 0, true);
+        /* Explicit scale + crop offset before 1:1 upright page transform (CGPDFPageGetDrawingTransform caps at 1x) */
+        CGContextScaleCTM(ctx, sx, sy);
+        CGContextTranslateCTM(ctx, -effectiveCrop.origin.x, -effectiveCrop.origin.y);
+        CGAffineTransform xform = CGPDFPageGetDrawingTransform(page, kCGPDFMediaBox, fullUpright, 0, true);
         CGContextConcatCTM(ctx, xform);
 
         CGContextDrawPDFPage(ctx, page);
@@ -1436,9 +1437,30 @@ static CGPDFArrayRef k93_pdf_lookup_name_tree(CGPDFDictionaryRef node,
     _preheatBytes += entry.byteCost;
 }
 
+static BOOL K93PDFNormCropsMatch(K93PDFCropMode cropMode,
+                                 CGRect oddA, CGRect evenA,
+                                 CGRect oddB, CGRect evenB) {
+    if (cropMode != K93PDFCropModeManual && cropMode != K93PDFCropModeManualOddEven) {
+        return YES;
+    }
+    K93NormRect oa = { (double)oddA.origin.x, (double)oddA.origin.y, (double)oddA.size.width, (double)oddA.size.height };
+    K93NormRect ob = { (double)oddB.origin.x, (double)oddB.origin.y, (double)oddB.size.width, (double)oddB.size.height };
+    K93NormRect ea = { (double)evenA.origin.x, (double)evenA.origin.y, (double)evenA.size.width, (double)evenA.size.height };
+    K93NormRect eb = { (double)evenB.origin.x, (double)evenB.origin.y, (double)evenB.size.width, (double)evenB.size.height };
+    return (k93_crop_norm_rect_equal(oa, ob) && k93_crop_norm_rect_equal(ea, eb));
+}
+
 - (void)cancelPendingPreheat {
     dispatch_sync(_cacheQueue, ^{
         self->_preheatGeneration++;
+    });
+}
+
+- (void)invalidatePreheatCache {
+    dispatch_sync(_cacheQueue, ^{
+        self->_preheatGeneration++;
+        [self->_preheatCache removeAllObjects];
+        self->_preheatBytes = 0;
     });
 }
 
@@ -1450,6 +1472,8 @@ static CGPDFArrayRef k93_pdf_lookup_name_tree(CGPDFDictionaryRef node,
     return [self preheatedUnderlayForPage:pageIndex
                              viewportSize:viewportSize
                                  cropMode:cropMode
+                              oddNormCrop:CGRectZero
+                             evenNormCrop:CGRectZero
                             enhanceConfig:K93ScanEnhanceConfigDefault(theme)
                               outCropRect:outCropRect];
 }
@@ -1457,6 +1481,22 @@ static CGPDFArrayRef k93_pdf_lookup_name_tree(CGPDFDictionaryRef node,
 - (nullable UIImage *)preheatedUnderlayForPage:(NSInteger)pageIndex
                                   viewportSize:(CGSize)viewportSize
                                       cropMode:(K93PDFCropMode)cropMode
+                                 enhanceConfig:(K93ScanEnhanceConfig)enhanceConfig
+                                   outCropRect:(nullable CGRect *)outCropRect {
+    return [self preheatedUnderlayForPage:pageIndex
+                             viewportSize:viewportSize
+                                 cropMode:cropMode
+                              oddNormCrop:CGRectZero
+                             evenNormCrop:CGRectZero
+                            enhanceConfig:enhanceConfig
+                              outCropRect:outCropRect];
+}
+
+- (nullable UIImage *)preheatedUnderlayForPage:(NSInteger)pageIndex
+                                  viewportSize:(CGSize)viewportSize
+                                      cropMode:(K93PDFCropMode)cropMode
+                                   oddNormCrop:(CGRect)oddNormCrop
+                                  evenNormCrop:(CGRect)evenNormCrop
                                  enhanceConfig:(K93ScanEnhanceConfig)enhanceConfig
                                    outCropRect:(nullable CGRect *)outCropRect {
     if (pageIndex < 0 || pageIndex >= _pageCount ||
@@ -1475,6 +1515,7 @@ static CGPDFArrayRef k93_pdf_lookup_name_tree(CGPDFDictionaryRef node,
                 labs(e.viewportW - vw) <= 1 &&
                 labs(e.viewportH - vh) <= 1 &&
                 e.cropMode == cropMode &&
+                K93PDFNormCropsMatch(cropMode, e.oddNormCrop, e.evenNormCrop, oddNormCrop, evenNormCrop) &&
                 K93ScanEnhanceConfigEqual(e.enhanceConfig, enhanceConfig)) {
                 foundImg = e.image;
                 foundCrop = e.cropRect;
@@ -1503,6 +1544,8 @@ static CGPDFArrayRef k93_pdf_lookup_name_tree(CGPDFDictionaryRef node,
                       forPage:pageIndex
                  viewportSize:viewportSize
                      cropMode:cropMode
+                  oddNormCrop:CGRectZero
+                 evenNormCrop:CGRectZero
                 enhanceConfig:K93ScanEnhanceConfigDefault(theme)];
 }
 
@@ -1511,6 +1554,24 @@ static CGPDFArrayRef k93_pdf_lookup_name_tree(CGPDFDictionaryRef node,
                     forPage:(NSInteger)pageIndex
                viewportSize:(CGSize)viewportSize
                    cropMode:(K93PDFCropMode)cropMode
+              enhanceConfig:(K93ScanEnhanceConfig)enhanceConfig {
+    [self seedPreheatUnderlay:image
+                     cropRect:cropRect
+                      forPage:pageIndex
+                 viewportSize:viewportSize
+                     cropMode:cropMode
+                  oddNormCrop:CGRectZero
+                 evenNormCrop:CGRectZero
+                enhanceConfig:enhanceConfig];
+}
+
+- (void)seedPreheatUnderlay:(UIImage *)image
+                   cropRect:(CGRect)cropRect
+                    forPage:(NSInteger)pageIndex
+               viewportSize:(CGSize)viewportSize
+                   cropMode:(K93PDFCropMode)cropMode
+                oddNormCrop:(CGRect)oddNormCrop
+               evenNormCrop:(CGRect)evenNormCrop
               enhanceConfig:(K93ScanEnhanceConfig)enhanceConfig {
     if (!image || pageIndex < 0 || pageIndex >= _pageCount ||
         viewportSize.width < 1.0 || viewportSize.height < 1.0) {
@@ -1521,6 +1582,8 @@ static CGPDFArrayRef k93_pdf_lookup_name_tree(CGPDFDictionaryRef node,
     entry.viewportW = (NSInteger)llround(viewportSize.width);
     entry.viewportH = (NSInteger)llround(viewportSize.height);
     entry.cropMode = cropMode;
+    entry.oddNormCrop = oddNormCrop;
+    entry.evenNormCrop = evenNormCrop;
     entry.enhanceConfig = enhanceConfig;
     entry.cropRect = cropRect;
     entry.image = image;
@@ -1575,6 +1638,7 @@ static CGPDFArrayRef k93_pdf_lookup_name_tree(CGPDFDictionaryRef node,
             BOOL matchesParams = (labs(e.viewportW - vw) <= 1 &&
                                   labs(e.viewportH - vh) <= 1 &&
                                   e.cropMode == cropMode &&
+                                  K93PDFNormCropsMatch(cropMode, e.oddNormCrop, e.evenNormCrop, oddNormCrop, evenNormCrop) &&
                                   K93ScanEnhanceConfigEqual(e.enhanceConfig, enhanceConfig));
             if (!isNeighbor || !matchesParams) {
                 self->_preheatBytes = (self->_preheatBytes >= e.byteCost)
@@ -1658,6 +1722,8 @@ static CGPDFArrayRef k93_pdf_lookup_name_tree(CGPDFDictionaryRef node,
                 entry.viewportW = vw;
                 entry.viewportH = vh;
                 entry.cropMode = cropMode;
+                entry.oddNormCrop = oddNormCrop;
+                entry.evenNormCrop = evenNormCrop;
                 entry.enhanceConfig = enhanceConfig;
                 entry.cropRect = cropRect;
                 entry.image = img;

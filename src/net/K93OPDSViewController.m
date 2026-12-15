@@ -3,6 +3,7 @@
 #import "../engines/K93Database.h"
 #import "../engines/K93LibraryManager.h"
 #import "../ui/K93Theme.h"
+#import "../ui/K93ModalDismissHelper.h"
 
 static BOOL k93_opds_isValidFeedURL(NSString *urlString) {
     if (urlString.length < 10) return NO;
@@ -216,6 +217,16 @@ static NSString *k93_opds_formatBytes(int64_t bytes) {
         [self reloadCatalogs];
     }
     [self applyTheme];
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    [K93ModalDismissHelper attachTapOutsideToDismissForViewController:self];
+}
+
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    [K93ModalDismissHelper detachTapOutsideToDismissForViewController:self];
 }
 
 - (void)viewDidLayoutSubviews {

@@ -96,6 +96,35 @@ NSString * const K93DictionaryErrorDomain = @"org.olekkut.k93reader.dictionary";
     return l;
 }
 
++ (NSString *)percentEncodeQueryComponent:(NSString *)text {
+    if (text.length == 0) return @"";
+    static NSCharacterSet *allowed = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSMutableCharacterSet *cs = [[NSCharacterSet alphanumericCharacterSet] mutableCopy];
+        [cs addCharactersInString:@"-_.~"];
+        allowed = [cs copy];
+    });
+    return [text stringByAddingPercentEncodingWithAllowedCharacters:allowed] ?: @"";
+}
+
++ (NSString *)onlineEndpointURLStringForWord:(NSString *)word language:(nullable NSString *)language {
+    NSString *normWord = [self normalizeWord:word];
+    NSString *resolvedLang = [self resolveLanguage:language forWord:normWord];
+    NSString *encoded = [self percentEncodeQueryComponent:normWord];
+    if ([resolvedLang isEqualToString:@"pl"]) {
+        return [NSString stringWithFormat:
+                @"https://pl.wiktionary.org/w/api.php?action=query&prop=extracts&explaintext=1&exchars=1200&format=json&titles=%@",
+                encoded];
+    }
+    if ([resolvedLang isEqualToString:@"ru"]) {
+        return [NSString stringWithFormat:
+                @"https://ru.wiktionary.org/w/api.php?action=query&prop=extracts&explaintext=1&exchars=1200&format=json&titles=%@",
+                encoded];
+    }
+    return [NSString stringWithFormat:@"https://api.dictionaryapi.dev/api/v2/entries/en/%@", encoded];
+}
+
 #pragma mark - HTML Stripping & Entity Decoding (for Wiktionary REST responses)
 
 static NSString *k93_dict_stripHTML(NSString *raw) {
@@ -358,7 +387,97 @@ static NSString *k93_dict_stripHTML(NSString *raw) {
     entry.language = lang;
     entry.phonetic = @"";
     entry.meanings = meanings;
-    entry.source = @"wiktionary.org";
+    entry.source = @"en.wiktionary.org";
+    entry.fromCache = NO;
+    entry.fromOfflineDict = NO;
+    entry.offlineBookName = @"";
+    entry.updatedAt = [[NSDate date] timeIntervalSince1970];
+    return entry;
+}
+
++ (nullable K93DictionaryEntry *)parseMediaWikiExtractJSON:(NSData *)data
+                                                      word:(NSString *)word
+                                                  language:(NSString *)lang
+                                                    source:(NSString *)source {
+    if (data.length == 0) return nil;
+    id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if (![obj isKindOfClass:[NSDictionary class]]) return nil;
+    NSDictionary *root = (NSDictionary *)obj;
+    NSDictionary *query = [root[@"query"] isKindOfClass:[NSDictionary class]] ? root[@"query"] : nil;
+    NSDictionary *pages = [query[@"pages"] isKindOfClass:[NSDictionary class]] ? query[@"pages"] : nil;
+    if (pages.count == 0) return nil;
+
+    NSString *resolvedTitle = word;
+    NSString *extract = nil;
+    for (id key in pages) {
+        id pObj = pages[key];
+        if (![pObj isKindOfClass:[NSDictionary class]]) continue;
+        NSDictionary *page = (NSDictionary *)pObj;
+        if (page[@"missing"] != nil) continue;
+        NSString *ex = [page[@"extract"] isKindOfClass:[NSString class]] ? page[@"extract"] : nil;
+        NSString *trimmedEx = [ex stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (trimmedEx.length > 0) {
+            extract = trimmedEx;
+            if ([page[@"title"] isKindOfClass:[NSString class]] && [(NSString *)page[@"title"] length] > 0) {
+                resolvedTitle = page[@"title"];
+            }
+            break;
+        }
+    }
+    if (extract.length == 0) return nil;
+
+    NSString *defaultSection = [lang isEqualToString:@"pl"]
+        ? @"Wiktionary (PL)"
+        : ([lang isEqualToString:@"ru"] ? @"Wiktionary (RU)" : @"Wiktionary");
+
+    NSMutableArray<K93DictionaryMeaning *> *meanings = [NSMutableArray array];
+    NSString *currentHeading = defaultSection;
+    NSMutableArray<NSString *> *currentDefs = [NSMutableArray array];
+
+    NSArray<NSString *> *lines = [extract componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
+    for (NSString *rawLine in lines) {
+        NSString *line = [rawLine stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (line.length == 0) continue;
+
+        if ([line hasPrefix:@"="] && [line hasSuffix:@"="]) {
+            NSCharacterSet *eqWS = [NSCharacterSet characterSetWithCharactersInString:@"= \t"];
+            NSString *heading = [line stringByTrimmingCharactersInSet:eqWS];
+            if (heading.length > 0) {
+                if (currentDefs.count > 0) {
+                    K93DictionaryMeaning *m = [[K93DictionaryMeaning alloc] init];
+                    m.partOfSpeech = currentHeading;
+                    m.definitions = [currentDefs copy];
+                    m.examples = @[];
+                    [meanings addObject:m];
+                    [currentDefs removeAllObjects];
+                    if (meanings.count >= 6) break;
+                }
+                currentHeading = heading;
+            }
+            continue;
+        }
+
+        if (currentDefs.count < 8) {
+            [currentDefs addObject:line];
+        }
+    }
+
+    if (currentDefs.count > 0 && meanings.count < 6) {
+        K93DictionaryMeaning *m = [[K93DictionaryMeaning alloc] init];
+        m.partOfSpeech = currentHeading;
+        m.definitions = [currentDefs copy];
+        m.examples = @[];
+        [meanings addObject:m];
+    }
+
+    if (meanings.count == 0) return nil;
+
+    K93DictionaryEntry *entry = [[K93DictionaryEntry alloc] init];
+    entry.word = resolvedTitle ?: word;
+    entry.language = lang;
+    entry.phonetic = @"";
+    entry.meanings = meanings;
+    entry.source = source.length > 0 ? source : @"wiktionary.org";
     entry.fromCache = NO;
     entry.fromOfflineDict = NO;
     entry.offlineBookName = @"";
@@ -382,11 +501,14 @@ static NSString *k93_dict_stripHTML(NSString *raw) {
     NSString *trimmed = [K93DictionaryService trimWordPreservingCase:word];
     if (trimmed.length == 0) return nil;
 
-    K93StarDictLookupResult *sdRes = [self.starDictManager lookupWord:trimmed];
+    NSString *reqLang = [language stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].lowercaseString;
+    NSString *prefLang = (reqLang.length > 0 && ![reqLang isEqualToString:@"auto"]) ? reqLang : nil;
+
+    K93StarDictLookupResult *sdRes = [self.starDictManager lookupWord:trimmed preferredLanguage:prefLang];
     if (!sdRes) {
         NSString *norm = [K93DictionaryService normalizeWord:word];
         if (norm.length > 0 && ![norm isEqualToString:trimmed]) {
-            sdRes = [self.starDictManager lookupWord:norm];
+            sdRes = [self.starDictManager lookupWord:norm preferredLanguage:prefLang];
         }
     }
     if (!sdRes || sdRes.definition.length == 0) return nil;
@@ -470,16 +592,14 @@ static NSString *k93_dict_stripHTML(NSString *raw) {
 
 #pragma mark - Lookup Pipeline
 
-- (void)fetchWiktionaryWord:(NSString *)normWord
-                encodedWord:(NSString *)encodedWord
-                   language:(NSString *)lang
-                 completion:(K93DictionaryCompletionBlock)completion {
-    /*
-     * Wikimedia REST /api/rest_v1/page/definition/<word> is hosted on en.wiktionary.org
-     * with multilingual language keys (en, pl, ru, etc.), whereas pl/ru subdomains return HTTP 501.
-     */
+- (void)fetchEnglishWiktionaryFallbackWord:(NSString *)normWord
+                               encodedWord:(NSString *)encodedWord
+                                completion:(K93DictionaryCompletionBlock)completion {
     NSString *urlStr = [NSString stringWithFormat:@"https://en.wiktionary.org/api/rest_v1/page/definition/%@", encodedWord];
-    NSDictionary *headers = @{@"Accept": @"application/json"};
+    NSDictionary *headers = @{
+        @"Accept": @"application/json",
+        @"User-Agent": @"K93Reader/0.8.0 (iOS; offline-first ebook reader)"
+    };
     __weak typeof(self) weakSelf = self;
     [[K93HTTPClient sharedClient] requestWithMethod:@"GET"
                                           urlString:urlStr
@@ -509,12 +629,70 @@ static NSString *k93_dict_stripHTML(NSString *raw) {
         }
         K93DictionaryEntry *entry = [K93DictionaryService parseWiktionaryJSON:response.body
                                                                          word:normWord
-                                                                     language:lang];
+                                                                     language:@"en"];
         if (!entry) {
             NSError *parseErr = [NSError errorWithDomain:K93DictionaryErrorDomain
                                                     code:-3
                                                 userInfo:@{NSLocalizedDescriptionKey:
                                                                [NSString stringWithFormat:@"No definition found for \"%@\".", normWord]}];
+            if (completion) completion(nil, parseErr);
+            return;
+        }
+        [strongSelf storeEntryInCache:entry normalizedWord:normWord];
+        if (completion) completion(entry, nil);
+    }];
+}
+
+- (void)fetchNativeWiktionaryExtractWord:(NSString *)normWord
+                             encodedWord:(NSString *)encodedWord
+                                language:(NSString *)lang
+                              completion:(K93DictionaryCompletionBlock)completion {
+    NSString *host = [lang isEqualToString:@"pl"]
+        ? @"pl.wiktionary.org"
+        : ([lang isEqualToString:@"ru"] ? @"ru.wiktionary.org" : @"en.wiktionary.org");
+    NSString *urlStr = [NSString stringWithFormat:
+                        @"https://%@/w/api.php?action=query&prop=extracts&explaintext=1&exchars=1200&format=json&titles=%@",
+                        host, encodedWord];
+    NSDictionary *headers = @{
+        @"Accept": @"application/json",
+        @"User-Agent": @"K93Reader/0.8.0 (iOS; offline-first ebook reader)"
+    };
+    __weak typeof(self) weakSelf = self;
+    [[K93HTTPClient sharedClient] requestWithMethod:@"GET"
+                                          urlString:urlStr
+                                            headers:headers
+                                               body:nil
+                                         completion:^(K93HTTPResponse *response) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (response.error) {
+            if (completion) completion(nil, response.error);
+            return;
+        }
+        if (response.statusCode == 404) {
+            NSError *notFound = [NSError errorWithDomain:K93DictionaryErrorDomain
+                                                    code:404
+                                                userInfo:@{NSLocalizedDescriptionKey:
+                                                               [NSString stringWithFormat:@"No %@ definition found for \"%@\".", lang.uppercaseString, normWord]}];
+            if (completion) completion(nil, notFound);
+            return;
+        }
+        if (response.statusCode < 200 || response.statusCode >= 300) {
+            NSError *httpErr = [NSError errorWithDomain:K93DictionaryErrorDomain
+                                                   code:response.statusCode
+                                               userInfo:@{NSLocalizedDescriptionKey:
+                                                              [NSString stringWithFormat:@"Dictionary server returned HTTP %ld.", (long)response.statusCode]}];
+            if (completion) completion(nil, httpErr);
+            return;
+        }
+        K93DictionaryEntry *entry = [K93DictionaryService parseMediaWikiExtractJSON:response.body
+                                                                               word:normWord
+                                                                           language:lang
+                                                                             source:host];
+        if (!entry) {
+            NSError *parseErr = [NSError errorWithDomain:K93DictionaryErrorDomain
+                                                    code:404
+                                                userInfo:@{NSLocalizedDescriptionKey:
+                                                               [NSString stringWithFormat:@"No %@ definition found for \"%@\".", lang.uppercaseString, normWord]}];
             if (completion) completion(nil, parseErr);
             return;
         }
@@ -547,10 +725,13 @@ static NSString *k93_dict_stripHTML(NSString *raw) {
         return;
     }
 
+    NSString *reqLang = [language stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].lowercaseString;
+    BOOL isAutoMode = (reqLang.length == 0 || [reqLang isEqualToString:@"auto"]);
     NSString *resolvedLang = [K93DictionaryService resolveLanguage:language forWord:normWord];
 
-    /* Tier 1: Instant offline StarDict lookup */
-    K93DictionaryEntry *offlineEntry = [self offlineStarDictEntryForWord:word language:resolvedLang];
+    /* Tier 1: Instant offline StarDict lookup (Auto checks all; explicit EN/PL/RU respects language tags) */
+    K93DictionaryEntry *offlineEntry = [self offlineStarDictEntryForWord:word
+                                                                language:(isAutoMode ? @"auto" : resolvedLang)];
     if (offlineEntry) {
         dispatch_async(dispatch_get_main_queue(), ^{
             if (completion) completion(offlineEntry, nil);
@@ -558,7 +739,7 @@ static NSString *k93_dict_stripHTML(NSString *raw) {
         return;
     }
 
-    /* Tier 2: Instant offline lookup from SQLite dictionary_cache */
+    /* Tier 2: Instant offline lookup from SQLite dictionary_cache keyed by (word, lang) */
     K93DictionaryEntry *cached = [self cachedEntryForWord:normWord language:resolvedLang];
     if (cached) {
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -567,7 +748,7 @@ static NSString *k93_dict_stripHTML(NSString *raw) {
         return;
     }
 
-    NSString *encoded = [normWord stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLPathAllowedCharacterSet]];
+    NSString *encoded = [K93DictionaryService percentEncodeQueryComponent:normWord];
     if (encoded.length == 0) {
         NSError *encErr = [NSError errorWithDomain:K93DictionaryErrorDomain
                                               code:-2
@@ -578,7 +759,7 @@ static NSString *k93_dict_stripHTML(NSString *raw) {
         return;
     }
 
-    /* 2. English uses dictionaryapi.dev primary with Wiktionary fallback; other languages use Wiktionary */
+    /* Tier 3: Language-routed online lookup */
     if ([resolvedLang isEqualToString:@"en"]) {
         NSString *urlStr = [NSString stringWithFormat:@"https://api.dictionaryapi.dev/api/v2/entries/en/%@", encoded];
         NSDictionary *headers = @{@"Accept": @"application/json"};
@@ -592,26 +773,33 @@ static NSString *k93_dict_stripHTML(NSString *raw) {
             if (!response.error && response.statusCode >= 200 && response.statusCode < 300) {
                 K93DictionaryEntry *entry = [K93DictionaryService parseDictionaryAPIJSON:response.body
                                                                                     word:normWord
-                                                                                language:resolvedLang];
+                                                                                language:@"en"];
                 if (entry) {
                     [strongSelf storeEntryInCache:entry normalizedWord:normWord];
                     if (completion) completion(entry, nil);
                     return;
                 }
             }
-            /* Fallback to Wiktionary REST API */
-            [strongSelf fetchWiktionaryWord:normWord
-                                encodedWord:encoded
-                                   language:resolvedLang
-                                 completion:completion];
+            /* Fallback to en.wiktionary.org REST API */
+            [strongSelf fetchEnglishWiktionaryFallbackWord:normWord
+                                               encodedWord:encoded
+                                                completion:completion];
         }];
         return;
     }
 
-    [self fetchWiktionaryWord:normWord
-                  encodedWord:encoded
-                     language:resolvedLang
-                   completion:completion];
+    if ([resolvedLang isEqualToString:@"pl"] || [resolvedLang isEqualToString:@"ru"]) {
+        [self fetchNativeWiktionaryExtractWord:normWord
+                                   encodedWord:encoded
+                                      language:resolvedLang
+                                    completion:completion];
+        return;
+    }
+
+    [self fetchNativeWiktionaryExtractWord:normWord
+                               encodedWord:encoded
+                                  language:resolvedLang
+                                completion:completion];
 }
 
 @end

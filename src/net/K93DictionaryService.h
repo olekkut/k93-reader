@@ -37,12 +37,22 @@ typedef void (^K93DictionaryCompletionBlock)(K93DictionaryEntry * _Nullable entr
 /* Auto-detects Cyrillic -> @"ru", Polish diacritics -> @"pl", fallback -> @"en". */
 + (NSString *)detectLanguageForWord:(NSString *)word;
 + (NSString *)normalizeWord:(NSString *)word;
++ (NSString *)resolveLanguage:(nullable NSString *)language forWord:(NSString *)word;
+
+/* Returns primary online endpoint URL string for normalized word & resolved language ("en"/"pl"/"ru"). */
++ (NSString *)onlineEndpointURLStringForWord:(NSString *)word language:(nullable NSString *)language;
+
+/* Parses MediaWiki action=query&prop=extracts&explaintext=1 JSON responses (pl.wiktionary.org / ru.wiktionary.org). */
++ (nullable K93DictionaryEntry *)parseMediaWikiExtractJSON:(NSData *)data
+                                                      word:(NSString *)word
+                                                  language:(NSString *)lang
+                                                    source:(NSString *)source;
 
 /*
  * Lookup a word (pass nil or @"auto" for language auto-detection).
  * Tier 1: Instant offline StarDict (K93StarDictManager).
- * Tier 2: SQLite dictionary_cache.
- * Tier 3: Online Mbed TLS DictionaryAPI / Wiktionary (stored in SQLite on hit).
+ * Tier 2: SQLite dictionary_cache keyed by (word, lang).
+ * Tier 3: Online Mbed TLS DictionaryAPI (EN) / native pl.wiktionary.org / ru.wiktionary.org (stored in SQLite on hit).
  * Respects K93ModuleRegistry ("dictionary" module). Completion runs on main queue.
  */
 - (void)lookupWord:(NSString *)word
@@ -56,6 +66,9 @@ typedef void (^K93DictionaryCompletionBlock)(K93DictionaryEntry * _Nullable entr
 /* Synchronous offline cache-only lookup (returns nil on miss). */
 - (nullable K93DictionaryEntry *)cachedEntryForWord:(NSString *)word
                                            language:(nullable NSString *)language;
+
+/* Stores a dictionary entry in SQLite dictionary_cache keyed by (normalizedWord, entry.language). */
+- (void)storeEntryInCache:(K93DictionaryEntry *)entry normalizedWord:(NSString *)normWord;
 
 - (BOOL)clearCache;
 - (NSInteger)cachedEntryCount;

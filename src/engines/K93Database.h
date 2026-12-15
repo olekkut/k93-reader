@@ -52,6 +52,8 @@ FOUNDATION_EXPORT NSString *const K93DefaultDatabasePath;
 - (NSArray<NSString *> *)allSeriesNames;
 - (NSArray<NSString *> *)allFolderRelPaths;
 - (BOOL)resetProgressForBookId:(int64_t)bookId;
+- (BOOL)resetProgressForBookId:(int64_t)bookId alsoResetStats:(BOOL)resetStats;
+- (BOOL)resetProgressForBook:(int64_t)bookId alsoResetStats:(BOOL)resetStats;
 - (BOOL)deleteBookWithId:(int64_t)bookId;
 - (BOOL)deleteBookAtPath:(NSString *)filePath;
 
@@ -123,6 +125,7 @@ FOUNDATION_EXPORT NSString *const K93DefaultDatabasePath;
 - (BOOL)renameCollectionId:(int64_t)collectionId toName:(NSString *)name;
 - (BOOL)deleteCollectionWithId:(int64_t)collectionId;
 - (NSArray<K93Collection *> *)allCollections;
+- (NSArray<NSString *> *)allCollectionNames;
 - (BOOL)addBookId:(int64_t)bookId toCollectionId:(int64_t)collectionId;
 - (BOOL)removeBookId:(int64_t)bookId fromCollectionId:(int64_t)collectionId;
 - (NSArray<K93Book *> *)booksInCollectionId:(int64_t)collectionId;
@@ -175,7 +178,9 @@ FOUNDATION_EXPORT NSString *const K93DefaultDatabasePath;
                          paragraphSpacing:(CGFloat)paragraphSpacing
                           firstLineIndent:(CGFloat)firstLineIndent;
 - (BOOL)updatePairedAudioBookId:(int64_t)audioBookId forBookId:(int64_t)bookId;
+- (BOOL)setPairedAudioBookId:(int64_t)audioBookId forBookId:(int64_t)bookId;
 - (int64_t)pairedAudioBookIdForBookId:(int64_t)bookId;
+- (K93Book *)bookPairedWithAudioBookId:(int64_t)audioBookId;
 
 #pragma mark - Custom OPDS Feeds (Schema v6)
 - (NSArray<K93CustomOPDSFeed *> *)allCustomOPDSFeeds;
@@ -195,8 +200,14 @@ FOUNDATION_EXPORT NSString *const K93DefaultDatabasePath;
                      seriesName:(NSString *)seriesName
                   readingStatus:(NSNumber *)readingStatus
                  collectionName:(NSString *)collectionName;
+- (NSInteger)batchUpdateBookIds:(NSArray<NSNumber *> *)bookIds
+                     seriesName:(NSString *)seriesName
+                  readingStatus:(NSNumber *)readingStatus
+                 collectionName:(NSString *)collectionName
+        resetProgressWhenUnread:(BOOL)resetProgressWhenUnread
+                 alsoResetStats:(BOOL)alsoResetStats;
 
-#pragma mark - Reading Telemetry & 90-Day Stats (Schema v6)
+#pragma mark - Reading Telemetry & 90-Day Stats (Schema v6 / v0.8.0)
 - (BOOL)insertPageStatEntries:(const K93PageStatEntry *)entries count:(NSUInteger)count;
 - (BOOL)insertPageStatForBookId:(int64_t)bookId
                            page:(NSInteger)page
@@ -205,7 +216,11 @@ FOUNDATION_EXPORT NSString *const K93DefaultDatabasePath;
                      totalPages:(NSInteger)totalPages;
 - (K93ReadingStatsSummary *)readingStatsSummaryAsOf:(int64_t)referenceTimestamp;
 - (K93ReadingStatsSummary *)readingStatsSummary;
+- (NSArray<K93DailyReadingBucket *> *)dailyReadingStatEntriesWithLimit:(NSInteger)limit;
 - (NSInteger)pageStatRowCount;
 - (BOOL)clearPageStats;
+- (BOOL)resetAllReadingStats;
+- (BOOL)resetReadingStatsForBookId:(int64_t)bookId;
+- (BOOL)deleteReadingStatsForISODate:(NSString *)isoDate;
 
 @end

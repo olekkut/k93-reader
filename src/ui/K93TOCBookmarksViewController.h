@@ -17,6 +17,8 @@ typedef NSArray<K93SearchResult *> * _Nonnull (^K93SearchHandlerBlock)(NSString 
 @property (nonatomic, copy, nullable) void (^onDeleteAudioNote)(K93AudioNote *audioNote);
 @property (nonatomic, copy, nullable) K93SearchHandlerBlock searchHandler;
 @property (nonatomic, copy, nullable) void (^onSelectSearchResult)(K93SearchResult *result);
+@property (nonatomic, copy, nullable) void (^onSelectSearchResultWithQuery)(K93SearchResult *result, NSString *query);
+@property (nonatomic, copy, readonly) NSString *activeSearchQuery;
 
 /* v0.3.0 / v0.5.0 optional styling, audio notes & initial state */
 @property (nonatomic, strong, nullable) K93Theme *theme;

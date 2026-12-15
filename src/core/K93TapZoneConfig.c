@@ -108,3 +108,31 @@ const char *k93_tap_action_name(K93TapAction action) {
         default:                    return "None";
     }
 }
+
+K93RightEdgeGesture k93_right_edge_gesture_normalize(int raw_mode) {
+    if (raw_mode >= (int)K93RightEdgeGestureOff && raw_mode < (int)K93RightEdgeGestureCount) {
+        return (K93RightEdgeGesture)raw_mode;
+    }
+    return K93RightEdgeGestureOff;
+}
+
+const char *k93_right_edge_gesture_name(K93RightEdgeGesture mode) {
+    switch (k93_right_edge_gesture_normalize((int)mode)) {
+        case K93RightEdgeGestureFontSize:  return "Font Size";
+        case K93RightEdgeGesturePageScrub: return "Page Scrub";
+        case K93RightEdgeGestureOff:
+        default:                           return "Off";
+    }
+}
+
+const char *k93_right_edge_gesture_description(K93RightEdgeGesture mode) {
+    switch (k93_right_edge_gesture_normalize((int)mode)) {
+        case K93RightEdgeGestureFontSize:
+            return "Drag vertically on right edge to adjust text size";
+        case K93RightEdgeGesturePageScrub:
+            return "Drag vertically on right edge to scrub pages";
+        case K93RightEdgeGestureOff:
+        default:
+            return "Right screen edge vertical drag disabled";
+    }
+}

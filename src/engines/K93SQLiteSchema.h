@@ -189,6 +189,29 @@ int k93_db_query_reading_stats(sqlite3 *db,
                                char *err_buf,
                                size_t err_cap);
 
+/*
+ * Selective reading telemetry deletion & daily history helpers (v0.8.0).
+ * iso_date must be strict "YYYY-MM-DD" (UTC).
+ * Returns SQLITE_OK (0) on success, SQLITE_MISUSE on invalid arguments/format,
+ * or non-zero SQLite error code on failure.
+ */
+int k93_db_reset_all_reading_stats(sqlite3 *db, char *err_buf, size_t err_cap);
+int k93_db_reset_reading_stats_for_book(sqlite3 *db,
+                                        int64_t book_id,
+                                        char *err_buf,
+                                        size_t err_cap);
+int k93_db_delete_reading_stats_for_iso_date(sqlite3 *db,
+                                             const char *iso_date,
+                                             int *out_deleted_rows,
+                                             char *err_buf,
+                                             size_t err_cap);
+int k93_db_query_daily_reading_stats(sqlite3 *db,
+                                     size_t limit,
+                                     K93DailyStatBucket *out_buckets,
+                                     size_t *out_count,
+                                     char *err_buf,
+                                     size_t err_cap);
+
 #ifdef __cplusplus
 }
 #endif

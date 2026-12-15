@@ -46,9 +46,11 @@ int sqlite3_prepare_v2(sqlite3 *db, const char *zSql, int nByte,
 int sqlite3_reset(sqlite3_stmt *pStmt);
 int sqlite3_bind_int(sqlite3_stmt *pStmt, int idx, int val);
 int sqlite3_bind_int64(sqlite3_stmt *pStmt, int idx, sqlite3_int64 val);
+int sqlite3_bind_double(sqlite3_stmt *pStmt, int idx, double val);
 int sqlite3_bind_text(sqlite3_stmt *pStmt, int idx, const char *val, int nBytes,
                       sqlite3_destructor_type destructor);
 int sqlite3_step(sqlite3_stmt *pStmt);
+int sqlite3_changes(sqlite3 *db);
 int sqlite3_column_int(sqlite3_stmt *pStmt, int iCol);
 sqlite3_int64 sqlite3_column_int64(sqlite3_stmt *pStmt, int iCol);
 double sqlite3_column_double(sqlite3_stmt *pStmt, int iCol);

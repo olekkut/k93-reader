@@ -1,5 +1,6 @@
 #import "K93DjVuReaderViewController.h"
 #import "K93DjVuDocument.h"
+#import "K93PDFCropMath.h"
 #import "K93TiledDjVuView.h"
 #import "K93ArticleFlow.h"
 #import "K93ScanEnhancer.h"
@@ -67,6 +68,8 @@ static CGFloat k93_djvuReaderOnePx(void) {
 @property (nonatomic, assign) CGSize renderedViewportSize;
 @property (nonatomic, assign) CGSize renderedTargetFrameSize;
 @property (nonatomic, assign) K93PDFCropMode renderedCropMode;
+@property (nonatomic, assign) CGRect renderedOddNormCrop;
+@property (nonatomic, assign) CGRect renderedEvenNormCrop;
 @property (nonatomic, assign) K93ScanEnhanceConfig renderedEnhanceConfig;
 @property (nonatomic, assign) K93ArticleFlowMode renderedArticleFlow;
 @end
@@ -407,18 +410,24 @@ static CGFloat k93_djvuReaderOnePx(void) {
     if (viewport.width < 10.0 || viewport.height < 10.0) return;
 
     K93ScanEnhanceConfig enhanceCfg = K93ScanEnhanceConfigFromSettings(self.settings);
+    CGRect activeOddNorm = self.settings.oddCropRect;
+    CGRect activeEvenNorm = self.settings.evenCropRect;
 
     /* Promote previous page's already-rendered 1x underlay as neighbor when stepping +/-1 page. */
     if (self.renderedPage >= 0 && labs(self.currentPage - self.renderedPage) == 1 &&
         self.underlayImageView.image != nil && !CGRectIsEmpty(self.renderedBaseCropRect) &&
         CGSizeEqualToSize(self.renderedViewportSize, viewport) &&
         self.renderedCropMode == self.settings.pdfCropMode &&
+        CGRectEqualToRect(self.renderedOddNormCrop, activeOddNorm) &&
+        CGRectEqualToRect(self.renderedEvenNormCrop, activeEvenNorm) &&
         K93ScanEnhanceConfigEqual(self.renderedEnhanceConfig, enhanceCfg)) {
         [self.djvuDoc seedPreheatUnderlay:self.underlayImageView.image
                                  cropRect:self.renderedBaseCropRect
                                   forPage:self.renderedPage
                              viewportSize:viewport
                                  cropMode:self.settings.pdfCropMode
+                              oddNormCrop:activeOddNorm
+                             evenNormCrop:activeEvenNorm
                             enhanceConfig:enhanceCfg];
     }
 
@@ -427,6 +436,8 @@ static CGFloat k93_djvuReaderOnePx(void) {
     UIImage *underlay = [self.djvuDoc preheatedUnderlayForPage:self.currentPage
                                                   viewportSize:viewport
                                                       cropMode:self.settings.pdfCropMode
+                                                   oddNormCrop:activeOddNorm
+                                                  evenNormCrop:activeEvenNorm
                                                  enhanceConfig:enhanceCfg
                                                    outCropRect:&baseCrop];
 
@@ -434,8 +445,8 @@ static CGFloat k93_djvuReaderOnePx(void) {
     if (CGRectIsEmpty(baseCrop)) {
         baseCrop = [self.djvuDoc cropRectForPage:self.currentPage
                                             mode:self.settings.pdfCropMode
-                                     oddNormCrop:self.settings.oddCropRect
-                                    evenNormCrop:self.settings.evenCropRect];
+                                     oddNormCrop:activeOddNorm
+                                    evenNormCrop:activeEvenNorm];
         if (CGRectIsEmpty(baseCrop)) {
             baseCrop = fullPageRect;
         }
@@ -501,6 +512,8 @@ static CGFloat k93_djvuReaderOnePx(void) {
     self.renderedViewportSize = viewport;
     self.renderedTargetFrameSize = targetFrameSize;
     self.renderedCropMode = self.settings.pdfCropMode;
+    self.renderedOddNormCrop = activeOddNorm;
+    self.renderedEvenNormCrop = activeEvenNorm;
     self.renderedEnhanceConfig = enhanceCfg;
     self.renderedArticleFlow = self.settings.articleFlow;
 
@@ -721,27 +734,33 @@ static CGFloat k93_djvuReaderOnePx(void) {
     overlay.onApplyCrop = ^(CGRect normCrop, K93CropApplyTarget target) {
         __strong typeof(weakSelf) s = weakSelf;
         if (!s) return;
-        if (target == K93CropApplyTargetBoth) {
-            s.settings.pdfCropMode = K93PDFCropModeManual;
-            s.settings.cropMode = K93PDFCropModeManual;
-            s.settings.oddCropRect = normCrop;
-            s.settings.evenCropRect = normCrop;
-        } else if (target == K93CropApplyTargetOdd) {
-            s.settings.pdfCropMode = K93PDFCropModeManualOddEven;
-            s.settings.cropMode = K93PDFCropModeManualOddEven;
-            s.settings.oddCropRect = normCrop;
-        } else {
-            s.settings.pdfCropMode = K93PDFCropModeManualOddEven;
-            s.settings.cropMode = K93PDFCropModeManualOddEven;
-            s.settings.evenCropRect = normCrop;
-        }
+        int modeVal = (int)s.settings.pdfCropMode;
+        CGRect curOdd = s.settings.oddCropRect;
+        CGRect curEven = s.settings.evenCropRect;
+        K93NormRect oddN = { (double)curOdd.origin.x, (double)curOdd.origin.y,
+                             (double)curOdd.size.width, (double)curOdd.size.height };
+        K93NormRect evenN = { (double)curEven.origin.x, (double)curEven.origin.y,
+                              (double)curEven.size.width, (double)curEven.size.height };
+        K93NormRect pickedN = { (double)normCrop.origin.x, (double)normCrop.origin.y,
+                                (double)normCrop.size.width, (double)normCrop.size.height };
+        k93_crop_apply_target((int)target, pickedN, &modeVal, &oddN, &evenN);
+        s.settings.pdfCropMode = (K93PDFCropMode)modeVal;
+        s.settings.cropMode = modeVal;
+        s.settings.oddCropRect = k93_crop_norm_rect_is_valid(oddN)
+            ? CGRectMake((CGFloat)oddN.x, (CGFloat)oddN.y, (CGFloat)oddN.w, (CGFloat)oddN.h)
+            : CGRectZero;
+        s.settings.evenCropRect = k93_crop_norm_rect_is_valid(evenN)
+            ? CGRectMake((CGFloat)evenN.x, (CGFloat)evenN.y, (CGFloat)evenN.w, (CGFloat)evenN.h)
+            : CGRectZero;
         [[K93Database sharedDatabase] updatePDFCropMode:s.settings.cropMode
                                                 oddCrop:s.settings.oddCrop
                                                evenCrop:s.settings.evenCrop
                                               forBookId:s.book.bookId];
         [[K93Database sharedDatabase] saveSettings:s.settings];
         [s dismissManualCropOverlay];
-        [s.djvuDoc cancelPendingPreheat];
+        [s.djvuDoc invalidatePreheatCache];
+        s.underlayImageView.image = nil;
+        s.renderedBaseCropRect = CGRectZero;
         s.articleFlowStep = 0;
         [s renderCurrentPageResetZoom:YES];
     };
@@ -758,7 +777,9 @@ static CGFloat k93_djvuReaderOnePx(void) {
                                               forBookId:s.book.bookId];
         [[K93Database sharedDatabase] saveSettings:s.settings];
         [s dismissManualCropOverlay];
-        [s.djvuDoc cancelPendingPreheat];
+        [s.djvuDoc invalidatePreheatCache];
+        s.underlayImageView.image = nil;
+        s.renderedBaseCropRect = CGRectZero;
         s.articleFlowStep = 0;
         [s renderCurrentPageResetZoom:YES];
     };
@@ -1060,6 +1081,8 @@ static CGFloat k93_djvuReaderOnePx(void) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) return;
         BOOL cropOrLayoutChanged = (strongSelf.settings.pdfCropMode != updated.pdfCropMode ||
+                                    ![(strongSelf.settings.oddCrop ?: @"") isEqualToString:(updated.oddCrop ?: @"")] ||
+                                    ![(strongSelf.settings.evenCrop ?: @"") isEqualToString:(updated.evenCrop ?: @"")] ||
                                     strongSelf.settings.articleFlow != updated.articleFlow ||
                                     strongSelf.settings.readingDirection != updated.readingDirection ||
                                     strongSelf.settings.showFooter != updated.showFooter);
@@ -1073,7 +1096,7 @@ static CGFloat k93_djvuReaderOnePx(void) {
             [K93Theme setSavedGlobalThemeMode:updated.themeMode];
         }
         if (cropOrLayoutChanged || themeChanged || scanChanged) {
-            [strongSelf.djvuDoc cancelPendingPreheat];
+            [strongSelf.djvuDoc invalidatePreheatCache];
         }
         if (cropOrLayoutChanged) {
             strongSelf.articleFlowStep = 0;

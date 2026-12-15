@@ -16,7 +16,8 @@ typedef NS_ENUM(NSInteger, K93AudioSleepTimerMode) {
     K93AudioSleepTimer30Min        = 3,
     K93AudioSleepTimer45Min        = 4,
     K93AudioSleepTimer60Min        = 5,
-    K93AudioSleepTimerEndOfChapter = 6
+    K93AudioSleepTimerEndOfChapter = 6,
+    K93AudioSleepTimerCustom       = 7
 };
 
 /*
@@ -41,6 +42,8 @@ typedef NS_ENUM(NSInteger, K93AudioSleepTimerMode) {
 @property (nonatomic, assign, readonly) double durationSeconds;
 @property (nonatomic, assign, readonly) NSInteger currentChapterIndex;
 @property (nonatomic, assign, readonly) K93AudioSleepTimerMode sleepTimerMode;
+@property (nonatomic, assign, readonly) NSInteger customSleepMinutes;
+@property (nonatomic, assign, readonly) double sleepTargetEndSeconds;
 @property (nonatomic, strong, readonly, nullable) NSDate *sleepFireDate;
 @property (nonatomic, assign, readonly) BOOL isSleepFading;
 @property (nonatomic, assign, readonly) NSTimeInterval lastPauseTimestamp;
@@ -52,6 +55,9 @@ typedef NS_ENUM(NSInteger, K93AudioSleepTimerMode) {
 /* Pure math helpers (also verifiable in --self-test) */
 + (double)smartPauseRewindSecondsForPauseDuration:(NSTimeInterval)pauseDuration;
 + (float)quadraticFadeVolumeForProgress:(double)progress;
++ (double)chapterEndSecondsForChapters:(nullable NSArray *)chapters
+                                atTime:(double)currentSeconds
+                         trackDuration:(double)trackDuration;
 
 - (BOOL)loadBook:(K93Book *)book;
 - (void)play;
@@ -64,7 +70,9 @@ typedef NS_ENUM(NSInteger, K93AudioSleepTimerMode) {
 - (void)nextChapter;
 - (void)setPlaybackRate:(float)rate persist:(BOOL)shouldPersist;
 - (void)setSleepMode:(K93AudioSleepTimerMode)mode;
+- (void)setCustomSleepMinutes:(NSInteger)minutes;
 - (void)startSleepFadeOutNow;
+- (void)startSleepFadeOutWithDuration:(NSTimeInterval)durationSeconds;
 - (void)cancelSleepFadeOut;
 
 - (nullable K93AudioNote *)addAudioNoteWithText:(NSString *)noteText;
@@ -72,6 +80,7 @@ typedef NS_ENUM(NSInteger, K93AudioSleepTimerMode) {
                                     chapterIndex:(NSInteger)chapterIndex
                                     chapterTitle:(nullable NSString *)chapterTitle
                                             text:(NSString *)noteText;
+- (double)currentChapterEndSeconds;
 - (double)currentChapterRemainingSeconds;
 - (NSString *)currentChapterTitle;
 

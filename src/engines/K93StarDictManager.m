@@ -1,5 +1,8 @@
 #import "K93StarDictManager.h"
 #import "K93StarDictCore.h"
+#import "../net/K93HTTPClient.h"
+#include "miniz.h"
+#include <stdlib.h>
 
 NSString * const K93StarDictErrorDomain = @"org.olekkut.k93reader.stardict";
 NSString * const K93StarDictDidChangeNotification = @"K93StarDictDidChangeNotification";
@@ -318,7 +321,36 @@ static NSString * const K93DefaultStarDictDir = @"/var/mobile/Documents/K93Reade
 
 #pragma mark - Lookup
 
+static BOOL k93_stardict_basenameMatchesLanguage(NSString *basename, NSString *lang) {
+    if (lang.length == 0 || [lang isEqualToString:@"auto"]) return YES;
+    NSString *lower = basename.lowercaseString ?: @"";
+    NSString *l = lang.lowercaseString;
+    if (lower.length == 0) return YES;
+
+    /* Detect explicit 2-letter language pair tags like "en-pl", "wikdict-en-ru", "ru_en" */
+    NSArray<NSString *> *knownLangs = @[@"en", @"pl", @"ru", @"de", @"fr", @"es", @"it", @"pt", @"uk", @"cs", @"ja", @"zh"];
+    NSCharacterSet *sepSet = [NSCharacterSet characterSetWithCharactersInString:@"-_ ."];
+    NSArray<NSString *> *tokens = [lower componentsSeparatedByCharactersInSet:sepSet];
+    BOOL hasAnyLangToken = NO;
+    BOOL matchedRequested = NO;
+    for (NSString *tok in tokens) {
+        if (tok.length == 2 && [knownLangs containsObject:tok]) {
+            hasAnyLangToken = YES;
+            if ([tok isEqualToString:l]) {
+                matchedRequested = YES;
+            }
+        }
+    }
+    /* Untagged custom dictionaries match any language; explicitly tagged pairs must include requested lang */
+    return (!hasAnyLangToken || matchedRequested);
+}
+
 - (nullable K93StarDictLookupResult *)lookupWord:(NSString *)word {
+    return [self lookupWord:word preferredLanguage:nil];
+}
+
+- (nullable K93StarDictLookupResult *)lookupWord:(NSString *)word
+                               preferredLanguage:(nullable NSString *)preferredLanguage {
     NSString *trimmed = [word stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (trimmed.length == 0) return nil;
 
@@ -332,11 +364,19 @@ static NSString * const K93DefaultStarDictDir = @"/var/mobile/Documents/K93Reade
     const char *cWord = trimmed.UTF8String;
     if (!cWord || !cWord[0]) return nil;
 
+    NSString *normLang = [preferredLanguage stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].lowercaseString;
+    if (normLang.length == 0 || [normLang isEqualToString:@"auto"]) {
+        normLang = nil;
+    }
+
     K93StarDictLookupResult *found = nil;
 
     [self.lock lock];
     for (K93StarDictSlot *slot in self.slots) {
         if (!slot.info.ready) continue;
+        if (normLang != nil && !k93_stardict_basenameMatchesLanguage(slot.info.basename ?: @"", normLang)) {
+            continue;
+        }
 
         /* Lazily load Stride-64 table on first lookup */
         if (!slot.handle) {
@@ -451,6 +491,241 @@ static NSString * const K93DefaultStarDictDir = @"/var/mobile/Documents/K93Reade
         slot.info.residentBytes = 0;
     }
     [self.lock unlock];
+}
+
+#pragma mark - Curated Open-Source WikDict StarDict Downloader
+
++ (NSArray<NSDictionary<NSString *, id> *> *)wikDictCatalog {
+    static NSArray<NSDictionary<NSString *, id> *> *catalog = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSArray<NSArray<NSString *> *> *pairs = @[
+            @[@"en-pl", @"English to Polish"],
+            @[@"pl-en", @"Polish to English"],
+            @[@"en-ru", @"English to Russian"],
+            @[@"ru-en", @"Russian to English"],
+            @[@"en-de", @"English to German"],
+            @[@"de-en", @"German to English"],
+            @[@"en-fr", @"English to French"],
+            @[@"en-es", @"English to Spanish"]
+        ];
+        NSMutableArray<NSDictionary<NSString *, id> *> *list = [NSMutableArray arrayWithCapacity:pairs.count];
+        for (NSArray<NSString *> *item in pairs) {
+            NSString *p = item[0];
+            NSString *title = item[1];
+            NSString *url = [NSString stringWithFormat:@"https://download.wikdict.com/dictionaries/stardict/wikdict-%@.zip", p];
+            [list addObject:@{
+                @"pair": p,
+                @"title": title,
+                @"url": url
+            }];
+        }
+        catalog = [list copy];
+    });
+    return catalog;
+}
+
++ (nullable NSString *)wikDictURLStringForPair:(NSString *)pair {
+    NSString *clean = [pair stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].lowercaseString;
+    if (clean.length == 0) return nil;
+    for (NSDictionary<NSString *, id> *entry in [self wikDictCatalog]) {
+        if ([entry[@"pair"] isEqualToString:clean]) {
+            return entry[@"url"];
+        }
+    }
+    return nil;
+}
+
+- (BOOL)isWikDictPairInstalled:(NSString *)pair inList:(NSArray<K93StarDictInfo *> *)installed {
+    NSString *clean = pair.lowercaseString;
+    NSString *prefixed = [@"wikdict-" stringByAppendingString:clean];
+    for (K93StarDictInfo *info in installed) {
+        if (!info.ready) continue;
+        NSString *bn = info.basename.lowercaseString ?: @"";
+        if ([bn isEqualToString:clean] ||
+            [bn isEqualToString:prefixed] ||
+            [bn hasSuffix:[@"-" stringByAppendingString:clean]] ||
+            [bn hasPrefix:[clean stringByAppendingString:@"-"]]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+- (NSArray<NSDictionary<NSString *, id> *> *)wikDictCatalogWithStatus {
+    NSArray<K93StarDictInfo *> *installed = [self dictionaries];
+    NSArray<NSDictionary<NSString *, id> *> *base = [K93StarDictManager wikDictCatalog];
+    NSMutableArray<NSDictionary<NSString *, id> *> *out = [NSMutableArray arrayWithCapacity:base.count];
+    for (NSDictionary<NSString *, id> *entry in base) {
+        NSString *pair = entry[@"pair"];
+        BOOL isInst = [self isWikDictPairInstalled:pair inList:installed];
+        [out addObject:@{
+            @"pair": pair,
+            @"title": entry[@"title"] ?: pair,
+            @"url": entry[@"url"] ?: @"",
+            @"installed": @(isInst)
+        }];
+    }
+    return out;
+}
+
+- (void)downloadWikDictPair:(NSString *)pair
+                 completion:(void (^)(BOOL success, NSString * _Nullable installedBasename, NSError * _Nullable error))completion {
+    [self downloadWikDictPair:pair progress:nil completion:completion];
+}
+
+- (void)downloadWikDictPair:(NSString *)pair
+                   progress:(nullable void (^)(int64_t bytesReceived, int64_t expectedBytes))progress
+                 completion:(void (^)(BOOL success, NSString * _Nullable installedBasename, NSError * _Nullable error))completion {
+    NSString *cleanPair = [pair stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].lowercaseString;
+    NSString *urlString = [K93StarDictManager wikDictURLStringForPair:cleanPair];
+    if (urlString.length == 0) {
+        NSError *err = [NSError errorWithDomain:K93StarDictErrorDomain
+                                           code:400
+                                       userInfo:@{NSLocalizedDescriptionKey: @"Unsupported WikDict language pair."}];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (completion) completion(NO, nil, err);
+        });
+        return;
+    }
+
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSError *dirErr = nil;
+    if (![fm createDirectoryAtPath:self.dictionariesDirectory
+       withIntermediateDirectories:YES
+                        attributes:nil
+                             error:&dirErr]) {
+        NSError *outErr = dirErr ?: [NSError errorWithDomain:K93StarDictErrorDomain
+                                                        code:500
+                                                    userInfo:@{NSLocalizedDescriptionKey: @"Unable to create dictionaries directory."}];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (completion) completion(NO, nil, outErr);
+        });
+        return;
+    }
+
+    NSString *tmpName = [NSString stringWithFormat:@"k93-wikdict-%@-%u.zip", cleanPair, (unsigned int)arc4random()];
+    NSString *tmpZipPath = [NSTemporaryDirectory() stringByAppendingPathComponent:tmpName];
+    [fm removeItemAtPath:tmpZipPath error:nil];
+
+    NSDictionary<NSString *, NSString *> *headers = @{
+        @"User-Agent": @"K93Reader/0.8.0 (iOS; StarDict)",
+        @"Accept": @"application/zip, application/octet-stream, */*"
+    };
+
+    __weak typeof(self) weakSelf = self;
+    [[K93HTTPClient sharedClient] downloadURLString:urlString
+                                         toFilePath:tmpZipPath
+                                            headers:headers
+                                           progress:progress
+                                         completion:^(BOOL success, NSInteger statusCode, NSError * _Nullable error) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) {
+            [[NSFileManager defaultManager] removeItemAtPath:tmpZipPath error:nil];
+            return;
+        }
+        if (!success || error != nil || statusCode < 200 || statusCode >= 300) {
+            [[NSFileManager defaultManager] removeItemAtPath:tmpZipPath error:nil];
+            NSError *dlErr = error ?: [NSError errorWithDomain:K93StarDictErrorDomain
+                                                          code:(statusCode > 0 ? statusCode : -10)
+                                                      userInfo:@{NSLocalizedDescriptionKey:
+                                                                     [NSString stringWithFormat:@"Download failed (HTTP %ld).", (long)statusCode]}];
+            if (completion) completion(NO, nil, dlErr);
+            return;
+        }
+
+        /* Extract allowed StarDict bundle files via miniz & build Stride-64 sidecars on background serial queue */
+        dispatch_async(strongSelf.indexQueue, ^{
+            NSFileManager *bgFM = [NSFileManager defaultManager];
+            NSString *dictDir = strongSelf.dictionariesDirectory;
+            NSError *extractErr = nil;
+            NSString *installedBase = nil;
+            NSUInteger extractedFiles = 0;
+
+            mz_zip_archive zip;
+            memset(&zip, 0, sizeof(zip));
+            if (!mz_zip_reader_init_file(&zip, tmpZipPath.fileSystemRepresentation, 0)) {
+                [bgFM removeItemAtPath:tmpZipPath error:nil];
+                extractErr = [NSError errorWithDomain:K93StarDictErrorDomain
+                                                 code:-20
+                                             userInfo:@{NSLocalizedDescriptionKey: @"Downloaded WikDict archive is invalid or corrupt."}];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (completion) completion(NO, nil, extractErr);
+                });
+                return;
+            }
+
+            const uint64_t kMaxEntryBytes = 150ULL * 1024ULL * 1024ULL;
+            mz_uint numFiles = mz_zip_reader_get_num_files(&zip);
+            for (mz_uint i = 0; i < numFiles; i++) {
+                if (mz_zip_reader_is_file_a_directory(&zip, i)) {
+                    continue;
+                }
+                mz_zip_archive_file_stat st;
+                memset(&st, 0, sizeof(st));
+                if (!mz_zip_reader_file_stat(&zip, i, &st)) {
+                    continue;
+                }
+                if (st.m_uncomp_size == 0 || st.m_uncomp_size > kMaxEntryBytes) {
+                    continue;
+                }
+                NSString *rawPath = [NSString stringWithUTF8String:st.m_filename];
+                if (rawPath.length == 0) continue;
+                /* Normalize Windows/POSIX separators and take only the safe leaf filename */
+                NSString *normPath = [rawPath stringByReplacingOccurrencesOfString:@"\\" withString:@"/"];
+                if ([normPath rangeOfString:@".."].location != NSNotFound) continue;
+                NSString *leaf = normPath.lastPathComponent;
+                if (![K93StarDictManager isAllowedDictionaryFilename:leaf]) {
+                    continue;
+                }
+
+                NSString *destPath = [dictDir stringByAppendingPathComponent:leaf];
+                [bgFM removeItemAtPath:destPath error:nil];
+                if (mz_zip_reader_extract_to_file(&zip, i, destPath.fileSystemRepresentation, 0)) {
+                    extractedFiles++;
+                    if ([leaf.lowercaseString hasSuffix:@".ifo"] && leaf.length > 4) {
+                        installedBase = [leaf substringToIndex:(leaf.length - 4)];
+                    }
+                }
+            }
+
+            mz_zip_reader_end(&zip);
+            [bgFM removeItemAtPath:tmpZipPath error:nil];
+
+            if (installedBase.length == 0 || extractedFiles < 2) {
+                extractErr = [NSError errorWithDomain:K93StarDictErrorDomain
+                                                 code:-21
+                                             userInfo:@{NSLocalizedDescriptionKey: @"Archive did not contain a complete StarDict bundle (.ifo/.idx/.dict)."}];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (completion) completion(NO, nil, extractErr);
+                });
+                return;
+            }
+
+            /* Remove any stale Stride-64 sidecars before rebuilding fresh index */
+            [bgFM removeItemAtPath:[dictDir stringByAppendingPathComponent:[installedBase stringByAppendingString:@".k93idx"]] error:nil];
+            [bgFM removeItemAtPath:[dictDir stringByAppendingPathComponent:[installedBase stringByAppendingString:@".k93syn"]] error:nil];
+
+            NSArray<K93StarDictInfo *> *reloaded = [strongSelf reloadDictionariesSync];
+            BOOL isReady = NO;
+            for (K93StarDictInfo *info in reloaded) {
+                if ([info.basename isEqualToString:installedBase] && info.ready) {
+                    isReady = YES;
+                    break;
+                }
+            }
+
+            if (!isReady) {
+                extractErr = [NSError errorWithDomain:K93StarDictErrorDomain
+                                                 code:-22
+                                             userInfo:@{NSLocalizedDescriptionKey: @"Extracted dictionary failed Stride-64 indexing."}];
+            }
+
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (completion) completion(isReady, isReady ? installedBase : nil, extractErr);
+            });
+        });
+    }];
 }
 
 @end

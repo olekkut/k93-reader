@@ -20,6 +20,7 @@
 #import "K93OPDSViewController.h"
 #import "K93KoSyncClient.h"
 #import "K93HTTPClient.h"
+#import "K93ModalDismissHelper.h"
 
 #import <math.h>
 
@@ -250,53 +251,6 @@ static UIImage *k93_gridOrListIcon(BOOL showGridIcon) {
     return [img imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
 }
 
-static UIImage *k93_infoCircleIcon(void) {
-    CGSize sz = CGSizeMake(20.0, 20.0);
-    UIGraphicsBeginImageContextWithOptions(sz, NO, 0.0);
-    [[UIColor blackColor] setStroke];
-    [[UIColor blackColor] setFill];
-    UIBezierPath *circle = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(1.5, 1.5, 17.0, 17.0)];
-    circle.lineWidth = 1.5;
-    [circle stroke];
-    [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(9.0, 5.2, 2.0, 2.0)] fill];
-    [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(9.1, 8.8, 1.8, 6.2) cornerRadius:0.9] fill];
-    UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
-    UIGraphicsEndImageContext();
-    return [img imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
-}
-
-static UIImage *k93_themeModeIcon(BOOL isDark) {
-    CGSize sz = CGSizeMake(20.0, 20.0);
-    UIGraphicsBeginImageContextWithOptions(sz, NO, 0.0);
-    [[UIColor blackColor] setStroke];
-    [[UIColor blackColor] setFill];
-    if (isDark) {
-        UIBezierPath *sun = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(6.0, 6.0, 8.0, 8.0)];
-        sun.lineWidth = 1.5;
-        [sun stroke];
-        for (NSInteger i = 0; i < 8; i++) {
-            CGFloat angle = (CGFloat)i * (CGFloat)M_PI / 4.0f;
-            CGFloat cx = 10.0, cy = 10.0;
-            UIBezierPath *ray = [UIBezierPath bezierPath];
-            [ray moveToPoint:CGPointMake(cx + cosf((float)angle) * 6.2f, cy + sinf((float)angle) * 6.2f)];
-            [ray addLineToPoint:CGPointMake(cx + cosf((float)angle) * 8.6f, cy + sinf((float)angle) * 8.6f)];
-            ray.lineWidth = 1.4;
-            ray.lineCapStyle = kCGLineCapRound;
-            [ray stroke];
-        }
-    } else {
-        UIBezierPath *moon = [UIBezierPath bezierPath];
-        [moon addArcWithCenter:CGPointMake(10.5, 10.0) radius:7.2 startAngle:0.75 endAngle:(CGFloat)(M_PI * 2.0 - 1.15) clockwise:YES];
-        [moon addArcWithCenter:CGPointMake(13.8, 8.6) radius:5.8 startAngle:(CGFloat)(M_PI * 1.48) endAngle:(CGFloat)(M_PI * 0.62) clockwise:NO];
-        [moon closePath];
-        moon.lineWidth = 1.4;
-        [moon stroke];
-    }
-    UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
-    UIGraphicsEndImageContext();
-    return [img imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
-}
-
 static UIImage *k93_miniPlayPauseIcon(BOOL isPlaying) {
     CGSize sz = CGSizeMake(20.0, 20.0);
     UIGraphicsBeginImageContextWithOptions(sz, NO, 0.0);
@@ -315,6 +269,39 @@ static UIImage *k93_miniPlayPauseIcon(BOOL isPlaying) {
     UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
     UIGraphicsEndImageContext();
     return [img imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+}
+
+static UIImage *k93_selectionBadgeImage(BOOL selected, UIColor *accent, UIColor *canvas, UIColor *hairline) {
+    CGSize sz = CGSizeMake(24.0, 24.0);
+    UIGraphicsBeginImageContextWithOptions(sz, NO, 0.0);
+    CGRect circleRect = CGRectMake(2.0, 2.0, 20.0, 20.0);
+    UIBezierPath *circle = [UIBezierPath bezierPathWithOvalInRect:circleRect];
+    if (selected) {
+        [accent setFill];
+        [circle fill];
+        [[UIColor whiteColor] setStroke];
+        circle.lineWidth = 1.5;
+        [circle stroke];
+
+        UIBezierPath *check = [UIBezierPath bezierPath];
+        check.lineWidth = 2.1;
+        check.lineCapStyle = kCGLineCapRound;
+        check.lineJoinStyle = kCGLineJoinRound;
+        [check moveToPoint:CGPointMake(7.2, 12.2)];
+        [check addLineToPoint:CGPointMake(10.5, 15.5)];
+        [check addLineToPoint:CGPointMake(16.8, 8.8)];
+        [[UIColor whiteColor] setStroke];
+        [check stroke];
+    } else {
+        [[canvas colorWithAlphaComponent:0.90] setFill];
+        [circle fill];
+        [hairline setStroke];
+        circle.lineWidth = 1.6;
+        [circle stroke];
+    }
+    UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return img;
 }
 
 static UIImage *k93_miniCloseIcon(void) {
@@ -830,6 +817,7 @@ static const CGFloat kK93ContinueStripHeight = 92.0;
 @property (nonatomic, strong) UIView *stackEdgeMid;
 @property (nonatomic, strong) UIView *coverFrameView;
 @property (nonatomic, strong) UIImageView *coverView;
+@property (nonatomic, strong) UIImageView *selectionBadgeView;
 @property (nonatomic, strong) UILabel *formatPill;
 @property (nonatomic, strong) UILabel *titleLabel;
 @property (nonatomic, strong) UILabel *authorLabel;
@@ -838,8 +826,13 @@ static const CGFloat kK93ContinueStripHeight = 92.0;
 @property (nonatomic, strong) UILabel *percentLabel;
 @property (nonatomic, assign) double progressValue;
 @property (nonatomic, assign) BOOL isSeriesStack;
+@property (nonatomic, assign) BOOL selectionMode;
+@property (nonatomic, assign) BOOL itemSelected;
 @property (nonatomic, copy) NSString *representedPath;
 - (void)applyTheme:(K93Theme *)theme;
+- (void)updateSelectionAppearanceWithTheme:(K93Theme *)theme
+                            selectedBadge:(UIImage *)selectedImg
+                          unselectedBadge:(UIImage *)unselectedImg;
 @end
 
 @implementation K93BookGridCell
@@ -874,6 +867,11 @@ static const CGFloat kK93ContinueStripHeight = 92.0;
         _coverView.opaque = YES;
         _coverView.layer.borderWidth = hairline;
         [_coverFrameView addSubview:_coverView];
+
+        _selectionBadgeView = [[UIImageView alloc] initWithFrame:CGRectZero];
+        _selectionBadgeView.contentMode = UIViewContentModeCenter;
+        _selectionBadgeView.hidden = YES;
+        [self.contentView addSubview:_selectionBadgeView];
 
         _formatPill = [[UILabel alloc] initWithFrame:CGRectZero];
         _formatPill.font = [UIFont boldSystemFontOfSize:9.5];
@@ -933,11 +931,31 @@ static const CGFloat kK93ContinueStripHeight = 92.0;
     self.percentLabel.textColor = theme.secondaryTextColor;
 }
 
+- (void)updateSelectionAppearanceWithTheme:(K93Theme *)theme
+                            selectedBadge:(UIImage *)selectedImg
+                          unselectedBadge:(UIImage *)unselectedImg {
+    CGFloat hairline = 1.0 / [UIScreen mainScreen].scale;
+    self.selectionBadgeView.hidden = !self.selectionMode;
+    if (self.selectionMode) {
+        self.selectionBadgeView.image = self.itemSelected ? selectedImg : unselectedImg;
+        self.coverView.layer.borderWidth = self.itemSelected ? 2.0 : hairline;
+        self.coverView.layer.borderColor = self.itemSelected ? theme.accentColor.CGColor : theme.borderColor.CGColor;
+    } else {
+        self.coverView.layer.borderWidth = hairline;
+        self.coverView.layer.borderColor = theme.borderColor.CGColor;
+    }
+}
+
 - (void)prepareForReuse {
     [super prepareForReuse];
     self.representedPath = @"";
     self.progressValue = 0.0;
     self.isSeriesStack = NO;
+    self.selectionMode = NO;
+    self.itemSelected = NO;
+    self.selectionBadgeView.hidden = YES;
+    self.coverFrameView.transform = CGAffineTransformIdentity;
+    self.coverView.layer.borderWidth = 1.0 / [UIScreen mainScreen].scale;
     self.stackEdgeTop.hidden = YES;
     self.stackEdgeMid.hidden = YES;
 }
@@ -967,6 +985,7 @@ static const CGFloat kK93ContinueStripHeight = 92.0;
     CGFloat pillW = self.isSeriesStack ? 50.0 : 40.0;
     CGFloat pillY = self.isSeriesStack ? 14.0 : 6.0;
     self.formatPill.frame = CGRectMake(w - pillW - 6.0, pillY, pillW, 17.0);
+    self.selectionBadgeView.frame = CGRectMake(6.0, pillY - 2.0, 24.0, 24.0);
 
     CGFloat metaY = coverH + 7.0;
     self.titleLabel.frame = CGRectMake(0.0, metaY, w, 32.0);
@@ -994,6 +1013,7 @@ static const CGFloat kK93ContinueStripHeight = 92.0;
 @property (nonatomic, strong) UIView *stackEdgeBack;
 @property (nonatomic, strong) UIView *thumbFrameView;
 @property (nonatomic, strong) UIImageView *thumbView;
+@property (nonatomic, strong) UIImageView *selectionBadgeView;
 @property (nonatomic, strong) UILabel *titleLabel;
 @property (nonatomic, strong) UILabel *subtitleLabel;
 @property (nonatomic, strong) UILabel *formatPill;
@@ -1002,8 +1022,13 @@ static const CGFloat kK93ContinueStripHeight = 92.0;
 @property (nonatomic, strong) UILabel *progressLabel;
 @property (nonatomic, assign) double progressValue;
 @property (nonatomic, assign) BOOL isSeriesStack;
+@property (nonatomic, assign) BOOL selectionMode;
+@property (nonatomic, assign) BOOL itemSelected;
 @property (nonatomic, copy) NSString *representedPath;
 - (void)applyTheme:(K93Theme *)theme;
+- (void)updateSelectionAppearanceWithTheme:(K93Theme *)theme
+                            selectedBadge:(UIImage *)selectedImg
+                          unselectedBadge:(UIImage *)unselectedImg;
 @end
 
 @implementation K93BookListCell
@@ -1032,6 +1057,11 @@ static const CGFloat kK93ContinueStripHeight = 92.0;
         _thumbView.opaque = YES;
         _thumbView.layer.borderWidth = hairline;
         [_thumbFrameView addSubview:_thumbView];
+
+        _selectionBadgeView = [[UIImageView alloc] initWithFrame:CGRectZero];
+        _selectionBadgeView.contentMode = UIViewContentModeCenter;
+        _selectionBadgeView.hidden = YES;
+        [self.contentView addSubview:_selectionBadgeView];
 
         _titleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
         _titleLabel.font = [UIFont fontWithName:@"HelveticaNeue-Medium" size:15.5] ?: [UIFont boldSystemFontOfSize:15.5];
@@ -1089,11 +1119,31 @@ static const CGFloat kK93ContinueStripHeight = 92.0;
     self.selectedBackgroundView.backgroundColor = theme.libraryChipBackgroundColor;
 }
 
+- (void)updateSelectionAppearanceWithTheme:(K93Theme *)theme
+                            selectedBadge:(UIImage *)selectedImg
+                          unselectedBadge:(UIImage *)unselectedImg {
+    CGFloat hairline = 1.0 / [UIScreen mainScreen].scale;
+    self.selectionBadgeView.hidden = !self.selectionMode;
+    if (self.selectionMode) {
+        self.selectionBadgeView.image = self.itemSelected ? selectedImg : unselectedImg;
+        self.thumbView.layer.borderWidth = self.itemSelected ? 2.0 : hairline;
+        self.thumbView.layer.borderColor = self.itemSelected ? theme.accentColor.CGColor : theme.borderColor.CGColor;
+    } else {
+        self.thumbView.layer.borderWidth = hairline;
+        self.thumbView.layer.borderColor = theme.borderColor.CGColor;
+    }
+}
+
 - (void)prepareForReuse {
     [super prepareForReuse];
     self.representedPath = @"";
     self.progressValue = 0.0;
     self.isSeriesStack = NO;
+    self.selectionMode = NO;
+    self.itemSelected = NO;
+    self.selectionBadgeView.hidden = YES;
+    self.thumbFrameView.transform = CGAffineTransformIdentity;
+    self.thumbView.layer.borderWidth = 1.0 / [UIScreen mainScreen].scale;
     self.stackEdgeBack.hidden = YES;
 }
 
@@ -1104,13 +1154,15 @@ static const CGFloat kK93ContinueStripHeight = 92.0;
 
     CGFloat thumbH = h - 18.0;
     CGFloat thumbW = floor(thumbH * (2.0 / 3.0));
+    CGFloat leftX = self.selectionMode ? 48.0 : 16.0;
+    self.selectionBadgeView.frame = CGRectMake(14.0, floor((h - 24.0) * 0.5), 24.0, 24.0);
     if (self.isSeriesStack) {
         self.stackEdgeBack.hidden = NO;
-        self.stackEdgeBack.frame = CGRectMake(20.0, 6.0, thumbW - 8.0, 4.0);
-        self.thumbFrameView.frame = CGRectMake(16.0, 10.0, thumbW, thumbH - 2.0);
+        self.stackEdgeBack.frame = CGRectMake(leftX + 4.0, 6.0, thumbW - 8.0, 4.0);
+        self.thumbFrameView.frame = CGRectMake(leftX, 10.0, thumbW, thumbH - 2.0);
     } else {
         self.stackEdgeBack.hidden = YES;
-        self.thumbFrameView.frame = CGRectMake(16.0, 9.0, thumbW, thumbH);
+        self.thumbFrameView.frame = CGRectMake(leftX, 9.0, thumbW, thumbH);
     }
     self.thumbView.frame = self.thumbFrameView.bounds;
 
@@ -1184,6 +1236,16 @@ static const CGFloat kK93ContinueStripHeight = 92.0;
         bar.translucent = NO;
         bar.titleTextAttributes = @{ NSForegroundColorAttributeName: self.theme.textColor };
     }
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    [K93ModalDismissHelper attachTapOutsideToDismissForViewController:self];
+}
+
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    [K93ModalDismissHelper detachTapOutsideToDismissForViewController:self];
 }
 
 - (void)dismissSelf {
@@ -1312,13 +1374,29 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
 @property (nonatomic, strong) K93AudioMiniBarView *audioMiniBar;
 
 @property (nonatomic, strong) UIBarButtonItem *layoutToggleItem;
-@property (nonatomic, strong) UIBarButtonItem *rescanItem;
-@property (nonatomic, strong) UIBarButtonItem *diagItem;
-@property (nonatomic, strong) UIBarButtonItem *modulesItem;
-@property (nonatomic, strong) UIBarButtonItem *themeToggleItem;
+@property (nonatomic, strong) UIBarButtonItem *selectItem;
+@property (nonatomic, strong) UIBarButtonItem *toolsItem;
 @property (nonatomic, strong) UIBarButtonItem *wifiItem;
-@property (nonatomic, strong) UIBarButtonItem *opdsItem;
-@property (nonatomic, strong) UIBarButtonItem *syncItem;
+@property (nonatomic, strong) UIBarButtonItem *selectAllItem;
+@property (nonatomic, strong) UIBarButtonItem *doneSelectItem;
+
+@property (nonatomic, assign) BOOL isSelectionMode;
+@property (nonatomic, strong) NSMutableSet<NSNumber *> *selectedBookIds;
+@property (nonatomic, strong) UIView *selectionActionBar;
+@property (nonatomic, strong) UIView *selectionBarHairline;
+@property (nonatomic, strong) UIButton *selectionCollectionButton;
+@property (nonatomic, strong) UIButton *selectionStatusButton;
+@property (nonatomic, strong) UIButton *selectionDeleteButton;
+@property (nonatomic, strong) UIImage *selectedBadgeImage;
+@property (nonatomic, strong) UIImage *unselectedBadgeImage;
+
+@property (nonatomic, weak, nullable) UIView *pressedAnimTarget;
+@property (nonatomic, weak, nullable) UIView *pressedBorderTarget;
+
+@property (nonatomic, strong) dispatch_queue_t searchQueue;
+@property (nonatomic, assign) NSUInteger searchGeneration;
+@property (nonatomic, copy, nullable) dispatch_block_t pendingSearchBlock;
+
 @property (nonatomic, strong, nullable) K93WiFiServer *wifiServer;
 @property (nonatomic, strong) dispatch_queue_t coverGenQueue;
 @property (nonatomic, weak, nullable) K93BookDetailsViewController *presentedDetailsVC;
@@ -1341,6 +1419,8 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
         _searchQuery = @"";
         _isGridMode = YES;
         _currentTheme = [K93Theme currentGlobalTheme];
+        _selectedBookIds = [NSMutableSet set];
+        _searchQueue = dispatch_queue_create("org.olekkut.k93reader.ui.search", DISPATCH_QUEUE_SERIAL);
         _coverGenQueue = dispatch_queue_create("org.olekkut.k93reader.ui.covergen", DISPATCH_QUEUE_CONCURRENT);
         self.title = @"Library";
     }
@@ -1348,6 +1428,10 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
 }
 
 - (void)dealloc {
+    if (_pendingSearchBlock) {
+        dispatch_block_cancel(_pendingSearchBlock);
+        _pendingSearchBlock = nil;
+    }
     [[NSNotificationCenter defaultCenter] removeObserver:self];
     [self.wifiServer stop];
 }
@@ -1360,49 +1444,37 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
     [super viewDidLoad];
     self.automaticallyAdjustsScrollViewInsets = NO;
 
-    /* Navigation bar controls: Grid/List, Refresh, Diagnostics, Modules | Theme, Center, OPDS, Sync */
+    /* Calm Library toolbar: Layout + Select on left; Tools + Center indicator on right */
     self.layoutToggleItem = [[UIBarButtonItem alloc] initWithImage:k93_gridOrListIcon(NO)
                                                              style:UIBarButtonItemStylePlain
                                                             target:self
                                                             action:@selector(toggleLayoutMode)];
     self.layoutToggleItem.accessibilityLabel = @"Switch to List View";
 
-    self.rescanItem =
-        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh
+    self.selectItem = [[UIBarButtonItem alloc] initWithTitle:@"Select"
+                                                       style:UIBarButtonItemStylePlain
                                                       target:self
-                                                      action:@selector(reloadLibraryFromDisk)];
+                                                      action:@selector(enterSelectionMode)];
+    self.selectItem.accessibilityLabel = @"Select Books";
 
-    self.diagItem = [[UIBarButtonItem alloc] initWithImage:k93_infoCircleIcon()
-                                                     style:UIBarButtonItemStylePlain
-                                                    target:self
-                                                    action:@selector(openDiagnosticsSheet)];
-    self.diagItem.accessibilityLabel = @"About and Diagnostics";
-
-    self.modulesItem = [[UIBarButtonItem alloc] initWithTitle:@"Modules"
-                                                        style:UIBarButtonItemStylePlain
-                                                       target:self
-                                                       action:@selector(openModulesSheet)];
-    self.modulesItem.accessibilityLabel = @"Modules and Extensions";
-
-    self.navigationItem.leftBarButtonItems = @[self.layoutToggleItem, self.rescanItem, self.diagItem, self.modulesItem];
+    self.toolsItem = [[UIBarButtonItem alloc] initWithTitle:@"Tools"
+                                                      style:UIBarButtonItemStylePlain
+                                                     target:self
+                                                     action:@selector(openToolsMenu:)];
+    self.toolsItem.accessibilityLabel = @"Library Tools and Theme";
 
     self.wifiItem = [[UIBarButtonItem alloc] initWithTitle:@"Center"
                                                      style:UIBarButtonItemStylePlain
                                                     target:self
                                                     action:@selector(openWiFiTransferModal)];
-    self.opdsItem = [[UIBarButtonItem alloc] initWithTitle:@"OPDS"
-                                                     style:UIBarButtonItemStylePlain
-                                                    target:self
-                                                    action:@selector(openOPDSCatalogs)];
-    self.syncItem = [[UIBarButtonItem alloc] initWithTitle:@"Sync"
-                                                     style:UIBarButtonItemStylePlain
-                                                    target:self
-                                                    action:@selector(openKoSyncSettings)];
-    self.themeToggleItem = [[UIBarButtonItem alloc] initWithImage:k93_themeModeIcon(self.currentTheme.isDark)
-                                                            style:UIBarButtonItemStylePlain
-                                                           target:self
-                                                           action:@selector(toggleLightDarkTheme)];
-    self.themeToggleItem.accessibilityLabel = @"Toggle Light or Dark Theme";
+
+    self.selectAllItem = [[UIBarButtonItem alloc] initWithTitle:@"Select All"
+                                                          style:UIBarButtonItemStylePlain
+                                                         target:self
+                                                         action:@selector(toggleSelectAllBooks)];
+    self.doneSelectItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
+                                                                        target:self
+                                                                        action:@selector(exitSelectionMode)];
 
     [self rebuildNavigationBarButtons];
 
@@ -1421,7 +1493,7 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
     [self.controlsBar addSubview:self.browseScopeControl];
 
     self.searchBar = [[UISearchBar alloc] initWithFrame:CGRectZero];
-    self.searchBar.placeholder = @"Search books, series, highlights, notes...";
+    self.searchBar.placeholder = @"Search titles, authors, series, highlights, notes";
     self.searchBar.searchBarStyle = UISearchBarStyleMinimal;
     self.searchBar.delegate = self;
     [self.controlsBar addSubview:self.searchBar];
@@ -1458,6 +1530,7 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
                    withReuseIdentifier:@"ContinueReadingHeader"];
     UILongPressGestureRecognizer *gridLP =
         [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleGridLongPress:)];
+    gridLP.minimumPressDuration = 0.35;
     [self.collectionView addGestureRecognizer:gridLP];
     [self.view addSubview:self.collectionView];
 
@@ -1473,6 +1546,7 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
     [self.tableView registerClass:[K93BookListCell class] forCellReuseIdentifier:@"BookListCell"];
     UILongPressGestureRecognizer *listLP =
         [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleListLongPress:)];
+    listLP.minimumPressDuration = 0.35;
     [self.tableView addGestureRecognizer:listLP];
     [self.view addSubview:self.tableView];
 
@@ -1516,6 +1590,35 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
     };
     [self.view addSubview:self.audioMiniBar];
 
+    /* 52pt Flat Bottom Multi-Select Action Bar (0 blur, 0 shadows) */
+    self.selectionActionBar = [[UIView alloc] initWithFrame:CGRectZero];
+    self.selectionActionBar.opaque = YES;
+    self.selectionActionBar.hidden = YES;
+
+    self.selectionBarHairline = [[UIView alloc] initWithFrame:CGRectZero];
+    self.selectionBarHairline.opaque = YES;
+    [self.selectionActionBar addSubview:self.selectionBarHairline];
+
+    self.selectionCollectionButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.selectionCollectionButton setTitle:@"Collection" forState:UIControlStateNormal];
+    self.selectionCollectionButton.titleLabel.font = [UIFont systemFontOfSize:15.0 weight:UIFontWeightMedium];
+    [self.selectionCollectionButton addTarget:self action:@selector(selectionCollectionTapped:) forControlEvents:UIControlEventTouchUpInside];
+    [self.selectionActionBar addSubview:self.selectionCollectionButton];
+
+    self.selectionStatusButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.selectionStatusButton setTitle:@"Mark Read / Unread" forState:UIControlStateNormal];
+    self.selectionStatusButton.titleLabel.font = [UIFont systemFontOfSize:15.0 weight:UIFontWeightMedium];
+    [self.selectionStatusButton addTarget:self action:@selector(selectionStatusTapped:) forControlEvents:UIControlEventTouchUpInside];
+    [self.selectionActionBar addSubview:self.selectionStatusButton];
+
+    self.selectionDeleteButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.selectionDeleteButton setTitle:@"Delete" forState:UIControlStateNormal];
+    self.selectionDeleteButton.titleLabel.font = [UIFont systemFontOfSize:15.0 weight:UIFontWeightSemibold];
+    [self.selectionDeleteButton addTarget:self action:@selector(selectionDeleteTapped:) forControlEvents:UIControlEventTouchUpInside];
+    [self.selectionActionBar addSubview:self.selectionDeleteButton];
+
+    [self.view addSubview:self.selectionActionBar];
+
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(handleLibraryChangedNotification:)
                                                  name:K93LibraryDidChangeNotification
@@ -1558,6 +1661,11 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
     [self updateAudioMiniBarVisibilityAndContent];
 }
 
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    [self endLongPressHighlight];
+}
+
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
     CGFloat w = CGRectGetWidth(self.view.bounds);
@@ -1596,7 +1704,19 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
     BOOL showMiniBar = [K93AudiobookSession sharedSession].hasActiveBook;
     self.audioMiniBar.hidden = !showMiniBar;
     self.audioMiniBar.frame = CGRectMake(0.0, h - kK93AudioMiniBarHeight, w, kK93AudioMiniBarHeight);
-    CGFloat bottomInset = showMiniBar ? kK93AudioMiniBarHeight : 0.0;
+
+    CGFloat selBarH = 52.0;
+    BOOL showSelBar = self.isSelectionMode;
+    self.selectionActionBar.hidden = !showSelBar;
+    CGFloat selBarY = h - (showMiniBar ? kK93AudioMiniBarHeight : 0.0) - selBarH;
+    self.selectionActionBar.frame = CGRectMake(0.0, selBarY, w, selBarH);
+    self.selectionBarHairline.frame = CGRectMake(0.0, 0.0, w, hairline);
+    CGFloat thirdW = floor(w / 3.0);
+    self.selectionCollectionButton.frame = CGRectMake(8.0, 4.0, MAX(80.0, thirdW - 12.0), selBarH - 8.0);
+    self.selectionStatusButton.frame = CGRectMake(thirdW + 4.0, 4.0, MAX(100.0, thirdW - 8.0), selBarH - 8.0);
+    self.selectionDeleteButton.frame = CGRectMake(thirdW * 2.0 + 4.0, 4.0, MAX(80.0, w - thirdW * 2.0 - 12.0), selBarH - 8.0);
+
+    CGFloat bottomInset = (showMiniBar ? kK93AudioMiniBarHeight : 0.0) + (showSelBar ? selBarH : 0.0);
     UIEdgeInsets curColInset = self.collectionView.contentInset;
     if (fabs(curColInset.bottom - bottomInset) > 0.5) {
         curColInset.bottom = bottomInset;
@@ -1618,18 +1738,22 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
 }
 
 - (void)rebuildNavigationBarButtons {
+    if (self.isSelectionMode) {
+        self.navigationItem.leftBarButtonItems = @[self.selectAllItem];
+        self.navigationItem.rightBarButtonItems = @[self.doneSelectItem];
+        [self updateSelectionBarAndTitle];
+        return;
+    }
+
+    self.title = @"Library";
+    self.navigationItem.leftBarButtonItems = @[self.layoutToggleItem, self.selectItem];
+
     K93ModuleRegistry *reg = [K93ModuleRegistry sharedRegistry];
     NSMutableArray<UIBarButtonItem *> *rightItems = [NSMutableArray array];
-    [rightItems addObject:self.themeToggleItem];
+    [rightItems addObject:self.toolsItem];
     if ([reg isModuleEnabled:K93ModuleIdControlCenter]) {
         self.wifiItem.title = self.wifiServer.isRunning ? @"Center ON" : @"Center";
         [rightItems addObject:self.wifiItem];
-    }
-    if ([reg isModuleEnabled:K93ModuleIdOPDS]) {
-        [rightItems addObject:self.opdsItem];
-    }
-    if ([reg isModuleEnabled:K93ModuleIdKoSync]) {
-        [rightItems addObject:self.syncItem];
     }
     self.navigationItem.rightBarButtonItems = rightItems;
 }
@@ -1773,7 +1897,24 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
         };
     }
 
-    self.themeToggleItem.image = k93_themeModeIcon(self.currentTheme.isDark);
+    self.selectedBadgeImage = k93_selectionBadgeImage(YES,
+                                                      self.currentTheme.accentColor,
+                                                      self.currentTheme.elevatedColor,
+                                                      self.currentTheme.borderColor);
+    self.unselectedBadgeImage = k93_selectionBadgeImage(NO,
+                                                        self.currentTheme.accentColor,
+                                                        self.currentTheme.elevatedColor,
+                                                        self.currentTheme.borderColor);
+    self.selectionActionBar.backgroundColor = self.currentTheme.elevatedColor;
+    self.selectionBarHairline.backgroundColor = self.currentTheme.hairlineColor;
+    [self.selectionCollectionButton setTitleColor:self.currentTheme.accentColor forState:UIControlStateNormal];
+    [self.selectionCollectionButton setTitleColor:self.currentTheme.mutedColor forState:UIControlStateDisabled];
+    [self.selectionStatusButton setTitleColor:self.currentTheme.accentColor forState:UIControlStateNormal];
+    [self.selectionStatusButton setTitleColor:self.currentTheme.mutedColor forState:UIControlStateDisabled];
+    UIColor *dangerCol = [UIColor colorWithRed:0.84 green:0.22 blue:0.20 alpha:1.0];
+    [self.selectionDeleteButton setTitleColor:dangerCol forState:UIControlStateNormal];
+    [self.selectionDeleteButton setTitleColor:self.currentTheme.mutedColor forState:UIControlStateDisabled];
+
     self.browseScopeControl.tintColor = self.currentTheme.accentColor;
     self.sortControl.tintColor = self.currentTheme.accentColor;
 
@@ -1842,10 +1983,94 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
     });
 }
 
-- (void)toggleLightDarkTheme {
-    K93ThemeMode nextMode = self.currentTheme.isDark ? K93ThemeModeDay : K93ThemeModeNight;
-    [K93Theme setSavedGlobalThemeMode:nextMode];
-    [self applyTheme:[K93Theme themeForMode:nextMode]];
+- (void)openToolsMenu:(UIBarButtonItem *)sender {
+    K93ModuleRegistry *reg = [K93ModuleRegistry sharedRegistry];
+    UIAlertController *sheet =
+        [UIAlertController alertControllerWithTitle:@"Library Tools"
+                                            message:nil
+                                     preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak typeof(self) weakSelf = self;
+    NSString *themeTitle = [NSString stringWithFormat:@"Theme: %@...", self.currentTheme.displayName ?: @"Day"];
+    [sheet addAction:[UIAlertAction actionWithTitle:themeTitle
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *a) {
+        (void)a;
+        [weakSelf presentThemePickerFromBarButtonItem:sender];
+    }]];
+    if ([reg isModuleEnabled:K93ModuleIdControlCenter]) {
+        NSString *ccTitle = self.wifiServer.isRunning ? @"Control Center (Running)" : @"Control Center";
+        [sheet addAction:[UIAlertAction actionWithTitle:ccTitle
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *a) {
+            (void)a;
+            [weakSelf openWiFiTransferModal];
+        }]];
+    }
+    if ([reg isModuleEnabled:K93ModuleIdOPDS]) {
+        [sheet addAction:[UIAlertAction actionWithTitle:@"OPDS Catalogs"
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *a) {
+            (void)a;
+            [weakSelf openOPDSCatalogs];
+        }]];
+    }
+    if ([reg isModuleEnabled:K93ModuleIdKoSync]) {
+        [sheet addAction:[UIAlertAction actionWithTitle:@"KOReader Sync (kosync)"
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *a) {
+            (void)a;
+            [weakSelf openKoSyncSettings];
+        }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Rescan Library"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *a) {
+        (void)a;
+        [weakSelf reloadLibraryFromDisk];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Modules & Extensions"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *a) {
+        (void)a;
+        [weakSelf openModulesSheet];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"About & Diagnostics"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *a) {
+        (void)a;
+        [weakSelf openDiagnosticsSheet];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel"
+                                              style:UIAlertActionStyleCancel
+                                            handler:nil]];
+    sheet.popoverPresentationController.barButtonItem = sender;
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)presentThemePickerFromBarButtonItem:(UIBarButtonItem *)barItem {
+    UIAlertController *sheet =
+        [UIAlertController alertControllerWithTitle:@"Select Theme"
+                                            message:@"Applies across Library and Reader."
+                                     preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak typeof(self) weakSelf = self;
+    NSArray<K93Theme *> *themes = [K93Theme allThemes];
+    for (K93Theme *t in themes) {
+        NSString *label = (t.mode == self.currentTheme.mode)
+            ? [NSString stringWithFormat:@"%@ (Active)", t.displayName]
+            : t.displayName;
+        [sheet addAction:[UIAlertAction actionWithTitle:label
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *a) {
+            (void)a;
+            [K93Theme setSavedGlobalThemeMode:t.mode];
+            [weakSelf applyTheme:t];
+        }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel"
+                                              style:UIAlertActionStyleCancel
+                                            handler:nil]];
+    sheet.popoverPresentationController.barButtonItem = barItem ?: self.toolsItem;
+    [self presentViewController:sheet animated:YES completion:nil];
 }
 
 #pragma mark - Data Loading, FTS4 Search & Shelf Entry Building
@@ -1885,10 +2110,20 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
 }
 
 - (NSArray<K93ShelfEntry *> *)buildShelfEntriesFromBooks:(NSArray<K93Book *> *)books {
+    return [self buildShelfEntriesFromBooks:books
+                                browseScope:self.browseScope
+                                groupSeries:self.groupSeriesEnabled
+                                searchQuery:self.searchQuery];
+}
+
+- (NSArray<K93ShelfEntry *> *)buildShelfEntriesFromBooks:(NSArray<K93Book *> *)books
+                                             browseScope:(K93BrowseScope)browseScope
+                                             groupSeries:(BOOL)groupSeriesEnabled
+                                             searchQuery:(NSString *)searchQuery {
     NSMutableArray<K93ShelfEntry *> *entries = [NSMutableArray array];
 
-    if (self.browseScope == K93BrowseScopeBooks) {
-        BOOL collapseSeries = (self.groupSeriesEnabled && self.searchQuery.length == 0);
+    if (browseScope == K93BrowseScopeBooks) {
+        BOOL collapseSeries = (groupSeriesEnabled && searchQuery.length == 0);
         if (!collapseSeries) {
             for (K93Book *b in books) {
                 K93ShelfEntry *e = [[K93ShelfEntry alloc] init];
@@ -1946,7 +2181,7 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
         return entries;
     }
 
-    if (self.browseScope == K93BrowseScopeSeries) {
+    if (browseScope == K93BrowseScopeSeries) {
         NSMutableDictionary<NSString *, NSMutableArray<K93Book *> *> *bySeries = [NSMutableDictionary dictionary];
         NSMutableDictionary<NSString *, NSString *> *displayNames = [NSMutableDictionary dictionary];
         for (K93Book *b in books) {
@@ -1967,7 +2202,7 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
         return entries;
     }
 
-    if (self.browseScope == K93BrowseScopeAuthors) {
+    if (browseScope == K93BrowseScopeAuthors) {
         NSMutableDictionary<NSString *, NSMutableArray<K93Book *> *> *byAuthor = [NSMutableDictionary dictionary];
         NSMutableDictionary<NSString *, NSString *> *displayAuthors = [NSMutableDictionary dictionary];
         for (K93Book *b in books) {
@@ -2064,7 +2299,107 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
     return entries;
 }
 
+- (void)applyFilteredBooks:(NSArray<K93Book *> *)matched
+              shelfEntries:(NSArray<K93ShelfEntry *> *)entries {
+    self.filteredBooks = matched ?: @[];
+    self.shelfEntries = entries ?: @[];
+
+    if (self.shelfEntries.count == 0) {
+        if (self.allBooks.count == 0) {
+            self.emptyLabel.text = @"Your library is empty.\nTap Tools or Center above to add Books, Documents, Comics, or Audiobooks.";
+        } else if (self.searchQuery.length > 0) {
+            self.emptyLabel.text = [NSString stringWithFormat:@"No titles, authors, series, highlights, or notes match \"%@\".", self.searchQuery];
+        } else if (self.browseScope == K93BrowseScopeSeries) {
+            self.emptyLabel.text = @"No series detected yet.\nAdd EPUB/FB2/CBZ books with series metadata or upload folders via Center.";
+        } else if (self.browseScope == K93BrowseScopeCollections) {
+            self.emptyLabel.text = @"No collections or subfolders yet.\nTap + New Collection above or long-press any book to organize.";
+        } else {
+            self.emptyLabel.text = [NSString stringWithFormat:@"No %@ items match the current filter.",
+                                    k93_titleForMediaScope(self.activeMediaScope)];
+        }
+        self.emptyLabel.hidden = NO;
+    } else {
+        self.emptyLabel.hidden = YES;
+    }
+
+    if (self.isSelectionMode) {
+        [self updateSelectionBarAndTitle];
+    }
+    [self updateHeroBannerContent];
+    [self updateTableHeroHeaderForWidth:CGRectGetWidth(self.view.bounds)];
+    [self.collectionView.collectionViewLayout invalidateLayout];
+    [self.collectionView reloadData];
+    [self.tableView reloadData];
+}
+
+- (void)scheduleDebouncedSearch {
+    if (self.pendingSearchBlock) {
+        dispatch_block_cancel(self.pendingSearchBlock);
+        self.pendingSearchBlock = nil;
+    }
+
+    NSUInteger gen = ++self.searchGeneration;
+    NSString *queryCopy = [self.searchQuery copy] ?: @"";
+    K93SortOrder sortOrder = self.sortOrder;
+    K93MediaScope mediaScope = self.activeMediaScope;
+    K93StatusFilter statusFilter = self.activeStatusFilter;
+    K93BrowseScope browseScope = self.browseScope;
+    BOOL groupSeries = self.groupSeriesEnabled;
+
+    __weak typeof(self) weakSelf = self;
+    dispatch_block_t debounceBlock = dispatch_block_create(0, ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || strongSelf.searchGeneration != gen) return;
+        dispatch_async(strongSelf.searchQueue, ^{
+            __strong typeof(weakSelf) bgSelf = weakSelf;
+            if (!bgSelf || bgSelf.searchGeneration != gen) return;
+
+            K93LibraryManager *mgr = [K93LibraryManager sharedManager];
+            K93ModuleRegistry *reg = [K93ModuleRegistry sharedRegistry];
+            NSArray<K93Book *> *queried = [mgr booksSortedBy:sortOrder searchQuery:queryCopy] ?: @[];
+            if (bgSelf.searchGeneration != gen) return;
+
+            NSMutableArray<K93Book *> *matched = [NSMutableArray arrayWithCapacity:queried.count];
+            for (K93Book *b in queried) {
+                if (![reg isBookFormatEnabled:b.format]) continue;
+                if (mediaScope != K93MediaScopeAll &&
+                    K93MediaScopeForBookFormat(b.format) != mediaScope) {
+                    continue;
+                }
+                if (!k93_bookMatchesStatusFilter(b, statusFilter)) {
+                    continue;
+                }
+                [matched addObject:b];
+            }
+            if (bgSelf.searchGeneration != gen) return;
+
+            NSArray<K93ShelfEntry *> *entries = [bgSelf buildShelfEntriesFromBooks:matched
+                                                                       browseScope:browseScope
+                                                                       groupSeries:groupSeries
+                                                                       searchQuery:queryCopy];
+            if (bgSelf.searchGeneration != gen) return;
+
+            dispatch_async(dispatch_get_main_queue(), ^{
+                __strong typeof(weakSelf) mainSelf = weakSelf;
+                if (!mainSelf || mainSelf.searchGeneration != gen) return;
+                [mainSelf applyFilteredBooks:matched shelfEntries:entries];
+            });
+        });
+    });
+
+    self.pendingSearchBlock = debounceBlock;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(200 * NSEC_PER_MSEC)),
+                   dispatch_get_main_queue(),
+                   debounceBlock);
+}
+
 - (void)reloadBooksFromDatabase {
+    if (self.pendingSearchBlock) {
+        dispatch_block_cancel(self.pendingSearchBlock);
+        self.pendingSearchBlock = nil;
+    }
+    self.searchGeneration++;
+
     K93LibraryManager *mgr = [K93LibraryManager sharedManager];
     K93ModuleRegistry *reg = [K93ModuleRegistry sharedRegistry];
 
@@ -2129,36 +2464,13 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
         }
         [matched addObject:b];
     }
-    self.filteredBooks = matched;
-    self.shelfEntries = [self buildShelfEntriesFromBooks:matched];
-
-    if (self.shelfEntries.count == 0) {
-        if (self.allBooks.count == 0) {
-            self.emptyLabel.text = @"Your library is empty.\nTap Center or OPDS above to add Books, Documents, Comics, or Audiobooks.";
-        } else if (self.searchQuery.length > 0) {
-            self.emptyLabel.text = [NSString stringWithFormat:@"No books, series, or notes match \"%@\".", self.searchQuery];
-        } else if (self.browseScope == K93BrowseScopeSeries) {
-            self.emptyLabel.text = @"No series detected yet.\nAdd EPUB/FB2/CBZ books with series metadata or upload folders via Center.";
-        } else if (self.browseScope == K93BrowseScopeCollections) {
-            self.emptyLabel.text = @"No collections or subfolders yet.\nTap + New Collection above or long-press any book to organize.";
-        } else {
-            self.emptyLabel.text = [NSString stringWithFormat:@"No %@ items match the current filter.",
-                                    k93_titleForMediaScope(self.activeMediaScope)];
-        }
-        self.emptyLabel.hidden = NO;
-    } else {
-        self.emptyLabel.hidden = YES;
-    }
-
-    [self updateHeroBannerContent];
-    [self updateTableHeroHeaderForWidth:CGRectGetWidth(self.view.bounds)];
-    [self.collectionView.collectionViewLayout invalidateLayout];
-    [self.collectionView reloadData];
-    [self.tableView reloadData];
+    NSArray<K93ShelfEntry *> *entries = [self buildShelfEntriesFromBooks:matched];
+    [self applyFilteredBooks:matched shelfEntries:entries];
 }
 
 - (BOOL)shouldShowContinueReadingHero {
-    return (self.continueReadingBook != nil &&
+    return (!self.isSelectionMode &&
+            self.continueReadingBook != nil &&
             self.allBooks.count > 0 &&
             self.browseScope == K93BrowseScopeBooks &&
             self.searchQuery.length == 0 &&
@@ -2422,11 +2734,295 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
 
 - (void)handleSelectionForEntry:(K93ShelfEntry *)entry {
     if (!entry) return;
+    if (self.isSelectionMode) {
+        [self toggleSelectionForEntry:entry];
+        return;
+    }
     if (entry.kind == K93ShelfEntryKindBook) {
         [self openBook:entry.leadBook];
     } else {
         [self presentDetailSheetForEntry:entry];
     }
+}
+
+#pragma mark - Apple-Books Multi-Select Mode
+
+- (NSArray<NSNumber *> *)visibleBookIds {
+    NSMutableOrderedSet<NSNumber *> *ids = [NSMutableOrderedSet orderedSet];
+    for (K93ShelfEntry *entry in self.shelfEntries) {
+        for (K93Book *b in entry.books) {
+            if (b.bookId > 0) {
+                [ids addObject:@(b.bookId)];
+            }
+        }
+    }
+    return ids.array;
+}
+
+- (BOOL)isEntrySelected:(K93ShelfEntry *)entry {
+    if (!entry || entry.books.count == 0) return NO;
+    BOOL anyValid = NO;
+    for (K93Book *b in entry.books) {
+        if (b.bookId > 0) {
+            anyValid = YES;
+            if (![self.selectedBookIds containsObject:@(b.bookId)]) {
+                return NO;
+            }
+        }
+    }
+    return anyValid;
+}
+
+- (void)toggleSelectionForEntry:(K93ShelfEntry *)entry {
+    if (!entry || entry.books.count == 0) return;
+    BOOL currentlySelected = [self isEntrySelected:entry];
+    for (K93Book *b in entry.books) {
+        if (b.bookId > 0) {
+            if (currentlySelected) {
+                [self.selectedBookIds removeObject:@(b.bookId)];
+            } else {
+                [self.selectedBookIds addObject:@(b.bookId)];
+            }
+        }
+    }
+    [self updateSelectionBarAndTitle];
+    [self.collectionView reloadData];
+    [self.tableView reloadData];
+}
+
+- (void)enterSelectionMode {
+    [self.searchBar resignFirstResponder];
+    [self endLongPressHighlight];
+    [self.selectedBookIds removeAllObjects];
+    self.isSelectionMode = YES;
+    [self rebuildNavigationBarButtons];
+    [self updateTableHeroHeaderForWidth:CGRectGetWidth(self.view.bounds)];
+    [self.view setNeedsLayout];
+    [self.collectionView.collectionViewLayout invalidateLayout];
+    [self.collectionView reloadData];
+    [self.tableView reloadData];
+}
+
+- (void)exitSelectionMode {
+    self.isSelectionMode = NO;
+    [self.selectedBookIds removeAllObjects];
+    [self rebuildNavigationBarButtons];
+    [self updateHeroBannerContent];
+    [self updateTableHeroHeaderForWidth:CGRectGetWidth(self.view.bounds)];
+    [self.view setNeedsLayout];
+    [self.collectionView.collectionViewLayout invalidateLayout];
+    [self.collectionView reloadData];
+    [self.tableView reloadData];
+}
+
+- (void)toggleSelectAllBooks {
+    NSArray<NSNumber *> *visible = [self visibleBookIds];
+    if (visible.count == 0) return;
+    BOOL allSelected = YES;
+    for (NSNumber *bid in visible) {
+        if (![self.selectedBookIds containsObject:bid]) {
+            allSelected = NO;
+            break;
+        }
+    }
+    if (allSelected) {
+        [self.selectedBookIds removeAllObjects];
+    } else {
+        [self.selectedBookIds addObjectsFromArray:visible];
+    }
+    [self updateSelectionBarAndTitle];
+    [self.collectionView reloadData];
+    [self.tableView reloadData];
+}
+
+- (NSArray<K93Book *> *)selectedBooksFromAll {
+    NSMutableArray<K93Book *> *out = [NSMutableArray array];
+    for (K93Book *b in self.allBooks) {
+        if (b.bookId > 0 && [self.selectedBookIds containsObject:@(b.bookId)]) {
+            [out addObject:b];
+        }
+    }
+    return out;
+}
+
+- (void)updateSelectionBarAndTitle {
+    NSUInteger selCount = self.selectedBookIds.count;
+    self.title = (selCount > 0)
+        ? [NSString stringWithFormat:@"%lu Selected", (unsigned long)selCount]
+        : @"Select Books";
+
+    NSArray<NSNumber *> *visible = [self visibleBookIds];
+    BOOL allVisibleSelected = (visible.count > 0);
+    for (NSNumber *bid in visible) {
+        if (![self.selectedBookIds containsObject:bid]) {
+            allVisibleSelected = NO;
+            break;
+        }
+    }
+    self.selectAllItem.title = allVisibleSelected ? @"Deselect All" : @"Select All";
+
+    BOOL hasSel = (selCount > 0);
+    self.selectionCollectionButton.enabled = hasSel;
+    self.selectionStatusButton.enabled = hasSel;
+    self.selectionDeleteButton.enabled = hasSel;
+
+    NSArray<K93Book *> *picked = [self selectedBooksFromAll];
+    BOOL allFinished = (picked.count > 0);
+    BOOL allUnread = (picked.count > 0);
+    for (K93Book *b in picked) {
+        if (b.readingStatus != K93ReadingStatusFinished) allFinished = NO;
+        if (b.readingStatus != K93ReadingStatusUnread) allUnread = NO;
+    }
+    if (allFinished) {
+        [self.selectionStatusButton setTitle:@"Mark Unread" forState:UIControlStateNormal];
+    } else if (allUnread) {
+        [self.selectionStatusButton setTitle:@"Mark Read" forState:UIControlStateNormal];
+    } else {
+        [self.selectionStatusButton setTitle:@"Mark Unread/Read" forState:UIControlStateNormal];
+    }
+}
+
+- (void)selectionCollectionTapped:(UIButton *)sender {
+    NSArray<NSNumber *> *ids = self.selectedBookIds.allObjects;
+    if (ids.count == 0) return;
+
+    K93Database *db = [K93Database sharedDatabase];
+    NSArray<K93Collection *> *cols = [db allCollections];
+    UIAlertController *sheet =
+        [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"Add %lu Books to Collection", (unsigned long)ids.count]
+                                            message:nil
+                                     preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak typeof(self) weakSelf = self;
+    for (K93Collection *c in cols) {
+        [sheet addAction:[UIAlertAction actionWithTitle:c.name
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *a) {
+            (void)a;
+            [db batchUpdateBookIds:ids
+                        seriesName:nil
+                     readingStatus:nil
+                    collectionName:c.name
+           resetProgressWhenUnread:NO
+                    alsoResetStats:NO];
+            [weakSelf reloadBooksFromDatabase];
+            [weakSelf exitSelectionMode];
+        }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"+ Create New Collection..."
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *a) {
+        (void)a;
+        UIAlertController *alert =
+            [UIAlertController alertControllerWithTitle:@"New Collection"
+                                                message:@"Create a collection and add selected books."
+                                         preferredStyle:UIAlertControllerStyleAlert];
+        [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+            tf.placeholder = @"Collection name";
+            tf.autocapitalizationType = UITextAutocapitalizationTypeWords;
+        }];
+        [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+        [alert addAction:[UIAlertAction actionWithTitle:@"Add" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a2) {
+            (void)a2;
+            NSString *name = [alert.textFields.firstObject.text stringByTrimmingCharactersInSet:
+                              [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (name.length == 0) return;
+            [db batchUpdateBookIds:ids
+                        seriesName:nil
+                     readingStatus:nil
+                    collectionName:name
+           resetProgressWhenUnread:NO
+                    alsoResetStats:NO];
+            [weakSelf reloadBooksFromDatabase];
+            [weakSelf exitSelectionMode];
+        }]];
+        [weakSelf presentViewController:alert animated:YES completion:nil];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.sourceView = sender;
+    sheet.popoverPresentationController.sourceRect = sender.bounds;
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)selectionStatusTapped:(UIButton *)sender {
+    NSArray<NSNumber *> *ids = self.selectedBookIds.allObjects;
+    if (ids.count == 0) return;
+
+    K93Database *db = [K93Database sharedDatabase];
+    UIAlertController *sheet =
+        [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"Update %lu Selected", (unsigned long)ids.count]
+                                            message:nil
+                                     preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak typeof(self) weakSelf = self;
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Mark as Read (Finished)"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *a) {
+        (void)a;
+        [db batchUpdateBookIds:ids
+                    seriesName:nil
+                 readingStatus:@(K93ReadingStatusFinished)
+                collectionName:nil
+       resetProgressWhenUnread:NO
+                alsoResetStats:NO];
+        [weakSelf reloadBooksFromDatabase];
+        [weakSelf exitSelectionMode];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Mark as Unread (Reset Progress)"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *a) {
+        (void)a;
+        [db batchUpdateBookIds:ids
+                    seriesName:nil
+                 readingStatus:@(K93ReadingStatusUnread)
+                collectionName:nil
+       resetProgressWhenUnread:YES
+                alsoResetStats:NO];
+        [weakSelf reloadBooksFromDatabase];
+        [weakSelf exitSelectionMode];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.sourceView = sender;
+    sheet.popoverPresentationController.sourceRect = sender.bounds;
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)selectionDeleteTapped:(UIButton *)sender {
+    (void)sender;
+    NSArray<K93Book *> *picked = [self selectedBooksFromAll];
+    if (picked.count == 0) return;
+
+    int64_t totalBytes = 0;
+    for (K93Book *b in picked) {
+        if (b.fileSize > 0) totalBytes += b.fileSize;
+    }
+
+    NSString *title = [NSString stringWithFormat:@"Delete %lu %@?",
+                       (unsigned long)picked.count,
+                       (picked.count == 1) ? @"Book" : @"Books"];
+    NSString *msg = [NSString stringWithFormat:@"Permanently delete %lu selected %@ (%@) from this iPad? This cannot be undone.",
+                     (unsigned long)picked.count,
+                     (picked.count == 1) ? @"item" : @"items",
+                     k93_formatFileSize(totalBytes)];
+    UIAlertController *alert =
+        [UIAlertController alertControllerWithTitle:title
+                                            message:msg
+                                     preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Delete" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+        (void)a;
+        K93AudiobookSession *session = [K93AudiobookSession sharedSession];
+        K93LibraryManager *mgr = [K93LibraryManager sharedManager];
+        for (K93Book *b in picked) {
+            if (session.hasActiveBook && [session.book.filePath isEqualToString:b.filePath]) {
+                [session closeSession];
+            }
+            NSError *err = nil;
+            [mgr deleteBook:b error:&err];
+        }
+        [weakSelf reloadBooksFromDatabase];
+        [weakSelf exitSelectionMode];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
 }
 
 - (void)openBook:(K93Book *)book {
@@ -2723,26 +3319,92 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
     [presenter presentViewController:alert animated:YES completion:nil];
 }
 
+- (void)beginLongPressHighlightOnTarget:(UIView *)animTarget borderView:(UIView *)borderView {
+    [self endLongPressHighlight];
+    if (!animTarget || !borderView) return;
+    self.pressedAnimTarget = animTarget;
+    self.pressedBorderTarget = borderView;
+    borderView.layer.borderWidth = 2.0;
+    borderView.layer.borderColor = self.currentTheme.accentColor.CGColor;
+    [UIView animateWithDuration:0.12
+                          delay:0.0
+                        options:(UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionCurveEaseOut)
+                     animations:^{
+        animTarget.transform = CGAffineTransformMakeScale(0.95, 0.95);
+    } completion:nil];
+}
+
+- (void)endLongPressHighlight {
+    UIView *animTarget = self.pressedAnimTarget;
+    UIView *borderView = self.pressedBorderTarget;
+    self.pressedAnimTarget = nil;
+    self.pressedBorderTarget = nil;
+    if (borderView) {
+        borderView.layer.borderWidth = 1.0 / [UIScreen mainScreen].scale;
+        borderView.layer.borderColor = self.currentTheme.borderColor.CGColor;
+    }
+    if (animTarget) {
+        [UIView animateWithDuration:0.15
+                              delay:0.0
+                            options:(UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionCurveEaseOut)
+                         animations:^{
+            animTarget.transform = CGAffineTransformIdentity;
+        } completion:nil];
+    }
+}
+
 - (void)handleGridLongPress:(UILongPressGestureRecognizer *)gr {
-    if (gr.state != UIGestureRecognizerStateBegan) return;
-    CGPoint pt = [gr locationInView:self.collectionView];
-    NSIndexPath *ip = [self.collectionView indexPathForItemAtPoint:pt];
-    if (!ip || (NSUInteger)ip.item >= self.shelfEntries.count) return;
-    UICollectionViewCell *cell = [self.collectionView cellForItemAtIndexPath:ip];
-    [self showEntryActionSheet:self.shelfEntries[(NSUInteger)ip.item]
-                    sourceRect:(cell ? cell.bounds : CGRectMake(pt.x, pt.y, 1.0, 1.0))
-                    sourceView:(cell ?: self.collectionView)];
+    if (self.isSelectionMode) {
+        if (gr.state == UIGestureRecognizerStateEnded ||
+            gr.state == UIGestureRecognizerStateCancelled ||
+            gr.state == UIGestureRecognizerStateFailed) {
+            [self endLongPressHighlight];
+        }
+        return;
+    }
+    if (gr.state == UIGestureRecognizerStateBegan) {
+        CGPoint pt = [gr locationInView:self.collectionView];
+        NSIndexPath *ip = [self.collectionView indexPathForItemAtPoint:pt];
+        if (!ip || (NSUInteger)ip.item >= self.shelfEntries.count) return;
+        K93BookGridCell *cell = (K93BookGridCell *)[self.collectionView cellForItemAtIndexPath:ip];
+        if ([cell isKindOfClass:[K93BookGridCell class]]) {
+            [self beginLongPressHighlightOnTarget:cell.coverFrameView borderView:cell.coverView];
+        }
+        [self showEntryActionSheet:self.shelfEntries[(NSUInteger)ip.item]
+                        sourceRect:(cell ? cell.bounds : CGRectMake(pt.x, pt.y, 1.0, 1.0))
+                        sourceView:(cell ?: self.collectionView)];
+    } else if (gr.state == UIGestureRecognizerStateEnded ||
+               gr.state == UIGestureRecognizerStateCancelled ||
+               gr.state == UIGestureRecognizerStateFailed) {
+        [self endLongPressHighlight];
+    }
 }
 
 - (void)handleListLongPress:(UILongPressGestureRecognizer *)gr {
-    if (gr.state != UIGestureRecognizerStateBegan) return;
-    CGPoint pt = [gr locationInView:self.tableView];
-    NSIndexPath *ip = [self.tableView indexPathForRowAtPoint:pt];
-    if (!ip || (NSUInteger)ip.row >= self.shelfEntries.count) return;
-    UITableViewCell *cell = [self.tableView cellForRowAtIndexPath:ip];
-    [self showEntryActionSheet:self.shelfEntries[(NSUInteger)ip.row]
-                    sourceRect:(cell ? cell.bounds : CGRectMake(pt.x, pt.y, 1.0, 1.0))
-                    sourceView:(cell ?: self.tableView)];
+    if (self.isSelectionMode) {
+        if (gr.state == UIGestureRecognizerStateEnded ||
+            gr.state == UIGestureRecognizerStateCancelled ||
+            gr.state == UIGestureRecognizerStateFailed) {
+            [self endLongPressHighlight];
+        }
+        return;
+    }
+    if (gr.state == UIGestureRecognizerStateBegan) {
+        CGPoint pt = [gr locationInView:self.tableView];
+        NSIndexPath *ip = [self.tableView indexPathForRowAtPoint:pt];
+        if (!ip || (NSUInteger)ip.row >= self.shelfEntries.count) return;
+        K93BookListCell *cell = (K93BookListCell *)[self.tableView cellForRowAtIndexPath:ip];
+        if ([cell isKindOfClass:[K93BookListCell class]]) {
+            [self beginLongPressHighlightOnTarget:cell.thumbFrameView borderView:cell.thumbView];
+        }
+        [self showEntryActionSheet:self.shelfEntries[(NSUInteger)ip.row]
+                        sourceRect:(cell ? cell.bounds : CGRectMake(pt.x, pt.y, 1.0, 1.0))
+                        sourceView:(cell ?: self.tableView)];
+    } else if (gr.state == UIGestureRecognizerStateEnded ||
+               gr.state == UIGestureRecognizerStateCancelled ||
+               gr.state == UIGestureRecognizerStateFailed) {
+        [self endLongPressHighlight];
+    }
 }
 
 #pragma mark - K93BookDetailsViewControllerDelegate
@@ -2888,7 +3550,7 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
 - (void)searchBar:(UISearchBar *)searchBar textDidChange:(NSString *)searchText {
     (void)searchBar;
     self.searchQuery = searchText ?: @"";
-    [self reloadBooksFromDatabase];
+    [self scheduleDebouncedSearch];
 }
 
 - (void)searchBarSearchButtonClicked:(UISearchBar *)searchBar {
@@ -2957,12 +3619,17 @@ referenceSizeForHeaderInSection:(NSInteger)section {
     }
     cell.progressValue = entry.progress;
     cell.percentLabel.text = [NSString stringWithFormat:@"%.0f%%", entry.progress * 100.0];
+    cell.selectionMode = self.isSelectionMode;
+    cell.itemSelected = self.isSelectionMode ? [self isEntrySelected:entry] : NO;
+    [cell updateSelectionAppearanceWithTheme:self.currentTheme
+                               selectedBadge:self.selectedBadgeImage
+                             unselectedBadge:self.unselectedBadgeImage];
     [cell setNeedsLayout];
 
     if (lead != nil) {
         __weak K93BookGridCell *weakCell = cell;
         [self loadCoverForBook:lead
-                    targetSize:CGSizeMake(168.0, 252.0)
+                    targetSize:CGSizeMake(240.0, 360.0)
                       intoView:cell.coverView
                  pathValidator:^BOOL(NSString *path) {
                      return [weakCell.representedPath isEqualToString:path];
@@ -3029,6 +3696,11 @@ referenceSizeForHeaderInSection:(NSInteger)section {
     cell.formatPill.text = entry.badgeText;
     cell.progressValue = entry.progress;
     cell.progressLabel.text = [NSString stringWithFormat:@"%.0f%%", entry.progress * 100.0];
+    cell.selectionMode = self.isSelectionMode;
+    cell.itemSelected = self.isSelectionMode ? [self isEntrySelected:entry] : NO;
+    [cell updateSelectionAppearanceWithTheme:self.currentTheme
+                               selectedBadge:self.selectedBadgeImage
+                             unselectedBadge:self.unselectedBadgeImage];
     [cell setNeedsLayout];
 
     if (lead != nil) {
@@ -3055,6 +3727,7 @@ referenceSizeForHeaderInSection:(NSInteger)section {
 
 - (BOOL)tableView:(UITableView *)tableView canEditRowAtIndexPath:(NSIndexPath *)indexPath {
     (void)tableView;
+    if (self.isSelectionMode) return NO;
     if ((NSUInteger)indexPath.row >= self.shelfEntries.count) return NO;
     K93ShelfEntry *entry = self.shelfEntries[(NSUInteger)indexPath.row];
     return (entry.kind == K93ShelfEntryKindBook || entry.kind == K93ShelfEntryKindCollection);

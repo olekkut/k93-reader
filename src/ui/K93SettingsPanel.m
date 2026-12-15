@@ -113,6 +113,8 @@ static UIImage *k93_settingsSunIcon(CGFloat size) {
 @property (nonatomic, strong) K93TouchTargetSwitch *rememberPerBookSwitch;
 @property (nonatomic, strong) UISegmentedControl *tapProfileControl;
 @property (nonatomic, strong) UILabel *tapProfileDescLabel;
+@property (nonatomic, strong) UISegmentedControl *rightEdgeGestureControl;
+@property (nonatomic, strong) UILabel *rightEdgeGestureDescLabel;
 
 @property (nonatomic, strong) NSMutableArray<UIButton *> *pdfCropButtons;
 @property (nonatomic, strong) UIButton *manualCropButton;
@@ -156,6 +158,7 @@ static UIImage *k93_settingsSunIcon(CGFloat size) {
         _showProgressBar = YES;
         _rememberPerBook = _settings.rememberPerBook;
         _tapProfile = [K93ReaderChrome savedTapProfile];
+        _rightEdgeGesture = [K93ReaderChrome savedRightEdgeGesture];
         _themeButtons = [NSMutableArray array];
         _fontButtons = [NSMutableArray array];
         _marginButtons = [NSMutableArray array];
@@ -227,6 +230,16 @@ static UIImage *k93_settingsSunIcon(CGFloat size) {
     }
     if (self.tapProfileDescLabel) {
         self.tapProfileDescLabel.text = [NSString stringWithUTF8String:k93_tap_profile_description(_tapProfile)];
+    }
+}
+
+- (void)setRightEdgeGesture:(K93RightEdgeGesture)rightEdgeGesture {
+    _rightEdgeGesture = k93_right_edge_gesture_normalize((int)rightEdgeGesture);
+    if (self.rightEdgeGestureControl) {
+        self.rightEdgeGestureControl.selectedSegmentIndex = (NSInteger)_rightEdgeGesture;
+    }
+    if (self.rightEdgeGestureDescLabel) {
+        self.rightEdgeGestureDescLabel.text = [NSString stringWithUTF8String:k93_right_edge_gesture_description(_rightEdgeGesture)];
     }
 }
 
@@ -747,6 +760,26 @@ static UIImage *k93_settingsSunIcon(CGFloat size) {
     self.tapProfileDescLabel.text = [NSString stringWithUTF8String:k93_tap_profile_description(self.tapProfile)];
     [c addSubview:self.tapProfileDescLabel];
 
+    /* Optional Right Screen-Edge Gesture (Off default / Font Size / Page Scrub) */
+    [self sectionLabelInView:c text:@"RIGHT-EDGE GESTURE" tag:128];
+    NSMutableArray<NSString *> *edgeTitles = [NSMutableArray arrayWithCapacity:K93RightEdgeGestureCount];
+    for (int i = 0; i < (int)K93RightEdgeGestureCount; i++) {
+        [edgeTitles addObject:[NSString stringWithUTF8String:k93_right_edge_gesture_name((K93RightEdgeGesture)i)]];
+    }
+    self.rightEdgeGestureControl = [[UISegmentedControl alloc] initWithItems:edgeTitles];
+    [self.rightEdgeGestureControl setTitleTextAttributes:@{ NSFontAttributeName: [UIFont systemFontOfSize:11.5] }
+                                                forState:UIControlStateNormal];
+    self.rightEdgeGestureControl.selectedSegmentIndex = (NSInteger)k93_right_edge_gesture_normalize((int)self.rightEdgeGesture);
+    [self.rightEdgeGestureControl addTarget:self action:@selector(rightEdgeGestureChanged:) forControlEvents:UIControlEventValueChanged];
+    [c addSubview:self.rightEdgeGestureControl];
+
+    self.rightEdgeGestureDescLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.rightEdgeGestureDescLabel.font = [UIFont systemFontOfSize:11.0];
+    self.rightEdgeGestureDescLabel.numberOfLines = 2;
+    self.rightEdgeGestureDescLabel.tag = 129;
+    self.rightEdgeGestureDescLabel.text = [NSString stringWithUTF8String:k93_right_edge_gesture_description(self.rightEdgeGesture)];
+    [c addSubview:self.rightEdgeGestureDescLabel];
+
     [self sectionLabelInView:c text:@"FOOTER" tag:126];
 
     K93TouchTargetSwitch *footerSw = nil;
@@ -1045,6 +1078,14 @@ static UIImage *k93_settingsSunIcon(CGFloat size) {
     self.tapProfileDescLabel.frame = CGRectMake(pad, y, innerW, 28.0);
     y += 32.0;
 
+    /* Right-Edge Gesture */
+    [c viewWithTag:128].frame = CGRectMake(pad, y, innerW, 16.0);
+    y += 20.0;
+    self.rightEdgeGestureControl.frame = CGRectMake(pad, y, innerW, kK93MinTouchSize);
+    y += kK93MinTouchSize + 4.0;
+    self.rightEdgeGestureDescLabel.frame = CGRectMake(pad, y, innerW, 26.0);
+    y += 30.0;
+
     [c viewWithTag:126].frame = CGRectMake(pad, y, innerW, 16.0);
     y += 20.0;
 
@@ -1189,6 +1230,7 @@ static UIImage *k93_settingsSunIcon(CGFloat size) {
     self.alignmentControl.tintColor = theme.accentColor;
     self.firstLineIndentControl.tintColor = theme.accentColor;
     self.tapProfileControl.tintColor = theme.accentColor;
+    self.rightEdgeGestureControl.tintColor = theme.accentColor;
     self.directionControl.tintColor = theme.accentColor;
 
     self.hyphenationSwitch.onTintColor = theme.accentColor;
@@ -1394,6 +1436,16 @@ static UIImage *k93_settingsSunIcon(CGFloat size) {
     self.tapProfileDescLabel.text = [NSString stringWithUTF8String:k93_tap_profile_description(profile)];
     if (self.onTapProfileChanged) {
         self.onTapProfileChanged(profile);
+    }
+}
+
+- (void)rightEdgeGestureChanged:(UISegmentedControl *)sender {
+    K93RightEdgeGesture mode = k93_right_edge_gesture_normalize((int)sender.selectedSegmentIndex);
+    _rightEdgeGesture = mode;
+    [K93ReaderChrome setSavedRightEdgeGesture:mode];
+    self.rightEdgeGestureDescLabel.text = [NSString stringWithUTF8String:k93_right_edge_gesture_description(mode)];
+    if (self.onRightEdgeGestureChanged) {
+        self.onRightEdgeGestureChanged(mode);
     }
 }
 

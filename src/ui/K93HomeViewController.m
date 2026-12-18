@@ -437,7 +437,7 @@ static NSString *k93_homeProgressCaption(K93Book *book) {
     [self.scrollView addSubview:self.goalsCard];
 
     self.arcTouchControl = [[UIControl alloc] initWithFrame:CGRectZero];
-    [self.arcTouchControl addTarget:self action:@selector(presentGoalSettingsPrompt) forControlEvents:UIControlEventTouchUpInside];
+    [self.arcTouchControl addTarget:self action:@selector(presentDailyGoalPicker) forControlEvents:UIControlEventTouchUpInside];
     self.arcTouchControl.accessibilityLabel = @"Edit Daily Reading Goal";
     [self.goalsCard addSubview:self.arcTouchControl];
 
@@ -484,7 +484,7 @@ static NSString *k93_homeProgressCaption(K93Book *book) {
     self.editGoalsButton = [UIButton buttonWithType:UIButtonTypeCustom];
     self.editGoalsButton.titleLabel.font = [UIFont fontWithName:@"HelveticaNeue-Medium" size:13.0f] ?: [UIFont systemFontOfSize:13.0f];
     self.editGoalsButton.contentHorizontalAlignment = UIControlContentHorizontalAlignmentRight;
-    [self.editGoalsButton addTarget:self action:@selector(presentGoalSettingsPrompt) forControlEvents:UIControlEventTouchUpInside];
+    [self.editGoalsButton addTarget:self action:@selector(presentYearlyBookGoalPicker) forControlEvents:UIControlEventTouchUpInside];
     [self.goalsCard addSubview:self.editGoalsButton];
 
     self.yearlySlotsScrollView = [[UIScrollView alloc] initWithFrame:CGRectZero];
@@ -508,7 +508,7 @@ static NSString *k93_homeProgressCaption(K93Book *book) {
 
     self.recentEmptyLabel = [[UILabel alloc] initWithFrame:CGRectZero];
     self.recentEmptyLabel.font = [UIFont fontWithName:@"HelveticaNeue" size:14.0f] ?: [UIFont systemFontOfSize:14.0f];
-    self.recentEmptyLabel.text = @"Add books via OPDS or Center to populate Recently Added.";
+    self.recentEmptyLabel.text = @"Add books via Discover or Web Server to populate Recently Added.";
     self.recentEmptyLabel.hidden = YES;
     [self.scrollView addSubview:self.recentEmptyLabel];
 
@@ -974,38 +974,79 @@ static NSString *k93_homeProgressCaption(K93Book *book) {
 
 #pragma mark - Actions
 
-- (void)presentGoalSettingsPrompt {
-    K93PromptFieldConfig *dailyField = [K93PromptFieldConfig fieldWithPlaceholder:@"Minutes per day (1-240)"
-                                                                      initialText:[NSString stringWithFormat:@"%ld", (long)self.dailyGoalMinutes]
-                                                                     keyboardType:UIKeyboardTypeNumberPad];
-    dailyField.label = @"Daily Reading Goal (minutes)";
-
-    K93PromptFieldConfig *yearlyField = [K93PromptFieldConfig fieldWithPlaceholder:@"Books per year (1-365)"
-                                                                       initialText:[NSString stringWithFormat:@"%ld", (long)self.yearlyBooksGoal]
-                                                                      keyboardType:UIKeyboardTypeNumberPad];
-    yearlyField.label = @"Books Read This Year Goal";
-
+- (void)presentYearlyBookGoalPicker {
     __weak typeof(self) weakSelf = self;
-    [K93ThemedPromptController presentTwoFieldPromptFrom:(self.parentViewController ?: self)
-                                                   title:@"Reading Goals"
-                                                 message:@"Set your daily reading target and annual books goal."
-                                              firstField:dailyField
-                                             secondField:yearlyField
-                                            confirmTitle:@"Save"
-                                                   theme:self.currentTheme
-                                                onSubmit:^(NSString *firstValue, NSString *secondValue) {
-        NSInteger d = [firstValue integerValue];
-        NSInteger y = [secondValue integerValue];
+    [K93ThemedNumberPickerController presentNumberPickerFrom:(self.parentViewController ?: self)
+                                                       title:@"Books Read This Year"
+                                                     message:@"Choose your annual reading target (1 to 365 books)."
+                                                minimumValue:1
+                                                maximumValue:365
+                                                initialValue:self.yearlyBooksGoal
+                                                 stepperStep:1
+                                                   unitLabel:@"books"
+                                                confirmTitle:@"Save"
+                                                       theme:self.currentTheme
+                                                   onConfirm:^(NSInteger value) {
+        NSInteger y = MAX(1, MIN(365, value));
         NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-        if (d >= 1 && d <= 240) {
-            [ud setInteger:d forKey:kK93DailyGoalDefaultsKey];
-        }
-        if (y >= 1 && y <= 365) {
-            [ud setInteger:y forKey:kK93YearlyGoalDefaultsKey];
-        }
+        [ud setInteger:y forKey:kK93YearlyGoalDefaultsKey];
         [ud synchronize];
         [weakSelf reloadHomeData];
     }];
+}
+
+- (void)presentDailyGoalPicker {
+    __weak typeof(self) weakSelf = self;
+    [K93ThemedNumberPickerController presentNumberPickerFrom:(self.parentViewController ?: self)
+                                                       title:@"Daily Reading Goal"
+                                                     message:@"Choose your daily target (1 to 240 minutes)."
+                                                minimumValue:1
+                                                maximumValue:240
+                                                initialValue:self.dailyGoalMinutes
+                                                 stepperStep:5
+                                                   unitLabel:@"minutes"
+                                                confirmTitle:@"Save"
+                                                       theme:self.currentTheme
+                                                   onConfirm:^(NSInteger value) {
+        NSInteger d = MAX(1, MIN(240, value));
+        NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+        [ud setInteger:d forKey:kK93DailyGoalDefaultsKey];
+        [ud synchronize];
+        [weakSelf reloadHomeData];
+    }];
+}
+
+- (void)presentGoalSettingsPrompt {
+    __weak typeof(self) weakSelf = self;
+    NSArray<K93MenuAction *> *actions = @[
+        [K93MenuAction actionWithTitle:@"Daily Reading Goal"
+                              subtitle:nil
+                            detailText:[NSString stringWithFormat:@"%ld min/day", (long)self.dailyGoalMinutes]
+                              iconName:@"clock"
+                                 style:K93MenuActionStyleDefault
+                               checked:NO
+                               handler:^{
+            [weakSelf presentDailyGoalPicker];
+        }],
+        [K93MenuAction actionWithTitle:@"Books Read This Year"
+                              subtitle:nil
+                            detailText:[NSString stringWithFormat:@"%ld %@", (long)self.yearlyBooksGoal, (self.yearlyBooksGoal == 1 ? @"book" : @"books")]
+                              iconName:@"book"
+                                 style:K93MenuActionStyleDefault
+                               checked:NO
+                               handler:^{
+            [weakSelf presentYearlyBookGoalPicker];
+        }],
+        [K93MenuAction cancelActionWithTitle:@"Cancel" handler:nil]
+    ];
+
+    [K93ThemedMenuController presentMenuFrom:(self.parentViewController ?: self)
+                                       title:@"Reading Goals"
+                                     message:@"Adjust your daily minutes or yearly books target."
+                                     actions:actions
+                                  sourceView:nil
+                                  sourceRect:CGRectZero
+                                       theme:self.currentTheme];
 }
 
 - (void)handleContinueCardTap:(K93HomeContinueCard *)sender {

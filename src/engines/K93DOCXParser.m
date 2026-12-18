@@ -32,6 +32,11 @@ static NSData *K93DOCXZipReadEntry(mz_zip_archive *zip, NSString *entryPath) {
     }
     if (idx < 0) return nil;
 
+    mz_zip_archive_file_stat fstat;
+    if (!mz_zip_reader_file_stat(zip, (mz_uint)idx, &fstat) ||
+        fstat.m_uncomp_size > (32ULL * 1024ULL * 1024ULL)) {
+        return nil;
+    }
     size_t uncompSize = 0;
     void *ptr = mz_zip_reader_extract_to_heap(zip, (mz_uint)idx, &uncompSize, 0);
     if (ptr == NULL) return nil;

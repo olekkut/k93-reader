@@ -48,12 +48,16 @@ typedef struct {
     void                *user_data;
 } k93_mp_callbacks_t;
 
+/*
+ * Reader file-streaming multipart parser functions use the `k93r_multipart_*` prefix
+ * on the 3 symbols whose names overlap with K93ApplianceKit's buffer-only K93HTTPParser.h.
+ */
 /* Extract boundary parameter from a Content-Type header value
  * (e.g. "multipart/form-data; boundary=----WebKitFormBoundaryXYZ").
  * Returns 0 on success, negative on error. */
-int k93_multipart_extract_boundary(const char *content_type,
-                                   char *out_boundary,
-                                   size_t out_size);
+int k93r_multipart_extract_boundary(const char *content_type,
+                                    char *out_boundary,
+                                    size_t out_size);
 
 /* Sanitize a user-supplied filename to prevent path traversal and invalid
  * filesystem characters while preserving valid UTF-8 characters.
@@ -75,14 +79,14 @@ k93_multipart_parser_t *k93_multipart_create(const char *boundary,
 /* Feed an arbitrary chunk of request body bytes into the parser.
  * Returns K93_MP_OK (need more data), K93_MP_DONE (final boundary reached),
  * or a negative k93_mp_status_t error code. */
-k93_mp_status_t k93_multipart_feed(k93_multipart_parser_t *parser,
-                                   const uint8_t *data,
-                                   size_t len);
+k93_mp_status_t k93r_multipart_feed(k93_multipart_parser_t *parser,
+                                    const uint8_t *data,
+                                    size_t len);
 
 /* Finalize parsing after EOF on input stream.
  * Returns K93_MP_DONE if the closing boundary was seen cleanly, or
  * K93_MP_ERR_MALFORMED if truncated (and removes any incomplete temp file). */
-k93_mp_status_t k93_multipart_finish(k93_multipart_parser_t *parser);
+k93_mp_status_t k93r_multipart_finish(k93_multipart_parser_t *parser);
 
 /* Query summary of the most recently completed uploaded file. */
 size_t k93_multipart_files_completed(const k93_multipart_parser_t *parser);

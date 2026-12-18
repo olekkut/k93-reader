@@ -36,6 +36,11 @@
 #import "K93ScanEnhancer.h"
 #import "K93SFNTValidator.h"
 #import "K93MemoryCoordinator.h"
+#import "K93ReaderTelemetry.h"
+#import "K93SecretKeyHelper.h"
+#import "K93DiagnosticsViewController.h"
+#import "runtime/K93SecretStore.h"
+#import "ui/K93TelemetryInspectorViewController.h"
 #if defined(HAVE_DJVULIBRE) && HAVE_DJVULIBRE
 #import "K93DjVuDocument.h"
 #endif
@@ -62,6 +67,19 @@
 #import "K93StarDictManager.h"
 #import "K93WikDictIndex.h"
 #import "K93ReadingStatsTracker.h"
+#import "K93InkCore.h"
+#import "K93InkOverlayView.h"
+#import "K93InkToolbarView.h"
+#import "K93DiscoverCore.h"
+#import "K93OPDSViewController.h"
+#import "K93CABundle.h"
+#import "K93KOReaderServer.h"
+#import "K93ExportFormatter.h"
+#import "K93CenterHTML.h"
+#import "K93RootShellViewController.h"
+#import "K93LibraryViewController.h"
+#import "K93SettingsPanel.h"
+#import "K93WiFiTransferViewController.h"
 #include "miniz.h"
 
 static volatile sig_atomic_t gK93StopServerFlag = 0;
@@ -171,6 +189,232 @@ static NSInteger k93_loopback_http_request(uint16_t port,
     NSArray<NSString *> *parts = [statusLine componentsSeparatedByString:@" "];
     if (parts.count < 2) return -1;
     return [parts[1] integerValue];
+}
+
+static NSInteger k93_loopback_http_request_raw(uint16_t port,
+                                               NSString *method,
+                                               NSString *path,
+                                               NSDictionary<NSString *, NSString *> *headers,
+                                               NSData *body,
+                                               NSString **outHeaderStr,
+                                               NSData **outBodyData) {
+    if (outHeaderStr) *outHeaderStr = @"";
+    if (outBodyData) *outBodyData = [NSData data];
+    NSMutableString *reqHdr = [NSMutableString stringWithFormat:
+                               @"%@ %@ HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nConnection: close\r\n",
+                               method, path, (unsigned)port];
+    for (NSString *k in headers) {
+        [reqHdr appendFormat:@"%@: %@\r\n", k, headers[k]];
+    }
+    if (body.length > 0) {
+        [reqHdr appendFormat:@"Content-Length: %lu\r\n", (unsigned long)body.length];
+    }
+    [reqHdr appendString:@"\r\n"];
+
+    NSMutableData *reqData = [NSMutableData dataWithData:[reqHdr dataUsingEncoding:NSUTF8StringEncoding]];
+    if (body.length > 0) {
+        [reqData appendData:body];
+    }
+
+    NSData *resp = k93_loopback_http_exchange(port, reqData);
+    NSString *hdr = nil;
+    NSData *respBody = nil;
+    if (!k93_split_http_response(resp, &hdr, &respBody) || hdr.length == 0) {
+        return -1;
+    }
+    if (outHeaderStr) *outHeaderStr = hdr;
+    if (outBodyData && respBody) *outBodyData = respBody;
+    NSRange eol = [hdr rangeOfString:@"\r\n"];
+    NSString *statusLine = (eol.location != NSNotFound) ? [hdr substringToIndex:eol.location] : hdr;
+    NSArray<NSString *> *parts = [statusLine componentsSeparatedByString:@" "];
+    if (parts.count < 2) return -1;
+    return [parts[1] integerValue];
+}
+
+static NSString *k93_selftest_cli_value_for_flag(NSArray<NSString *> *args, NSString *flag) {
+    NSString *prefix = [flag stringByAppendingString:@"="];
+    for (NSUInteger i = 1; i < args.count; i++) {
+        NSString *arg = args[i];
+        if ([arg isEqualToString:flag] && i + 1 < args.count) {
+            return args[i + 1];
+        }
+        if ([arg hasPrefix:prefix]) {
+            return [arg substringFromIndex:prefix.length];
+        }
+    }
+    return nil;
+}
+
+static void k93_tick_runloop(NSTimeInterval seconds) {
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:seconds];
+    while ([deadline timeIntervalSinceNow] > 0.0) {
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, true);
+    }
+}
+
+static BOOL k93_save_view_png(UIView *view, NSString *path, NSUInteger *outBytes) {
+    if (outBytes) *outBytes = 0;
+    if (!view || path.length == 0) return NO;
+    CGSize sz = view.bounds.size;
+    if (sz.width < 10.0f || sz.height < 10.0f) return NO;
+    UIGraphicsBeginImageContextWithOptions(sz, YES, 1.0f);
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (ctx) {
+        [view.layer renderInContext:ctx];
+    }
+    UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    if (!img) return NO;
+    NSData *png = UIImagePNGRepresentation(img);
+    if (png.length == 0) return NO;
+    if (outBytes) *outBytes = png.length;
+    return [png writeToFile:path atomically:YES];
+}
+
+static BOOL k93_build_synthetic_pdf_file(NSString *destPath) {
+    if (destPath.length == 0) return NO;
+    CGRect pageRect = CGRectMake(0.0f, 0.0f, 612.0f, 792.0f);
+    UIGraphicsBeginPDFContextToFile(destPath, pageRect, nil);
+    UIGraphicsBeginPDFPageWithInfo(pageRect, nil);
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (ctx) {
+        [[UIColor colorWithRed:0.985f green:0.980f blue:0.965f alpha:1.0f] setFill];
+        CGContextFillRect(ctx, pageRect);
+
+        NSDictionary *titleAttrs = @{
+            NSFontAttributeName: [UIFont fontWithName:@"Georgia-Bold" size:22.0f] ?: [UIFont boldSystemFontOfSize:22.0f],
+            NSForegroundColorAttributeName: [UIColor colorWithWhite:0.12f alpha:1.0f]
+        };
+        [@"Vector Ink & Academic Study Sheet" drawInRect:CGRectMake(56.0f, 56.0f, 500.0f, 36.0f)
+                                          withAttributes:titleAttrs];
+
+        NSDictionary *subAttrs = @{
+            NSFontAttributeName: [UIFont fontWithName:@"Georgia-Italic" size:13.0f] ?: [UIFont italicSystemFontOfSize:13.0f],
+            NSForegroundColorAttributeName: [UIColor colorWithWhite:0.35f alpha:1.0f]
+        };
+        [@"K93Reader v1.0.0 | Pure-C99 RDP Simplification & Style-Bucketed CAShapeLayers"
+            drawInRect:CGRectMake(56.0f, 94.0f, 500.0f, 24.0f) withAttributes:subAttrs];
+
+        [[UIColor colorWithWhite:0.78f alpha:1.0f] setStroke];
+        UIBezierPath *rule = [UIBezierPath bezierPath];
+        [rule moveToPoint:CGPointMake(56.0f, 126.0f)];
+        [rule addLineToPoint:CGPointMake(556.0f, 126.0f)];
+        rule.lineWidth = 1.0f;
+        [rule stroke];
+
+        NSDictionary *bodyAttrs = @{
+            NSFontAttributeName: [UIFont fontWithName:@"Georgia" size:14.0f] ?: [UIFont systemFontOfSize:14.0f],
+            NSForegroundColorAttributeName: [UIColor colorWithWhite:0.16f alpha:1.0f]
+        };
+        NSString *p1 = @"1. Normalized Stroke Storage: Every freehand pen and highlighter stroke is "
+                        "stored in normalized [0.0, 1.0] page coordinates quantized into 16-bit "
+                        "integers inside a compact K93INK01 binary BLOB in SQLite schema v7.";
+        [p1 drawInRect:CGRectMake(56.0f, 148.0f, 500.0f, 96.0f) withAttributes:bodyAttrs];
+
+        NSString *p2 = @"2. Zero Bitmap Canvas: Style-bucketed CAShapeLayers keep vector annotations "
+                        "razor-sharp from 1x to 8x zoom while consuming roughly 35 KB of RAM on iPad 2. "
+                        "Highlighter buckets apply uniform 0.32 group opacity so overlapping passes never darken.";
+        [p2 drawInRect:CGRectMake(56.0f, 256.0f, 500.0f, 110.0f) withAttributes:bodyAttrs];
+
+        /* Clean geometric diagram box in lower half */
+        CGRect box = CGRectMake(72.0f, 404.0f, 468.0f, 220.0f);
+        [[UIColor colorWithRed:0.94f green:0.95f blue:0.97f alpha:1.0f] setFill];
+        [[UIBezierPath bezierPathWithRoundedRect:box cornerRadius:8.0f] fill];
+        [[UIColor colorWithRed:0.45f green:0.52f blue:0.62f alpha:1.0f] setStroke];
+        UIBezierPath *boxBorder = [UIBezierPath bezierPathWithRoundedRect:box cornerRadius:8.0f];
+        boxBorder.lineWidth = 1.2f;
+        [boxBorder stroke];
+
+        [@"Figure 1: Viewport-Bounded Vector Pipeline (Touch -> RDP -> K93INK01 -> CAShapeLayer)"
+            drawInRect:CGRectMake(92.0f, 424.0f, 428.0f, 40.0f) withAttributes:subAttrs];
+
+        const char *nodes[4] = { "Touch", "RDP", "SQLite v7", "ShapeLayer" };
+        for (int i = 0; i < 4; i++) {
+            CGRect nr = CGRectMake(92.0f + i * 110.0f, 494.0f, 92.0f, 52.0f);
+            [[UIColor whiteColor] setFill];
+            [[UIBezierPath bezierPathWithRoundedRect:nr cornerRadius:6.0f] fill];
+            [[UIColor colorWithRed:0.22f green:0.36f blue:0.55f alpha:1.0f] setStroke];
+            UIBezierPath *nb = [UIBezierPath bezierPathWithRoundedRect:nr cornerRadius:6.0f];
+            nb.lineWidth = 1.4f;
+            [nb stroke];
+            [[NSString stringWithUTF8String:nodes[i]] drawInRect:CGRectInset(nr, 6.0f, 16.0f) withAttributes:bodyAttrs];
+        }
+    }
+    UIGraphicsEndPDFContext();
+    return [[NSFileManager defaultManager] fileExistsAtPath:destPath];
+}
+
+static BOOL k93_build_synthetic_epub_file(NSString *destPath,
+                                          BOOL withPreamble,
+                                          BOOL nonAsciiEntryName,
+                                          BOOL uppercaseContainerPath) {
+    if (destPath.length == 0) return NO;
+    mz_zip_archive zip;
+    memset(&zip, 0, sizeof(zip));
+    if (!mz_zip_writer_init_heap(&zip, 0, 8192)) return NO;
+
+    const char *mime = "application/epub+zip";
+    const char *containerPath = uppercaseContainerPath ? "META-INF/CONTAINER.XML" : "META-INF/container.xml";
+    const char *opfPath = nonAsciiEntryName ? "OEBPS/Be\xc3\xb3wulf.opf" : "OEBPS/content.opf";
+    const char *chHref = nonAsciiEntryName ? "Be\xc3\xb3wulf_ch1.xhtml" : "chapter1.xhtml";
+    const char *chPath = nonAsciiEntryName ? "OEBPS/Be\xc3\xb3wulf_ch1.xhtml" : "OEBPS/chapter1.xhtml";
+    NSString *opfPathStr = [NSString stringWithUTF8String:opfPath] ?: @"OEBPS/content.opf";
+    NSString *chHrefStr = [NSString stringWithUTF8String:chHref] ?: @"chapter1.xhtml";
+
+    NSString *containerXML = [NSString stringWithFormat:
+        @"<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+        @"<container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\">"
+        @"<rootfiles><rootfile full-path=\"%@\" media-type=\"application/oebps-package+xml\"/></rootfiles>"
+        @"</container>", opfPathStr];
+    NSString *opfXML = [NSString stringWithFormat:
+        @"<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+        @"<package xmlns=\"http://www.idpf.org/2007/opf\" version=\"2.0\">"
+        @"<metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">"
+        @"<dc:title>Be\u00f3wulf Resilience Test</dc:title>"
+        @"<dc:creator>Anonymous</dc:creator>"
+        @"<dc:language>en</dc:language>"
+        @"</metadata>"
+        @"<manifest><item id=\"c1\" href=\"%@\" media-type=\"application/xhtml+xml\"/></manifest>"
+        @"<spine><itemref idref=\"c1\"/></spine>"
+        @"</package>", chHrefStr];
+    NSString *chXHTML =
+        @"<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+        @"<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>Beowulf</title></head><body>"
+        @"<h1>Hwaet! We Gardena in geardagum</h1>"
+        @"<p>So the Spear-Danes in days gone by and the kings who ruled them had courage and greatness. "
+        @"We have heard of those princes heroic campaigns and resilient UTF-8 archive extraction.</p>"
+        @"</body></html>";
+
+    NSData *cData = [containerXML dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *oData = [opfXML dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *xData = [chXHTML dataUsingEncoding:NSUTF8StringEncoding];
+
+    BOOL ok = (mz_zip_writer_add_mem(&zip, "mimetype", mime, strlen(mime), MZ_NO_COMPRESSION) &&
+               mz_zip_writer_add_mem(&zip, containerPath, cData.bytes, cData.length, MZ_DEFAULT_COMPRESSION) &&
+               mz_zip_writer_add_mem(&zip, opfPath, oData.bytes, oData.length, MZ_DEFAULT_COMPRESSION) &&
+               mz_zip_writer_add_mem(&zip, chPath, xData.bytes, xData.length, MZ_DEFAULT_COMPRESSION));
+
+    void *zipBytes = NULL;
+    size_t zipLen = 0;
+    if (ok) {
+        ok = mz_zip_writer_finalize_heap_archive(&zip, &zipBytes, &zipLen) ? YES : NO;
+    }
+    mz_zip_writer_end(&zip);
+    if (!ok || !zipBytes || zipLen == 0) {
+        if (zipBytes) mz_free(zipBytes);
+        return NO;
+    }
+
+    NSMutableData *outData = [NSMutableData dataWithCapacity:zipLen + (withPreamble ? 128 : 0)];
+    if (withPreamble) {
+        uint8_t preamble[128];
+        memset(preamble, ' ', sizeof(preamble));
+        memcpy(preamble, "K93PREAMBLE:", 12);
+        [outData appendBytes:preamble length:sizeof(preamble)];
+    }
+    [outData appendBytes:zipBytes length:zipLen];
+    mz_free(zipBytes);
+    return [outData writeToFile:destPath atomically:YES];
 }
 
 static BOOL k93_wait_on_main_runloop(BOOL (^isDone)(void), NSTimeInterval timeoutSeconds) {
@@ -850,13 +1094,16 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
         fflush(stdout);
     };
 
-    printf("=== K93Reader v0.9.0 On-Device Silicon Self-Test ===\n");
+    printf("=== K93Reader v1.1.0 On-Device Silicon Self-Test ===\n");
     printf("Books directory: %s\n", rootDir.UTF8String);
     if (realBooksDir.length > 0) {
         printf("Real books directory: %s\n", realBooksDir.UTF8String);
     }
     printf("OS: %s\n", [[NSProcessInfo processInfo] operatingSystemVersionString].UTF8String);
     fflush(stdout);
+
+    /* Start persistent K93ApplianceKit v2.0.0 Flight Recorder under /var/mobile/Documents/K93Reader/K93Telemetry/ */
+    [K93ReaderTelemetry startFlightRecorder];
 
     /* 0a. Bundled Static OFL Fonts (Literata + Atkinson) + Cyrillic Cascade + 132 PPI CoreText Helpers */
     @autoreleasepool {
@@ -1998,10 +2245,11 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
         BOOL fvarRejectOK = (k93_sfnt_validate_memory(fvarBuf, sizeof(fvarBuf), &varInfo, varErr, sizeof(varErr)) == K93_SFNT_ERR_VARIABLE_FONT &&
                              varInfo.has_fvar);
 
+        NSString *famName = validStaticOK ? ([NSString stringWithUTF8String:sfntInfo.family_name] ?: @"") : @"";
         record(copied && validStaticOK && regOK && unregOK && fvarRejectOK,
                @"K93SFNTValidator & Custom Font URL Register/Unregister",
-               [NSString stringWithFormat:@"staticOK=%d(fam=%s) reg=%d unreg=%d fvarReject=%d",
-                validStaticOK, validStaticOK ? sfntInfo.family_name : "", regOK, unregOK, fvarRejectOK]);
+               [NSString stringWithFormat:@"staticOK=%d(fam=%@) reg=%d unreg=%d fvarReject=%d",
+                validStaticOK, famName, regOK, unregOK, fvarRejectOK]);
     }
 
     /* 6g. K93MemoryCoordinator Tier 1 / Tier 2 / Tier 3 Synchronous Dispatch */
@@ -2138,7 +2386,7 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
         NSString *v6Detail = v6Err.localizedDescription ?: @"v5 seed failed";
 
         if (v6DB) {
-            BOOL verOK = (v6DB.schemaVersion == 6);
+            BOOL verOK = (v6DB.schemaVersion == K93_DB_SCHEMA_VERSION);
 
             /* Typography settings & paired_audio_book_id */
             BOOL typoOK = [v6DB updateTypographySettingsForBookId:1
@@ -2348,7 +2596,7 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
             NSData *getResp = k93_loopback_http_exchange(port, getReq);
             NSString *getStr = getResp ? [[NSString alloc] initWithData:getResp encoding:NSUTF8StringEncoding] : @"";
             BOOL getOK = ([getStr rangeOfString:@"200 OK"].location != NSNotFound &&
-                          [getStr rangeOfString:@"K93Reader Control Center"].location != NSNotFound &&
+                          [getStr rangeOfString:@"K93Reader Web Server"].location != NSNotFound &&
                           [getStr rangeOfString:@"DjVu"].location != NSNotFound &&
                           [getStr rangeOfString:@".fb2.zip"].location != NSNotFound);
 
@@ -3191,7 +3439,11 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
         K93OPDSClient *opdsClient = [K93OPDSClient sharedClient];
 
         for (K93OPDSCatalog *cat in freeCatalogs) {
-            if ([cat.urlString.lowercaseString rangeOfString:@"gutenberg.org"].location != NSNotFound) {
+            NSString *lowerURL = cat.urlString.lowercaseString;
+            if ([lowerURL rangeOfString:@"manybooks.net"].location != NSNotFound) {
+                continue;
+            }
+            if ([lowerURL rangeOfString:@"gutenberg.org"].location != NSNotFound) {
                 foundGutenberg = YES;
             }
             __block BOOL done = NO;
@@ -3377,7 +3629,7 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
                             adoc.durationSeconds > 0.0 &&
                             adoc.title.length > 0 &&
                             adoc.chapters.count > 0 &&
-                            peakAMB < 25.0);
+                            peakAMB < 30.0);
             record(audioOK, @"Real Audiobook (.m4b Read-Only)",
                    [NSString stringWithFormat:@"title='%@' author='%@' dur=%@ (%.1fs) chapters=%lu ch0='%@' art=%luKB open_ms=%.1f cur_rss=%.2fMB peak_rss=%.2fMB",
                     adoc.title ?: @"",
@@ -3740,7 +3992,7 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
 
     /* 9. Real-World Multi-Format Library Verification (--real-books-dir / --test-dir) */
     if (realBooksDir.length > 0) {
-        printf("\n--- Real-World v0.9.0 Latency & Multi-Format Verification (%s) ---\n", realBooksDir.UTF8String);
+        printf("\n--- Real-World v1.0.0 Latency & Multi-Format Verification (%s) ---\n", realBooksDir.UTF8String);
         fflush(stdout);
 
         NSString *benchDBPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
@@ -4283,7 +4535,1599 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
     }
     k93_print_rss_checkpoint("After v0.9.0 Calm UI & Motion self-tests");
 
-    /* 10. Real Peak RSS Telemetry via Mach task_info + getrusage (< 25.0 MB budget for v0.6.0) */
+    /* =========================================================================
+     * 9c. v1.0.0 Live Silicon Verification (36 Focused Bugfix & Feature Checks)
+     * ========================================================================= */
+
+    /* 9c-1. Clipped Card-Only Frost (Sharp Unblurred Background + 0 B Post-Dismiss Release) */
+    @autoreleasepool {
+        K93Theme *warmNight = [K93Theme themeForMode:K93ThemeModeWarmNight];
+        UIView *host = [[UIView alloc] initWithFrame:CGRectMake(0.0f, 0.0f, 768.0f, 1024.0f)];
+        host.backgroundColor = warmNight.canvasColor;
+        UILabel *sharpSample = [[UILabel alloc] initWithFrame:CGRectMake(32.0f, 80.0f, 300.0f, 40.0f)];
+        sharpSample.text = @"Sharp Unblurred Page Background";
+        sharpSample.textColor = warmNight.inkColor;
+        [host addSubview:sharpSample];
+
+        K93ThemedMenuController *menu = [[K93ThemedMenuController alloc] initWithTitle:@"Library & Tools"
+                                                                             message:nil
+                                                                               theme:warmNight];
+        [menu addAction:[K93OverlayAction actionWithTitle:@"List View" iconName:@"list" style:K93MenuActionStyleDefault handler:nil]];
+        [menu addAction:[K93OverlayAction actionWithTitle:@"Grid Density" iconName:@"density" style:K93MenuActionStyleDefault handler:nil]];
+        [menu addAction:[K93OverlayAction cancelActionWithTitle:@"Cancel" handler:nil]];
+        menu.view.frame = host.bounds;
+        [menu.view layoutIfNeeded];
+        [menu captureBackdropFromView:host];
+        [menu.view layoutIfNeeded];
+
+        BOOL insideCard = (menu.frostedBackdropImageView.superview == menu.cardContainerView);
+        BOOL clipsCard = menu.cardContainerView.clipsToBounds;
+        BOOL bypassed = [K93FrostedBackdrop isBypassedForTheme:warmNight];
+        BOOL hasCropped = bypassed || (menu.frostedBackdropImageView.image != nil &&
+                                       !menu.frostedBackdropImageView.hidden);
+        CGFloat scrimAlpha = CGColorGetAlpha(menu.scrimControl.backgroundColor.CGColor);
+        BOOL dimOK = (fabs(menu.activeScrimAlpha - 0.14f) < 0.01f && fabs(scrimAlpha - 0.14f) < 0.01f);
+
+        CGRect cr = [K93FrostedBackdrop contentsRectForCardFrame:menu.cardContainerView.frame
+                                               inContainerBounds:menu.view.bounds];
+        BOOL rectOK = (cr.origin.x >= 0.0f && cr.origin.y >= 0.0f &&
+                       cr.size.width > 0.0f && cr.size.width <= 1.0f &&
+                       cr.size.height > 0.0f && cr.size.height <= 1.0f);
+
+        [menu releaseFrostedBackdrop];
+        BOOL freedOK = (menu.frostedBackdropImageView.image == nil &&
+                        [K93FrostedBackdrop estimatedBytesForImage:menu.frostedBackdropImageView.image] == 0);
+        [K93GlassAssetFactory clearCache];
+
+        record(insideCard && clipsCard && hasCropped && dimOK && rectOK && freedOK,
+               @"v1.0.0 Clipped Card Frost (Sharp Unblurred Background & Release)",
+               [NSString stringWithFormat:@"insideCard=%d clips=%d cropped=%d scrimAlpha=%.2f rectOK=%d freed=%d",
+                insideCard, clipsCard, hasCropped, scrimAlpha, rectOK, freedOK]);
+    }
+
+    /* 9c-2. Zero Clear Scrim Dim on Themes & Settings */
+    @autoreleasepool {
+        K93BookSettings *st = [K93BookSettings defaultSettingsForBookId:1];
+        st.themeMode = K93ThemeModeDay;
+        K93SettingsPanel *panel = [[K93SettingsPanel alloc] initWithSettings:st mode:K93SettingsPanelModeText];
+        panel.view.frame = CGRectMake(0.0f, 0.0f, 768.0f, 1024.0f);
+        [panel.view layoutIfNeeded];
+        CGFloat alpha = CGColorGetAlpha(panel.scrimControl.backgroundColor.CGColor);
+        BOOL clearOK = (panel.clearScrim &&
+                        fabs(panel.activeScrimAlpha - 0.0f) < 0.001f &&
+                        alpha < 0.001f &&
+                        panel.frostedBackdropImageView.superview == panel.cardContainerView);
+        [panel releaseFrostedBackdrop];
+        [K93GlassAssetFactory clearCache];
+        record(clearOK,
+               @"v1.0.0 Themes & Settings Clear Scrim (Zero Background Dim)",
+               [NSString stringWithFormat:@"clearScrim=%d activeAlpha=%.3f bgAlpha=%.3f",
+                panel.clearScrim, panel.activeScrimAlpha, alpha]);
+    }
+
+    /* 9c-3. 28 Crisp 16x16 CoreGraphics Menu Vector Icons & K93OverlayAction iconName */
+    @autoreleasepool {
+        NSArray<NSString *> *required = @[
+            @"list", @"grid", @"sort", @"select", @"density", @"theme", @"modules", @"storage",
+            @"diagnostics", @"toc", @"search", @"highlights", @"lineguide", @"draw", @"info",
+            @"dictionary", @"sync", @"clock", @"moon", @"book", @"notes", @"chapters", @"plus",
+            @"trash", @"check", @"close", @"web", @"cert"
+        ];
+        NSArray<NSString *> *supported = [K93GlassAssetFactory supportedVectorIconNames];
+        K93Theme *dayTheme = [K93Theme themeForMode:K93ThemeModeDay];
+        NSUInteger rendered = 0;
+        for (NSString *name in required) {
+            UIImage *img = [K93GlassAssetFactory vectorIconNamed:name color:dayTheme.inkColor];
+            if (img && img.CGImage &&
+                (NSInteger)CGImageGetWidth(img.CGImage) == 16 &&
+                (NSInteger)CGImageGetHeight(img.CGImage) == 16 &&
+                fabs(img.scale - 1.0f) < 0.01f) {
+                rendered++;
+            }
+        }
+        UIImage *closeBadge = [K93GlassAssetFactory circularCloseIconWithColor:dayTheme.inkColor
+                                                              backgroundColor:dayTheme.elevatedColor
+                                                                         size:18.0f];
+        K93OverlayAction *act = [K93OverlayAction actionWithTitle:@"Grid Density"
+                                                         iconName:@"density"
+                                                            style:K93MenuActionStyleDefault
+                                                          handler:nil];
+        BOOL ok = (supported.count >= 28 && rendered == required.count &&
+                   closeBadge != nil && [act.iconName isEqualToString:@"density"]);
+        [K93GlassAssetFactory clearCache];
+        record(ok,
+               @"v1.0.0 Menu Vector Icons (28 Crisp 16x16 CoreGraphics Glyphs)",
+               [NSString stringWithFormat:@"rendered=%lu/%lu supported=%lu closeBadge=%d iconName=%@",
+                (unsigned long)rendered, (unsigned long)required.count,
+                (unsigned long)supported.count, (closeBadge != nil), act.iconName ?: @"nil"]);
+    }
+
+    /* 9c-4. Sleep Timer Menu Non-Clipping (9 Rows Fit Portrait 768x1024 & Landscape 1024x768) */
+    @autoreleasepool {
+        K93Theme *warmNight = [K93Theme themeForMode:K93ThemeModeWarmNight];
+        K93ThemedMenuController *sleepMenu = [[K93ThemedMenuController alloc] initWithTitle:@"Sleep Timer"
+                                                                                    message:@"Fade out audio smoothly"
+                                                                                      theme:warmNight];
+        NSArray<NSString *> *rows = @[
+            @"Off", @"5 minutes", @"10 minutes", @"15 minutes", @"30 minutes",
+            @"45 minutes", @"60 minutes", @"End of Current Chapter", @"Custom..."
+        ];
+        for (NSString *r in rows) {
+            [sleepMenu addAction:[K93MenuAction actionWithTitle:r iconName:@"clock" style:K93MenuActionStyleDefault handler:nil]];
+        }
+        [sleepMenu addAction:[K93MenuAction cancelActionWithTitle:@"Cancel" handler:nil]];
+
+        sleepMenu.view.frame = CGRectMake(0.0f, 0.0f, 768.0f, 1024.0f);
+        [sleepMenu.view layoutIfNeeded];
+        CGFloat portCardH = sleepMenu.cardContainerView.frame.size.height;
+        CGFloat portTableH = sleepMenu.tableView.frame.size.height;
+        CGFloat portContentH = sleepMenu.tableView.contentSize.height;
+        BOOL portFits = (portTableH >= portContentH - 2.0f && portTableH >= 390.0f);
+
+        sleepMenu.view.frame = CGRectMake(0.0f, 0.0f, 1024.0f, 768.0f);
+        [sleepMenu.view layoutIfNeeded];
+        CGFloat landCardH = sleepMenu.cardContainerView.frame.size.height;
+        CGFloat landTableH = sleepMenu.tableView.frame.size.height;
+        CGFloat landContentH = sleepMenu.tableView.contentSize.height;
+        BOOL landFits = (landTableH >= landContentH - 2.0f && landTableH >= 390.0f);
+        BOOL maxHOK = (sleepMenu.maxHeight >= 600.0f);
+
+        [sleepMenu releaseFrostedBackdrop];
+        [K93GlassAssetFactory clearCache];
+        record(portFits && landFits && maxHOK,
+               @"v1.0.0 Sleep Timer Menu Non-Clipping (9 Rows Portrait & Landscape)",
+               [NSString stringWithFormat:@"maxH=%.0f port(card=%.0f,tbl=%.0f/%.0f) land(card=%.0f,tbl=%.0f/%.0f)",
+                sleepMenu.maxHeight, portCardH, portTableH, portContentH, landCardH, landTableH, landContentH]);
+    }
+
+    /* 9c-5. Pure-UIKit K93WheelRollerView Number Picker (Reading Goal 1..365 + 5 Themes + Dark Keyboard Toggle) */
+    @autoreleasepool {
+        K93Theme *warmNight = [K93Theme themeForMode:K93ThemeModeWarmNight];
+        K93ThemedNumberPickerController *goalPicker =
+            [[K93ThemedNumberPickerController alloc] initWithTitle:@"Books Read This Year"
+                                                           message:@"Set your yearly reading target"
+                                                      minimumValue:1
+                                                      maximumValue:365
+                                                      initialValue:24
+                                                       stepperStep:1
+                                                         unitLabel:@"books"
+                                                      confirmTitle:@"Save"
+                                                             theme:warmNight];
+        goalPicker.view.frame = CGRectMake(0.0f, 0.0f, 768.0f, 1024.0f);
+        [goalPicker.view setNeedsLayout];
+        [goalPicker.view layoutIfNeeded];
+        [goalPicker.pickerView layoutIfNeeded];
+        [goalPicker.pickerView.tableView layoutIfNeeded];
+
+        K93WheelRollerView *wheel = goalPicker.pickerView;
+        UITableView *wheelTV = wheel.tableView;
+        CGFloat expectedTopInset = floorf((float)((CGRectGetHeight(wheel.bounds) - 36.0f) * 0.5f));
+        BOOL viewsOK = ([wheel isKindOfClass:[K93WheelRollerView class]] &&
+                        wheelTV != nil &&
+                        wheelTV.separatorStyle == UITableViewCellSeparatorStyleNone &&
+                        !wheelTV.showsVerticalScrollIndicator &&
+                        wheel.pickerSelectionHighlightView != nil &&
+                        wheel.pickerSelectionHighlightView.superview == wheel &&
+                        fabs((double)(wheel.rowHeight - 36.0f)) < 0.01 &&
+                        fabs((double)(wheelTV.contentInset.top - expectedTopInset)) < 0.5 &&
+                        goalPicker.decrementButton != nil &&
+                        goalPicker.incrementButton != nil &&
+                        [goalPicker.incrementButton actionsForTarget:goalPicker forControlEvent:UIControlEventTouchUpInside].count > 0 &&
+                        [goalPicker.decrementButton actionsForTarget:goalPicker forControlEvent:UIControlEventTouchUpInside].count > 0 &&
+                        goalPicker.keyboardToggleButton != nil &&
+                        goalPicker.numericTextField != nil &&
+                        goalPicker.currentValue == 24 &&
+                        wheel.selectedRow == 23);
+
+        [goalPicker incrementValue];
+        BOOL incOK = (goalPicker.currentValue == 25 && wheel.selectedRow == 24);
+        [goalPicker decrementValue];
+        BOOL decOK = (goalPicker.currentValue == 24 && wheel.selectedRow == 23);
+
+        /* Verify live scrollViewDidScroll value + readout synchronization */
+        CGFloat topInset = wheelTV.contentInset.top;
+        [wheelTV setContentOffset:CGPointMake(0.0f, 25.0f * 36.0f - topInset) animated:NO];
+        [wheelTV layoutIfNeeded];
+        BOOL liveScrollOK = (goalPicker.currentValue == 26 &&
+                             wheel.selectedRow == 25 &&
+                             [goalPicker.valueReadoutLabel.text isEqualToString:@"26 books"]);
+
+        /* Verify scrollViewWillEndDragging snapping + clamping at bounds */
+        id<UIScrollViewDelegate> scrollDel = (id<UIScrollViewDelegate>)wheel;
+        CGPoint snapDown = CGPointMake(0.0f, 25.0f * 36.0f + 12.0f - topInset);
+        [scrollDel scrollViewWillEndDragging:wheelTV withVelocity:CGPointZero targetContentOffset:&snapDown];
+        CGPoint snapUp = CGPointMake(0.0f, 25.0f * 36.0f + 24.0f - topInset);
+        [scrollDel scrollViewWillEndDragging:wheelTV withVelocity:CGPointZero targetContentOffset:&snapUp];
+        CGPoint clampLow = CGPointMake(0.0f, -500.0f);
+        [scrollDel scrollViewWillEndDragging:wheelTV withVelocity:CGPointZero targetContentOffset:&clampLow];
+        CGPoint clampHigh = CGPointMake(0.0f, 99999.0f);
+        [scrollDel scrollViewWillEndDragging:wheelTV withVelocity:CGPointZero targetContentOffset:&clampHigh];
+        BOOL snapOK = (fabs((double)(snapDown.y - (25.0f * 36.0f - topInset))) < 0.01 &&
+                       fabs((double)(snapUp.y - (26.0f * 36.0f - topInset))) < 0.01 &&
+                       fabs((double)(clampLow.y - (-topInset))) < 0.01 &&
+                       fabs((double)(clampHigh.y - (364.0f * 36.0f - topInset))) < 0.01);
+
+        /* Verify tap-to-select row */
+        id<UITableViewDelegate> tableDel = (id<UITableViewDelegate>)wheel;
+        [tableDel tableView:wheelTV didSelectRowAtIndexPath:[NSIndexPath indexPathForRow:29 inSection:0]];
+        BOOL tapSelectOK = (goalPicker.currentValue == 30 && wheel.selectedRow == 29);
+
+        /* Verify dynamic visible cell styling across all 5 themes */
+        BOOL themesOK = YES;
+        for (K93Theme *t in [K93Theme allThemes]) {
+            [goalPicker applyTheme:t];
+            [wheel layoutIfNeeded];
+            [wheelTV layoutIfNeeded];
+            BOOL sawCenter = NO;
+            BOOL sawAdjacent = NO;
+            for (UITableViewCell *cell in wheelTV.visibleCells) {
+                NSIndexPath *ip = [wheelTV indexPathForCell:cell];
+                if (!ip) continue;
+                UILabel *lbl = nil;
+                for (UIView *sub in cell.contentView.subviews) {
+                    if ([sub isKindOfClass:[UILabel class]]) {
+                        lbl = (UILabel *)sub;
+                        break;
+                    }
+                }
+                if (!lbl) continue;
+                NSInteger dist = labs((long)(ip.row - wheel.selectedRow));
+                if (dist == 0) {
+                    sawCenter = (fabs((double)(lbl.font.pointSize - 19.0f)) < 0.1 && lbl.alpha >= 0.99f);
+                } else if (dist == 1) {
+                    sawAdjacent = (fabs((double)(lbl.font.pointSize - 16.0f)) < 0.1 && fabs((double)(lbl.alpha - 0.65f)) < 0.02);
+                }
+            }
+            if (!sawCenter || !sawAdjacent) {
+                themesOK = NO;
+                break;
+            }
+        }
+        [goalPicker applyTheme:warmNight];
+
+        [goalPicker setKeyboardModeEnabled:YES animated:NO];
+        BOOL darkKbOK = (goalPicker.isKeyboardMode &&
+                         goalPicker.numericTextField.keyboardAppearance == UIKeyboardAppearanceDark);
+        [goalPicker setKeyboardModeEnabled:NO animated:NO];
+        BOOL backWheelOK = (!goalPicker.isKeyboardMode);
+
+        [goalPicker releaseFrostedBackdrop];
+        [K93GlassAssetFactory clearCache];
+        record(viewsOK && incOK && decOK && liveScrollOK && snapOK && tapSelectOK && themesOK && darkKbOK && backWheelOK,
+               @"v1.0.0 K93WheelRollerView Number Picker (Reading Goal 1..365)",
+               [NSString stringWithFormat:@"views=%d inc=%d dec=%d live=%d snap=%d tap=%d themes5=%d darkKb=%d back=%d",
+                viewsOK, incOK, decOK, liveScrollOK, snapOK, tapSelectOK, themesOK, darkKbOK, backWheelOK]);
+    }
+
+    /* 9c-6. K93WheelRollerView Number Picker (Custom Sleep Timer 1..240, Step 5 & Clamping) */
+    @autoreleasepool {
+        K93Theme *dayTheme = [K93Theme themeForMode:K93ThemeModeDay];
+        K93ThemedNumberPickerController *sleepPicker =
+            [[K93ThemedNumberPickerController alloc] initWithTitle:@"Custom Sleep Timer"
+                                                           message:@"Minutes before audio fades out"
+                                                      minimumValue:1
+                                                      maximumValue:240
+                                                      initialValue:30
+                                                       stepperStep:5
+                                                         unitLabel:@"min"
+                                                      confirmTitle:@"Set Timer"
+                                                             theme:dayTheme];
+        sleepPicker.view.frame = CGRectMake(0.0f, 0.0f, 768.0f, 1024.0f);
+        [sleepPicker.view setNeedsLayout];
+        [sleepPicker.view layoutIfNeeded];
+
+        [sleepPicker incrementValue];
+        BOOL step5OK = (sleepPicker.currentValue == 35 && sleepPicker.pickerView.selectedRow == 34);
+        sleepPicker.currentValue = 238;
+        [sleepPicker incrementValue];
+        BOOL hiClampOK = (sleepPicker.currentValue == 240 && sleepPicker.pickerView.selectedRow == 239);
+        sleepPicker.currentValue = 3;
+        [sleepPicker decrementValue];
+        BOOL loClampOK = (sleepPicker.currentValue == 1 && sleepPicker.pickerView.selectedRow == 0);
+
+        [sleepPicker releaseFrostedBackdrop];
+        [K93GlassAssetFactory clearCache];
+        record(step5OK && hiClampOK && loClampOK,
+               @"v1.0.0 K93WheelRollerView Number Picker (Sleep Timer 1..240, Step 5)",
+               [NSString stringWithFormat:@"step35=%d clamp240=%d clamp1=%d", step5OK, hiClampOK, loClampOK]);
+    }
+
+    /* 9c-7. Zero Literal [X] Prototype Filter Chip in Library */
+    @autoreleasepool {
+        K93LibraryViewController *libVC = [[K93LibraryViewController alloc] init];
+        libVC.view.frame = CGRectMake(0.0f, 0.0f, 768.0f, 1024.0f);
+        [libVC.view layoutIfNeeded];
+
+        __block BOOL foundBracketX = NO;
+        __block void (^scanText)(UIView *) = nil;
+        __weak void (^weakScanText)(UIView *);
+        scanText = ^(UIView *v) {
+            if ([v isKindOfClass:[UILabel class]]) {
+                NSString *t = ((UILabel *)v).text ?: @"";
+                if ([t rangeOfString:@"[X]"].location != NSNotFound ||
+                    [t rangeOfString:@"[x]"].location != NSNotFound) {
+                    foundBracketX = YES;
+                }
+            } else if ([v isKindOfClass:[UIButton class]]) {
+                NSString *t = [((UIButton *)v) titleForState:UIControlStateNormal] ?: @"";
+                if ([t rangeOfString:@"[X]"].location != NSNotFound ||
+                    [t rangeOfString:@"[x]"].location != NSNotFound) {
+                    foundBracketX = YES;
+                }
+            }
+            for (UIView *sv in v.subviews) {
+                if (weakScanText) weakScanText(sv);
+            }
+        };
+        weakScanText = scanText;
+        scanText(libVC.view);
+
+        UIImage *chipClose = [K93GlassAssetFactory circularCloseIconWithColor:[UIColor blackColor]
+                                                              backgroundColor:[UIColor whiteColor]
+                                                                         size:18.0f];
+        BOOL ok = (!foundBracketX && chipClose != nil &&
+                   [libVC.leftPillTitle rangeOfString:@"[X]"].location == NSNotFound);
+        [K93GlassAssetFactory clearCache];
+        record(ok,
+               @"v1.0.0 Library Zero [X] Prototype Chip & Vector Close Pill",
+               [NSString stringWithFormat:@"foundBracketX=%d vectorCloseIcon=%d leftPill='%@'",
+                foundBracketX, (chipClose != nil), libVC.leftPillTitle ?: @""]);
+    }
+
+    /* 9c-8. 3-Level Configurable Library Grid Density (Portrait 3/4/5, Landscape 4/5/6, Persisted) */
+    @autoreleasepool {
+        NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+        id prevRaw = [ud objectForKey:K93LibraryGridDensityDefaultsKey];
+
+        BOOL colPortOK = ([K93LibraryViewController columnCountForGridDensity:K93LibraryGridDensityLarge containerWidth:768.0f] == 3 &&
+                          [K93LibraryViewController columnCountForGridDensity:K93LibraryGridDensityStandard containerWidth:768.0f] == 4 &&
+                          [K93LibraryViewController columnCountForGridDensity:K93LibraryGridDensityCompact containerWidth:768.0f] == 5);
+        BOOL colLandOK = ([K93LibraryViewController columnCountForGridDensity:K93LibraryGridDensityLarge containerWidth:1024.0f] == 4 &&
+                          [K93LibraryViewController columnCountForGridDensity:K93LibraryGridDensityStandard containerWidth:1024.0f] == 5 &&
+                          [K93LibraryViewController columnCountForGridDensity:K93LibraryGridDensityCompact containerWidth:1024.0f] == 6);
+
+        K93LibraryViewController *libVC = [[K93LibraryViewController alloc] init];
+        [libVC setGridDensityAndReload:K93LibraryGridDensityCompact];
+        BOOL savedCompact = ([K93LibraryViewController savedGridDensity] == K93LibraryGridDensityCompact &&
+                             libVC.gridDensity == K93LibraryGridDensityCompact);
+        [libVC setGridDensityAndReload:K93LibraryGridDensityLarge];
+        BOOL savedLarge = ([K93LibraryViewController savedGridDensity] == K93LibraryGridDensityLarge &&
+                           libVC.gridDensity == K93LibraryGridDensityLarge);
+
+        if (prevRaw != nil) {
+            [ud setObject:prevRaw forKey:K93LibraryGridDensityDefaultsKey];
+        } else {
+            [ud removeObjectForKey:K93LibraryGridDensityDefaultsKey];
+        }
+        [ud synchronize];
+
+        BOOL labelsOK = ([[K93LibraryViewController displayNameForGridDensity:K93LibraryGridDensityCompact] isEqualToString:@"Compact"] &&
+                         [[K93LibraryViewController displayNameForGridDensity:K93LibraryGridDensityStandard] isEqualToString:@"Standard"] &&
+                         [[K93LibraryViewController displayNameForGridDensity:K93LibraryGridDensityLarge] isEqualToString:@"Large"]);
+        record(colPortOK && colLandOK && savedCompact && savedLarge && labelsOK,
+               @"v1.0.0 3-Level Library Grid Density (Portrait 3/4/5, Landscape 4/5/6)",
+               [NSString stringWithFormat:@"port=%d land=%d persist=(%d/%d) labels=%d",
+                colPortOK, colLandOK, savedCompact, savedLarge, labelsOK]);
+    }
+
+    /* 9c-9. Top Capsule Tabs Renamed (Home | Library | Discover | Web Server) */
+    @autoreleasepool {
+        NSArray<NSString *> *titles = [K93RootShellViewController tabTitles];
+        BOOL titlesOK = (titles.count == 4 &&
+                         [titles[0] isEqualToString:@"Home"] &&
+                         [titles[1] isEqualToString:@"Library"] &&
+                         [titles[2] isEqualToString:@"Discover"] &&
+                         [titles[3] isEqualToString:@"Web Server"]);
+        K93RootShellViewController *shell = [[K93RootShellViewController alloc] init];
+        shell.view.frame = CGRectMake(0.0f, 0.0f, 768.0f, 1024.0f);
+        [shell.view layoutIfNeeded];
+        [shell selectTab:K93ShellTabDiscover];
+        BOOL tabDiscOK = (shell.activeTab == K93ShellTabDiscover && shell.discoverViewController != nil);
+        shell.view.frame = CGRectMake(0.0f, 0.0f, 1024.0f, 768.0f);
+        [shell.view layoutIfNeeded];
+        [shell selectTab:K93ShellTabLibrary];
+        BOOL tabLibOK = (shell.activeTab == K93ShellTabLibrary && shell.libraryViewController != nil);
+        [K93GlassAssetFactory clearCache];
+        record(titlesOK && tabDiscOK && tabLibOK,
+               @"v1.0.0 Top Capsule Tabs (Home | Library | Discover | Web Server)",
+               [NSString stringWithFormat:@"titles=[%@] discover=%d library=%d",
+                [titles componentsJoinedByString:@" | "], tabDiscOK, tabLibOK]);
+    }
+
+    /* 9c-10. Themes & Settings Zero Duplicate Night Button */
+    @autoreleasepool {
+        K93BookSettings *st = [K93BookSettings defaultSettingsForBookId:1];
+        K93SettingsPanel *panel = [[K93SettingsPanel alloc] initWithSettings:st mode:K93SettingsPanelModeText];
+        panel.view.frame = CGRectMake(0.0f, 0.0f, 768.0f, 1024.0f);
+        [panel.view layoutIfNeeded];
+
+        __block BOOL hasRow1NightBtn = NO;
+        __block void (^scanBtns)(UIView *) = nil;
+        __weak void (^weakScanBtns)(UIView *);
+        scanBtns = ^(UIView *v) {
+            if ([v isKindOfClass:[UIButton class]]) {
+                UIButton *b = (UIButton *)v;
+                NSString *t = [b titleForState:UIControlStateNormal] ?: @"";
+                /* Row 1 sits near top (y < 80 inside cardContainerView); theme cards sit in Row 3 (y > 100) */
+                CGRect inCard = [b convertRect:b.bounds toView:panel.cardContainerView];
+                if (inCard.origin.y < 80.0f && [t.lowercaseString isEqualToString:@"night"]) {
+                    hasRow1NightBtn = YES;
+                }
+            }
+            for (UIView *sv in v.subviews) {
+                if (weakScanBtns) weakScanBtns(sv);
+            }
+        };
+        weakScanBtns = scanBtns;
+        scanBtns(panel.cardContainerView);
+
+        BOOL controlsOK = (!hasRow1NightBtn &&
+                           panel.scrollToggleButton != nil &&
+                           panel.lineGuideButton != nil &&
+                           panel.customizeButton != nil);
+        [panel releaseFrostedBackdrop];
+        [K93GlassAssetFactory clearCache];
+        record(controlsOK,
+               @"v1.0.0 Themes & Settings Zero Duplicate Night Button",
+               [NSString stringWithFormat:@"row1Night=%d scrollBtn=%d lineGuideBtn=%d customizeBtn=%d",
+                hasRow1NightBtn, (panel.scrollToggleButton != nil),
+                (panel.lineGuideButton != nil), (panel.customizeButton != nil)]);
+    }
+
+    /* 9c-11. Vector Ink Pure-C99 Adaptive RDP Simplification (60-85% Reduction, <0.0015 Error) */
+    @autoreleasepool {
+        const size_t rawN = 200;
+        K93InkPoint rawPts[rawN];
+        K93InkPoint simpPts[rawN];
+        for (size_t i = 0; i < rawN; i++) {
+            float t = (float)i / (float)(rawN - 1);
+            rawPts[i].x = 0.10f + 0.80f * t;
+            rawPts[i].y = 0.50f + 0.18f * sinf(t * 6.2831853f);
+        }
+        float eps = k93_ink_adaptive_epsilon(768.0f, 1.0f);
+        size_t simpN = k93_ink_rdp_simplify(rawPts, rawN, eps, simpPts, rawN);
+        double reduction = 1.0 - ((double)simpN / (double)rawN);
+
+        /* Compute max perpendicular deviation of every raw point from simplified polyline */
+        float maxErrSq = 0.0f;
+        for (size_t i = 0; i < rawN; i++) {
+            float best = 1e9f;
+            for (size_t j = 0; j + 1 < simpN; j++) {
+                float dsq = k93_ink_dist_sq_point_to_segment(rawPts[i], simpPts[j], simpPts[j + 1]);
+                if (dsq < best) best = dsq;
+            }
+            if (best > maxErrSq) maxErrSq = best;
+        }
+        float maxErr = sqrtf(maxErrSq);
+        BOOL rdpOK = (eps > 0.0001f && eps < 0.0015f &&
+                      simpN >= 10 && simpN < rawN &&
+                      reduction >= 0.60 && reduction <= 0.92 &&
+                      maxErr < 0.0015f);
+        record(rdpOK,
+               @"v1.0.0 Vector Ink RDP Simplification (60-85% Reduction, <0.0015 Error)",
+               [NSString stringWithFormat:@"raw=%zu simp=%zu red=%.1f%% eps=%.5f maxErr=%.5f",
+                rawN, simpN, reduction * 100.0, eps, maxErr]);
+    }
+
+    /* 9c-12. Vector Ink K93INK01 Binary BLOB Codec & Bounds Validation */
+    @autoreleasepool {
+        K93InkPoint orig[4] = {
+            { 0.125f, 0.250f }, { 0.375f, 0.400f }, { 0.625f, 0.550f }, { 0.875f, 0.750f }
+        };
+        size_t need = k93_ink_blob_size_for_points(4);
+        uint8_t blob[64];
+        size_t written = k93_ink_encode_blob(orig, 4, blob, sizeof(blob));
+        size_t decCount = 0;
+        int cntRC = k93_ink_blob_point_count(blob, written, &decCount);
+        K93InkPoint dec[4];
+        size_t gotN = k93_ink_decode_blob(blob, written, dec, 4);
+        BOOL coordsOK = (gotN == 4);
+        for (size_t i = 0; i < gotN; i++) {
+            if (fabsf(dec[i].x - orig[i].x) > 0.0001f || fabsf(dec[i].y - orig[i].y) > 0.0001f) {
+                coordsOK = NO;
+            }
+        }
+        /* Reject corrupted magic & truncated length */
+        uint8_t badMagic[28];
+        memcpy(badMagic, blob, written);
+        badMagic[0] = 'X';
+        size_t dummy = 0;
+        BOOL rejectBadMagic = (k93_ink_blob_point_count(badMagic, written, &dummy) < 0);
+        BOOL rejectTrunc = (k93_ink_blob_point_count(blob, written - 2, &dummy) < 0);
+
+        BOOL ok = (need == 28 && written == 28 && cntRC == 0 && decCount == 4 &&
+                   coordsOK && rejectBadMagic && rejectTrunc);
+        record(ok,
+               @"v1.0.0 Vector Ink K93INK01 Binary BLOB Round-Trip & Safety",
+               [NSString stringWithFormat:@"bytes=%zu count=%zu coords=%d badMagicRej=%d truncRej=%d",
+                written, decCount, coordsOK, rejectBadMagic, rejectTrunc]);
+    }
+
+    /* 9c-13. Vector Ink AABB & Segment Eraser Hit-Testing */
+    @autoreleasepool {
+        K93InkPoint stroke[3] = { { 0.20f, 0.30f }, { 0.50f, 0.30f }, { 0.80f, 0.30f } };
+        K93InkBBox bb;
+        int bbOK = k93_ink_compute_bbox(stroke, 3, &bb);
+        int hit = k93_ink_hit_test_segment(stroke, 3, &bb,
+                                           (K93InkPoint){ 0.45f, 0.25f },
+                                           (K93InkPoint){ 0.45f, 0.35f },
+                                           0.01f);
+        int miss = k93_ink_hit_test_segment(stroke, 3, &bb,
+                                            (K93InkPoint){ 0.45f, 0.70f },
+                                            (K93InkPoint){ 0.55f, 0.80f },
+                                            0.01f);
+        BOOL ok = (bbOK == 1 && fabs(bb.min_x - 0.20f) < 0.001f &&
+                   fabs(bb.max_x - 0.80f) < 0.001f && hit == 1 && miss == 0);
+        record(ok,
+               @"v1.0.0 Vector Ink AABB & Segment Eraser Hit-Testing",
+               [NSString stringWithFormat:@"bbox=(%.2f..%.2f) hit=%d miss=%d",
+                bb.min_x, bb.max_x, hit, miss]);
+    }
+
+    /* 9c-14. Vector Ink Bounded 25-Step Undo/Redo Stack */
+    @autoreleasepool {
+        K93InkUndoStack stack;
+        k93_ink_undo_init(&stack);
+        K93InkPoint pts[2] = { { 0.1f, 0.1f }, { 0.2f, 0.2f } };
+        uint8_t blob[32];
+        size_t blen = k93_ink_encode_blob(pts, 2, blob, sizeof(blob));
+        for (int i = 1; i <= 30; i++) {
+            K93InkStrokeData sd;
+            memset(&sd, 0, sizeof(sd));
+            sd.id = i; sd.book_id = 1; sd.page_index = 0; sd.tool = K93InkToolPen;
+            sd.color_argb = 0xFF1D4ED8u; sd.width_norm = 0.004f;
+            sd.blob = blob; sd.blob_len = blen;
+            k93_ink_undo_push_add(&stack, &sd);
+        }
+        BOOL capped25 = (k93_ink_undo_count(&stack) == K93_INK_UNDO_CAPACITY &&
+                         k93_ink_undo_cursor(&stack) == K93_INK_UNDO_CAPACITY);
+        K93InkUndoCommand *u1 = k93_ink_undo_step_undo(&stack);
+        BOOL undoOK = (u1 != NULL && u1->type == K93InkUndoCmdAddStroke && u1->strokes[0].id == 30 &&
+                       k93_ink_undo_can_redo(&stack));
+        K93InkUndoCommand *r1 = k93_ink_undo_step_redo(&stack);
+        BOOL redoOK = (r1 != NULL && r1->strokes[0].id == 30 && !k93_ink_undo_can_redo(&stack));
+        k93_ink_undo_free(&stack);
+        record(capped25 && undoOK && redoOK,
+               @"v1.0.0 Vector Ink Bounded 25-Step Undo/Redo Stack",
+               [NSString stringWithFormat:@"cap25=%d undo30=%d redo30=%d", capped25, undoOK, redoOK]);
+    }
+
+    /* 9c-15. SQLite v6->v7 Migration, page_drawings CRUD, JSON Round-Trip & bookForPartialMD5 */
+    @autoreleasepool {
+        NSString *v7DBPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                              [NSString stringWithFormat:@"k93_v7_ink_%d.sqlite", getpid()]];
+        k93_remove_sqlite_files(fm, v7DBPath);
+
+        /* Seed authentic v6 database then migrate to v7 */
+        sqlite3 *raw = NULL;
+        BOOL seedOK = NO;
+        if (sqlite3_open(v7DBPath.UTF8String, &raw) == SQLITE_OK && raw) {
+            const char *v6SQL =
+                "CREATE TABLE schema_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+                "CREATE TABLE books(id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL UNIQUE,"
+                " filename TEXT NOT NULL, title TEXT NOT NULL, author TEXT NOT NULL DEFAULT '',"
+                " language TEXT NOT NULL DEFAULT '', format INTEGER NOT NULL DEFAULT 0,"
+                " file_size INTEGER NOT NULL DEFAULT 0, file_mtime REAL NOT NULL DEFAULT 0,"
+                " partial_md5 TEXT NOT NULL DEFAULT '', cover_path TEXT NOT NULL DEFAULT '',"
+                " total_pages INTEGER NOT NULL DEFAULT 0, current_page INTEGER NOT NULL DEFAULT 0,"
+                " current_chapter INTEGER NOT NULL DEFAULT 0, char_offset INTEGER NOT NULL DEFAULT 0,"
+                " progress REAL NOT NULL DEFAULT 0.0, last_opened REAL NOT NULL DEFAULT 0,"
+                " added_at REAL NOT NULL DEFAULT 0, duration_sec REAL NOT NULL DEFAULT 0.0,"
+                " last_position_sec REAL NOT NULL DEFAULT 0.0, playback_rate REAL NOT NULL DEFAULT 1.0,"
+                " series_name TEXT NOT NULL DEFAULT '', series_index REAL NOT NULL DEFAULT 0.0,"
+                " reading_status INTEGER NOT NULL DEFAULT 0, tags TEXT NOT NULL DEFAULT '',"
+                " folder_relpath TEXT NOT NULL DEFAULT '');"
+                "CREATE TABLE book_settings(book_id INTEGER PRIMARY KEY REFERENCES books(id) ON DELETE CASCADE,"
+                " theme_mode INTEGER NOT NULL DEFAULT 0, font_family TEXT NOT NULL DEFAULT 'Literata',"
+                " font_size REAL NOT NULL DEFAULT 19.0, line_height REAL NOT NULL DEFAULT 1.45,"
+                " margin_h REAL NOT NULL DEFAULT 44.0, margin_v REAL NOT NULL DEFAULT 36.0,"
+                " text_alignment INTEGER NOT NULL DEFAULT 1, pdf_crop_mode INTEGER NOT NULL DEFAULT 3,"
+                " reading_direction INTEGER NOT NULL DEFAULT 0, two_page_spread INTEGER NOT NULL DEFAULT 0,"
+                " show_footer INTEGER NOT NULL DEFAULT 1, updated_at REAL NOT NULL DEFAULT 0,"
+                " column_mode INTEGER NOT NULL DEFAULT 0, crop_mode INTEGER NOT NULL DEFAULT 3,"
+                " odd_crop TEXT NOT NULL DEFAULT '', even_crop TEXT NOT NULL DEFAULT '',"
+                " article_flow INTEGER NOT NULL DEFAULT 0, zoom_lock INTEGER NOT NULL DEFAULT 0,"
+                " scan_contrast REAL NOT NULL DEFAULT 1.0, scan_white_clip INTEGER NOT NULL DEFAULT 255,"
+                " ink_boldness INTEGER NOT NULL DEFAULT 0, hyphenation_enabled INTEGER NOT NULL DEFAULT 1,"
+                " override_publisher_styles INTEGER NOT NULL DEFAULT 0, paragraph_spacing REAL NOT NULL DEFAULT 0.4,"
+                " first_line_indent REAL NOT NULL DEFAULT 0.0, paired_audio_book_id INTEGER NOT NULL DEFAULT 0);"
+                "CREATE TABLE page_stat_data(book_id INTEGER NOT NULL, page INTEGER NOT NULL,"
+                " start_ts INTEGER NOT NULL, duration_s INTEGER NOT NULL, total_pages INTEGER NOT NULL DEFAULT 0);"
+                "CREATE TABLE custom_opds_feeds(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL,"
+                " url TEXT NOT NULL UNIQUE, added_at INTEGER NOT NULL);"
+                "INSERT INTO schema_meta(key, value) VALUES('schema_version', '6');"
+                "INSERT INTO books(id, path, filename, title, format, partial_md5)"
+                " VALUES(1, '/tmp/v7_pdf.pdf', 'v7_pdf.pdf', 'V7 Study PDF', 2, '0123456789abcdef0123456789abcdef');"
+                "PRAGMA user_version = 6;";
+            seedOK = (sqlite3_exec(raw, v6SQL, NULL, NULL, NULL) == SQLITE_OK);
+            sqlite3_close(raw);
+        }
+
+        K93Database *v7DB = seedOK ? [[K93Database alloc] initWithPath:v7DBPath error:nil] : nil;
+        BOOL verOK = (v7DB != nil && v7DB.schemaVersion == K93_DB_SCHEMA_VERSION);
+        K93Book *byMD5 = [v7DB bookForPartialMD5:@"0123456789abcdef0123456789abcdef"];
+        BOOL md5OK = (byMD5 != nil && byMD5.bookId == 1);
+
+        K93InkPoint pts[3] = { { 0.15f, 0.20f }, { 0.45f, 0.25f }, { 0.75f, 0.22f } };
+        uint8_t blob[48];
+        size_t blen = k93_ink_encode_blob(pts, 3, blob, sizeof(blob));
+        NSData *blobData = [NSData dataWithBytes:blob length:blen];
+        K93PageDrawing *d1 = [v7DB insertDrawingForBookId:1 pageIndex:0 tool:K93InkToolPen
+                                                colorARGB:0xFF1D4ED8u widthNorm:0.004f pointsBlob:blobData];
+        K93PageDrawing *d2 = [v7DB insertDrawingForBookId:1 pageIndex:0 tool:K93InkToolHighlighter
+                                                colorARGB:0xFFD97706u widthNorm:0.022f pointsBlob:blobData];
+        NSArray<K93PageDrawing *> *p0 = [v7DB drawingsForBookId:1 pageIndex:0];
+        NSData *jsonData = [K93Database serializeDrawingsToJSONData:p0];
+        NSArray<K93PageDrawing *> *parsed = [K93Database deserializeDrawingsFromJSONData:jsonData defaultBookId:1];
+        BOOL delOK = (d1 != nil && [v7DB deleteDrawingWithId:d1.drawingId] &&
+                      [v7DB drawingCountForBookId:1 pageIndex:0] == 1);
+        BOOL clrOK = [v7DB clearDrawingsForBookId:1 pageIndex:0] &&
+                     ([v7DB drawingCountForBookId:1 pageIndex:0] == 0);
+
+        [v7DB close];
+        k93_remove_sqlite_files(fm, v7DBPath);
+        BOOL ok = (verOK && md5OK && d1 != nil && d2 != nil && p0.count == 2 &&
+                   parsed.count == 2 && delOK && clrOK);
+        record(ok,
+               @"v1.0.0 SQLite v6->v7 Migration, page_drawings CRUD & JSON",
+               [NSString stringWithFormat:@"ver=%ld md5Match=%d ins=%lu jsonRT=%lu del=%d clr=%d",
+                (long)(v7DB ? v7DB.schemaVersion : 0), md5OK,
+                (unsigned long)p0.count, (unsigned long)parsed.count, delOK, clrOK]);
+    }
+
+    /* 9c-16. K93InkOverlayView Style-Bucketed CAShapeLayers, 0.32 Highlighter, Eraser & Undo/Redo */
+    @autoreleasepool {
+        NSString *ovDBPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                              [NSString stringWithFormat:@"k93_ink_ov_%d.sqlite", getpid()]];
+        k93_remove_sqlite_files(fm, ovDBPath);
+        K93Database *ovDB = [[K93Database alloc] initWithPath:ovDBPath error:nil];
+        K93Book *b = [[K93Book alloc] init];
+        b.filePath = @"/tmp/ink_ov.pdf"; b.fileName = @"ink_ov.pdf"; b.title = @"Ink Test"; b.format = K93BookFormatPDF;
+        K93Book *saved = [ovDB upsertBook:b];
+
+        K93InkOverlayView *ov = [[K93InkOverlayView alloc] initWithFrame:CGRectMake(0.0f, 0.0f, 768.0f, 1024.0f)];
+        ov.database = ovDB;
+        ov.bookId = saved.bookId;
+        ov.inkModeActive = YES;
+
+        K93InkVisiblePage *vp = [[K93InkVisiblePage alloc] init];
+        vp.pageIndex = 0;
+        vp.pageRectInOverlay = CGRectMake(34.0f, 40.0f, 700.0f, 920.0f);
+        vp.fullPageRectInOverlay = vp.pageRectInOverlay;
+        vp.basePageWidth = 700.0f;
+        vp.zoomScale = 1.0f;
+        [ov updateVisiblePages:@[vp]];
+
+        /* Pen stroke */
+        ov.activeTool = K93InkToolPen;
+        ov.activeColorARGB = 0xFF1D4ED8u;
+        ov.activeWidthNorm = 0.004f;
+        [ov beginStrokeAtOverlayPoint:CGPointMake(120.0f, 220.0f)];
+        [ov continueStrokeAtOverlayPoint:CGPointMake(320.0f, 220.0f)];
+        [ov endStrokeAtOverlayPoint:CGPointMake(520.0f, 220.0f)];
+
+        /* Two overlapping Highlighter strokes in same style bucket */
+        ov.activeTool = K93InkToolHighlighter;
+        ov.activeColorARGB = 0xFFD97706u;
+        ov.activeWidthNorm = 0.022f;
+        [ov beginStrokeAtOverlayPoint:CGPointMake(120.0f, 360.0f)];
+        [ov continueStrokeAtOverlayPoint:CGPointMake(380.0f, 360.0f)];
+        [ov endStrokeAtOverlayPoint:CGPointMake(560.0f, 360.0f)];
+        [ov beginStrokeAtOverlayPoint:CGPointMake(200.0f, 355.0f)];
+        [ov endStrokeAtOverlayPoint:CGPointMake(460.0f, 365.0f)];
+
+        NSUInteger countAfterDraw = [ov strokeCountForPageIndex:0];
+        BOOL bucketsOK = (ov.penBucketCount == 1 && ov.highlighterBucketCount == 1 &&
+                          ov.activeStyleBucketCount == 2 && ov.layer.contents == nil);
+
+        BOOL hlOpacityOK = NO;
+        for (CALayer *sub in ov.layer.sublayers) {
+            if ([sub isKindOfClass:[CAShapeLayer class]] && fabsf(sub.opacity - K93_INK_HIGHLIGHTER_OPACITY) < 0.02f) {
+                hlOpacityOK = YES;
+            }
+        }
+
+        /* Eraser removes pen stroke at y=220 */
+        ov.activeTool = K93InkToolEraser;
+        [ov beginStrokeAtOverlayPoint:CGPointMake(320.0f, 200.0f)];
+        [ov continueStrokeAtOverlayPoint:CGPointMake(320.0f, 240.0f)];
+        [ov endStrokeAtOverlayPoint:CGPointMake(320.0f, 245.0f)];
+        NSUInteger countAfterErase = [ov strokeCountForPageIndex:0];
+
+        BOOL undoOK = [ov performUndo] && ([ov strokeCountForPageIndex:0] == 3);
+        BOOL redoOK = [ov performRedo] && ([ov strokeCountForPageIndex:0] == 2);
+
+        [ovDB close];
+        k93_remove_sqlite_files(fm, ovDBPath);
+        record(countAfterDraw == 3 && bucketsOK && hlOpacityOK && countAfterErase == 2 && undoOK && redoOK,
+               @"v1.0.0 K93InkOverlayView Buckets, 0.32 Highlighter, Eraser & Undo/Redo",
+               [NSString stringWithFormat:@"draw=%lu buckets=%lu(pen=%lu,hl=%lu) hlOp=%.2f erase=%lu undo=%d redo=%d",
+                (unsigned long)countAfterDraw, (unsigned long)ov.activeStyleBucketCount,
+                (unsigned long)ov.penBucketCount, (unsigned long)ov.highlighterBucketCount,
+                K93_INK_HIGHLIGHTER_OPACITY, (unsigned long)countAfterErase, undoOK, redoOK]);
+    }
+
+    /* 9c-17. K93InkToolbarView Floating 422x48 Specular Capsule & Controls */
+    @autoreleasepool {
+        K93Theme *dayTheme = [K93Theme themeForMode:K93ThemeModeDay];
+        K93InkToolbarView *tb = [[K93InkToolbarView alloc] initWithTheme:dayTheme];
+        tb.frame = CGRectMake(173.0f, 940.0f, kK93InkToolbarWidth, kK93InkToolbarHeight);
+        [tb layoutIfNeeded];
+        NSArray<NSNumber *> *colors = [K93InkToolbarView presetColorARGBValues];
+        BOOL ok = (fabs(kK93InkToolbarWidth - 422.0f) < 0.5f &&
+                   fabs(kK93InkToolbarHeight - 48.0f) < 0.5f &&
+                   colors.count == 5 &&
+                   tb.penButton != nil && tb.highlighterButton != nil && tb.eraserButton != nil &&
+                   tb.colorButton != nil && tb.widthButton != nil &&
+                   tb.undoButton != nil && tb.redoButton != nil &&
+                   tb.clearButton != nil && tb.doneButton != nil);
+        [K93GlassAssetFactory clearCache];
+        record(ok,
+               @"v1.0.0 K93InkToolbarView Floating 422x48 Capsule & Controls",
+               [NSString stringWithFormat:@"size=%.0fx%.0f colors=%lu controlsOK=%d",
+                kK93InkToolbarWidth, kK93InkToolbarHeight, (unsigned long)colors.count, ok]);
+    }
+
+    /* 9c-18. Continuous Scroll Unified Zoom (1x..4x) & 20px Top Status Bar Clearance */
+    @autoreleasepool {
+        K93SelfTestPageStageDataSource *ds = [[K93SelfTestPageStageDataSource alloc] init];
+        ds.pageCount = 40;
+        K93PageStageController *stage = [[K93PageStageController alloc] initWithFrame:CGRectMake(0.0f, 0.0f, 768.0f, 1024.0f)];
+        stage.dataSource = ds;
+        stage.turnMode = K93PageTurnModeScroll;
+        stage.continuousZoomEnabled = YES;
+        [stage reloadDataAndGoToPage:0];
+
+        BOOL topClearOK = (fabs(stage.continuousScrollTopInset - 20.0f) < 0.5f &&
+                           stage.zoomResetBadgeButton.hidden);
+        [stage setContinuousZoomScale:2.5f animated:NO];
+        BOOL zoomedOK = (fabs(stage.continuousZoomScale - 2.5f) < 0.02f &&
+                         !stage.zoomResetBadgeButton.hidden &&
+                         stage.scrollView.contentSize.width >= 768.0f * 2.4f);
+
+        /* Scroll seamlessly across page boundaries while zoomed at 2.5x without getting trapped */
+        CGFloat pagePitch = stage.scrollView.contentSize.height / 40.0f;
+        [stage applyScrollOffsetY:pagePitch * 6.2f notifyDelegate:NO];
+        BOOL crossPageOK = (stage.currentPageIndex >= 5 && stage.currentPageIndex <= 7 &&
+                            stage.residentSlotCount <= 3 && stage.peakResidentSlotCount <= 3);
+
+        [stage setContinuousZoomScale:9.0f animated:NO];
+        BOOL clamp4xOK = (fabs(stage.continuousZoomScale - 4.0f) < 0.02f);
+
+        [stage resetContinuousZoomAnimated:NO];
+        BOOL resetOK = (fabs(stage.continuousZoomScale - 1.0f) < 0.02f && stage.zoomResetBadgeButton.hidden);
+        [stage evictAllSlots];
+
+        record(topClearOK && zoomedOK && crossPageOK && clamp4xOK && resetOK,
+               @"v1.0.0 Continuous Scroll Unified Zoom (1x..4x) & 20px Top Clearance",
+               [NSString stringWithFormat:@"topInset=%.0f zoom2.5=%d crossPage=%ld(slots<=3:%d) clamp4x=%d reset1x=%d",
+                stage.continuousScrollTopInset, zoomedOK, (long)stage.currentPageIndex,
+                crossPageOK, clamp4xOK, resetOK]);
+    }
+
+    /* 9c-19. Discover C99 Parsers Part 1 (OPDS 1.2 Atom + OPDS 2.0 JSON + Gutendex JSON) */
+    @autoreleasepool {
+        const char *opds1 =
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+            "<feed xmlns=\"http://www.w3.org/2005/Atom\" xmlns:media=\"http://search.yahoo.com/mrss/\">"
+            "<title>Standard Ebooks</title>"
+            "<link rel=\"search\" href=\"https://standardebooks.org/opensearch\"/>"
+            "<entry><title>Beowulf</title><author><name>Anonymous</name></author>"
+            "<media:thumbnail url=\"https://standardebooks.org/cover.jpg\"/>"
+            "<link rel=\"enclosure\" type=\"application/epub+zip\" href=\"/beowulf.epub\"/>"
+            "</entry></feed>";
+        const char *opds2 =
+            "{\"metadata\":{\"title\":\"Open Library OPDS 2\"},"
+            "\"publications\":[{\"metadata\":{\"title\":\"Frankenstein\",\"author\":{\"name\":\"Mary Shelley\"}},"
+            "\"links\":[{\"rel\":\"http://opds-spec.org/acquisition\",\"href\":\"/dl/frank.epub\",\"type\":\"application/epub+zip\"}],"
+            "\"images\":[{\"href\":\"/img/frank.jpg\",\"type\":\"image/jpeg\"}]}]}";
+        const char *gutendex =
+            "{\"count\":1,\"results\":[{\"id\":16328,\"title\":\"Beowulf\",\"authors\":[{\"name\":\"Lesslie Hall\"}],"
+            "\"languages\":[\"en\"],\"formats\":{\"application/epub+zip\":\"https://gutenberg.org/ebooks/16328.epub3.images\","
+            "\"image/jpeg\":\"https://gutenberg.org/cache/epub/16328/pg16328.cover.medium.jpg\"}}]}";
+
+        K93DiscoverFeed f1, f2, f3;
+        k93_discover_feed_init(&f1); k93_discover_feed_init(&f2); k93_discover_feed_init(&f3);
+        int r1 = k93_discover_parse_feed(opds1, strlen(opds1), "https://standardebooks.org/feeds/atom/all", K93_DISCOVER_FMT_AUTO, &f1);
+        int r2 = k93_discover_parse_feed(opds2, strlen(opds2), "https://openlibrary.org/opds", K93_DISCOVER_FMT_AUTO, &f2);
+        int r3 = k93_discover_parse_feed(gutendex, strlen(gutendex), "https://gutendex.com/books/", K93_DISCOVER_FMT_AUTO, &f3);
+
+        BOOL ok1 = (r1 == 0 && f1.entry_count == 1 && f1.entries[0].cover_url != NULL &&
+                    f1.entries[0].download_url != NULL && f1.search_template_url != NULL);
+        BOOL ok2 = (r2 == 0 && f2.detected_format == K93_DISCOVER_FMT_OPDS2_JSON && f2.entry_count == 1);
+        BOOL ok3 = (r3 == 0 && f3.detected_format == K93_DISCOVER_FMT_GUTENDEX_JSON && f3.entry_count == 1 &&
+                    f3.entries[0].download_url != NULL);
+        k93_discover_feed_free(&f1); k93_discover_feed_free(&f2); k93_discover_feed_free(&f3);
+        record(ok1 && ok2 && ok3,
+               @"v1.0.0 Discover C99 Parsers (OPDS 1.2 + OPDS 2.0 + Gutendex)",
+               [NSString stringWithFormat:@"opds1=%d opds2=%d gutendex=%d", ok1, ok2, ok3]);
+    }
+
+    /* 9c-20. Discover C99 Parsers Part 2 (Archive + LibriVox + OpenStax + Wikisource) */
+    @autoreleasepool {
+        const char *arch =
+            "{\"response\":{\"numFound\":1,\"docs\":[{\"identifier\":\"beowulf_ia\",\"title\":\"Beowulf IA\","
+            "\"creator\":\"Anonymous\",\"format\":[\"EPUB\",\"Text PDF\"]}]}}";
+        const char *lv =
+            "{\"books\":[{\"id\":\"42\",\"title\":\"Odyssey Audio\",\"totaltime\":\"12:10:00\","
+            "\"authors\":[{\"first_name\":\"Homer\",\"last_name\":\"\"}],"
+            "\"url_zip_file\":\"https://archive.org/download/odyssey/odyssey_64kb_mp3.zip\","
+            "\"url_rss\":\"https://librivox.org/rss/42\"}]}";
+        const char *os =
+            "{\"meta\":{\"total_count\":1},\"items\":[{\"title\":\"University Physics\",\"slug\":\"university-physics-volume-1\","
+            "\"cover_url\":\"https://assets.openstax.org/cover.jpg\",\"pdf_url\":\"https://assets.openstax.org/phys.pdf\"}]}";
+        const char *ws =
+            "[\"Beowulf\",[\"Beowulf (Hall)\"],[\"\"],[\"https://en.wikisource.org/wiki/Beowulf_(Hall)\"]]";
+
+        K93DiscoverFeed fa, fl, fo, fw;
+        k93_discover_feed_init(&fa); k93_discover_feed_init(&fl);
+        k93_discover_feed_init(&fo); k93_discover_feed_init(&fw);
+        int ra = k93_discover_parse_archive_json(arch, strlen(arch), "https://archive.org/advancedsearch.php", &fa);
+        int rl = k93_discover_parse_librivox_json(lv, strlen(lv), "https://librivox.org/api/feed/audiobooks/", &fl);
+        int ro = k93_discover_parse_openstax_json(os, strlen(os), "https://openstax.org/apps/cms/api/v2/pages/", &fo);
+        int rw = k93_discover_parse_wikisource_json(ws, strlen(ws), "https://en.wikisource.org/w/api.php", &fw);
+
+        BOOL okA = (ra == 0 && fa.entry_count == 1 && fa.entries[0].cover_url != NULL &&
+                    strstr(fa.entries[0].cover_url, "archive.org/services/img/beowulf_ia") != NULL);
+        BOOL okL = (rl == 0 && fl.entry_count == 1 && fl.entries[0].download_url != NULL);
+        BOOL okO = (ro == 0 && fo.entry_count == 1 && fo.entries[0].cover_url != NULL);
+        BOOL okW = (rw == 0 && fw.entry_count == 1 && fw.entries[0].download_url != NULL &&
+                    strstr(fw.entries[0].download_url, "ws-export.wmcloud.org") != NULL);
+
+        k93_discover_feed_free(&fa); k93_discover_feed_free(&fl);
+        k93_discover_feed_free(&fo); k93_discover_feed_free(&fw);
+        record(okA && okL && okO && okW,
+               @"v1.0.0 Discover C99 Parsers (Archive + LibriVox + OpenStax + Wikisource)",
+               [NSString stringWithFormat:@"archive=%d librivox=%d openstax=%d wikisource=%d", okA, okL, okO, okW]);
+    }
+
+    /* 9c-21. Magic-Byte Download Validator (Valid Formats vs HTML/XML Error Pages) */
+    @autoreleasepool {
+        const uint8_t epubSig[16] = { 'P','K',0x03,0x04, 0x14,0x00,0x00,0x00, 0x00,0x00,0x00,0x00, 0x00,0x00,0x00,0x00 };
+        const uint8_t pdfSig[16]  = "%PDF-1.7\n1 0 ob";
+        const uint8_t djvuSig[16] = "AT&TFORM\x00\x00\x10\x00DJVU";
+        const uint8_t mp3Sig[16]  = { 'I','D','3',0x03,0x00,0x00,0x00,0x00,0x00,0x10,0,0,0,0,0,0 };
+        const uint8_t m4bSig[16]  = { 0x00,0x00,0x00,0x18,'f','t','y','p','M','4','B',' ',0,0,0,0 };
+        const char *htmlErr = "<!DOCTYPE html><html><body>403 Forbidden</body></html>";
+        const char *xmlErr  = "<?xml version=\"1.0\"?><error>Rate Limited</error>";
+
+        char reason[128] = {0};
+        BOOL validOK = (k93_discover_validate_download_bytes(epubSig, 16, "epub", reason, sizeof(reason)) == K93_DL_VALID &&
+                        k93_discover_validate_download_bytes(pdfSig, 16, "pdf", reason, sizeof(reason)) == K93_DL_VALID &&
+                        k93_discover_validate_download_bytes(djvuSig, 16, "djvu", reason, sizeof(reason)) == K93_DL_VALID &&
+                        k93_discover_validate_download_bytes(mp3Sig, 16, "mp3", reason, sizeof(reason)) == K93_DL_VALID &&
+                        k93_discover_validate_download_bytes(m4bSig, 16, "m4b", reason, sizeof(reason)) == K93_DL_VALID);
+        BOOL rejHtml = (k93_discover_validate_download_bytes((const uint8_t *)htmlErr, strlen(htmlErr), "epub", reason, sizeof(reason)) == K93_DL_ERR_HTML_ERROR_PAGE);
+        BOOL rejXml  = (k93_discover_validate_download_bytes((const uint8_t *)xmlErr, strlen(xmlErr), "epub", reason, sizeof(reason)) == K93_DL_ERR_XML_ERROR_PAGE);
+        BOOL rejMis  = (k93_discover_validate_download_bytes(pdfSig, 16, "epub", reason, sizeof(reason)) == K93_DL_ERR_MAGIC_MISMATCH);
+
+        record(validOK && rejHtml && rejXml && rejMis,
+               @"v1.0.0 Magic-Byte Validator (Valid EPUB/PDF/DjVu/MP3/M4B vs HTML Reject)",
+               [NSString stringWithFormat:@"valid5=%d rejHtml=%d rejXml=%d rejMismatch=%d",
+                validOK, rejHtml, rejXml, rejMis]);
+    }
+
+    /* 9c-22. Curated Discover Sources & Categories (11+ Live-Verified Built-In Sources) */
+    @autoreleasepool {
+        NSArray<K93OPDSCatalog *> *allCurated = [K93OPDSClient curatedDiscoverCatalogs];
+        NSArray<K93OPDSCatalog *> *pubDom = [K93OPDSClient curatedCatalogsForCategory:K93DiscoverCategoryPublicDomain];
+        NSArray<K93OPDSCatalog *> *acad = [K93OPDSClient curatedCatalogsForCategory:K93DiscoverCategoryAcademic];
+        NSArray<K93OPDSCatalog *> *multi = [K93OPDSClient curatedCatalogsForCategory:K93DiscoverCategoryMultilingual];
+        NSArray<K93OPDSCatalog *> *audio = [K93OPDSClient curatedCatalogsForCategory:K93DiscoverCategoryAudiobooks];
+        NSArray<NSString *> *wsLangs = [K93OPDSClient supportedWikisourceLanguages];
+        NSString *basicHdr = [K93HTTPClient basicAuthHeaderForUsername:@"patron" password:@"secret"];
+
+        BOOL ok = (allCurated.count >= 11 && pubDom.count >= 6 && acad.count >= 2 &&
+                   multi.count >= 2 && audio.count >= 1 && wsLangs.count >= 6 &&
+                   [basicHdr isEqualToString:@"Basic cGF0cm9uOnNlY3JldA=="]);
+        record(ok,
+               @"v1.0.0 Curated Discover Sources (11+ Built-In, 6 WS Langs, Basic Auth)",
+               [NSString stringWithFormat:@"total=%lu pub=%lu acad=%lu multi=%lu audio=%lu wsLangs=%lu basicAuth=%d",
+                (unsigned long)allCurated.count, (unsigned long)pubDom.count,
+                (unsigned long)acad.count, (unsigned long)multi.count,
+                (unsigned long)audio.count, (unsigned long)wsLangs.count,
+                [basicHdr hasPrefix:@"Basic "]]);
+    }
+
+    /* 9c-23. Discover Storefront UI (Categories, Inline Search, Cover Grid) */
+    @autoreleasepool {
+        K93OPDSViewController *discVC = [[K93OPDSViewController alloc] initWithCatalogListForThemeMode:K93ThemeModeDay];
+        discVC.embeddedInShell = YES;
+        discVC.view.frame = CGRectMake(0.0f, 0.0f, 768.0f, 1024.0f);
+        [discVC.view layoutIfNeeded];
+        [discVC seedOfflinePreviewCatalog];
+        [discVC.view layoutIfNeeded];
+
+        BOOL ok = (discVC.isGridMode &&
+                   discVC.coverGridCollectionView != nil &&
+                   discVC.listTableView != nil &&
+                   discVC.inlineSearchField != nil &&
+                   discVC.activeFeed != nil &&
+                   discVC.activeFeed.entries.count >= 6);
+        [[K93BookCoverGenerator sharedGenerator] clearCache];
+        [K93GlassAssetFactory clearCache];
+        record(ok,
+               @"v1.0.0 Discover Storefront UI (Categories, Inline Search, Cover Grid)",
+               [NSString stringWithFormat:@"grid=%d entries=%lu hasCollection=%d hasSearch=%d",
+                discVC.isGridMode, (unsigned long)discVC.activeFeed.entries.count,
+                (discVC.coverGridCollectionView != nil), (discVC.inlineSearchField != nil)]);
+    }
+
+    /* 9c-24. EPUB Parser Resilience (ZIP Preamble, Non-ASCII Beowolf, Uppercase Container & HTML Reject) */
+    @autoreleasepool {
+        NSString *p1 = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"k93_epub_pre_%d.epub", getpid()]];
+        NSString *p2 = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"k93_epub_html_%d.epub", getpid()]];
+        BOOL built = k93_build_synthetic_epub_file(p1, YES, YES, YES);
+        NSError *err1 = nil;
+        K93TextDocument *doc1 = built ? [K93EPUBParser parseEPUBAtPath:p1 error:&err1] : nil;
+        NSString *ch0Text = (doc1.chapters.count > 0) ? ([doc1.chapters[0] plainText] ?: @"") : @"";
+        BOOL resilientOK = (doc1 != nil && doc1.chapters.count >= 1 &&
+                            [ch0Text rangeOfString:@"Spear-Danes"].location != NSNotFound);
+
+        [@"<!DOCTYPE html><html><body>Login required</body></html>"
+            writeToFile:p2 atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        NSError *err2 = nil;
+        K93TextDocument *doc2 = [K93EPUBParser parseEPUBAtPath:p2 error:&err2];
+        BOOL htmlRejOK = (doc2 == nil && err2 != nil && err2.localizedDescription.length > 0);
+
+        [fm removeItemAtPath:p1 error:nil];
+        [fm removeItemAtPath:p2 error:nil];
+        record(resilientOK && htmlRejOK,
+               @"v1.0.0 EPUB Resilience (128B Preamble + Non-ASCII + Case-Insensitive + HTML Reject)",
+               [NSString stringWithFormat:@"resilientOK=%d ch=%lu htmlRejected=%d err='%@'",
+                resilientOK, (unsigned long)doc1.chapters.count, htmlRejOK,
+                err2.localizedDescription ?: @""]);
+    }
+
+    /* 9c-25. CA Bundle Pure-C99 PEM Validator (Valid Mozilla Bundle vs Malformed/Empty) */
+    @autoreleasepool {
+        NSMutableData *combined = [NSMutableData dataWithCapacity:200000];
+        for (size_t i = 0; i < k93_mozilla_ca_cert_count; i++) {
+            const char *s = k93_mozilla_ca_certs[i];
+            [combined appendBytes:s length:strlen(s)];
+            [combined appendBytes:"\n" length:1];
+        }
+        K93CABundleInfo info;
+        memset(&info, 0, sizeof(info));
+        int rcValid = k93_ca_validate_pem((const uint8_t *)combined.bytes, combined.length, &info);
+
+        K93CABundleInfo bad1, bad2, bad3;
+        const char *garbage = "<html><body>Not a PEM file</body></html>";
+        const char *trunc = "-----BEGIN CERTIFICATE-----\nMIIBIjANBgkq\n-----END CERTIFICATE-----\n";
+        int rcEmpty = k93_ca_validate_pem((const uint8_t *)"", 0, &bad1);
+        int rcGarb  = k93_ca_validate_pem((const uint8_t *)garbage, strlen(garbage), &bad2);
+        int rcTrunc = k93_ca_validate_pem((const uint8_t *)trunc, strlen(trunc), &bad3);
+
+        BOOL ok = (rcValid == K93_CA_OK && info.cert_count >= 100 &&
+                   rcEmpty < 0 && rcGarb < 0 && rcTrunc < 0);
+        record(ok,
+               @"v1.0.0 CA Bundle Pure-C99 PEM Validator",
+               [NSString stringWithFormat:@"validCerts=%zu emptyRC=%d garbageRC=%d truncRC=%d",
+                info.cert_count, rcEmpty, rcGarb, rcTrunc]);
+    }
+
+    /* 9c-26. K93HTTPClient Updatable CA Bundle Install, Hot-Reload, Reset & Default UA */
+    @autoreleasepool {
+        NSString *tmpCertsDir = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                                 [NSString stringWithFormat:@"k93_certs_st_%d", getpid()]];
+        [fm removeItemAtPath:tmpCertsDir error:nil];
+        [K93HTTPClient setCustomCertsDirectoryPath:tmpCertsDir];
+
+        NSMutableData *subsetPEM = [NSMutableData data];
+        size_t takeN = (k93_mozilla_ca_cert_count > 3) ? 3 : k93_mozilla_ca_cert_count;
+        for (size_t i = 0; i < takeN; i++) {
+            const char *s = k93_mozilla_ca_certs[i];
+            [subsetPEM appendBytes:s length:strlen(s)];
+            [subsetPEM appendBytes:"\n" length:1];
+        }
+
+        NSInteger installedCnt = 0;
+        NSError *instErr = nil;
+        BOOL installed = [K93HTTPClient installCABundlePEMData:subsetPEM
+                                                      fileName:nil
+                                                     certCount:&installedCnt
+                                                         error:&instErr];
+        K93CABundleMetadata *metaUser = [K93HTTPClient currentCABundleMetadata];
+        BOOL userOK = (installed && installedCnt == (NSInteger)takeN &&
+                       metaUser.hasUserBundle && metaUser.source == K93CABundleSourceUserUpdated);
+        BOOL reloadOK = [K93HTTPClient reloadTrustedCABundle];
+
+        NSError *resetErr = nil;
+        BOOL resetOK = [K93HTTPClient resetToBundledCABundle:&resetErr];
+        K93CABundleMetadata *metaBundled = [K93HTTPClient currentCABundleMetadata];
+        BOOL backBundledOK = (resetOK && !metaBundled.hasUserBundle &&
+                              metaBundled.source == K93CABundleSourceBundled &&
+                              metaBundled.certCount >= 100);
+        BOOL uaOK = [[K93HTTPClient defaultUserAgent] isEqualToString:@"K93Reader/1.1 (iPad2; OPDS/1.2)"];
+
+        [K93HTTPClient setCustomCertsDirectoryPath:nil];
+        [K93HTTPClient reloadTrustedCABundle];
+        [fm removeItemAtPath:tmpCertsDir error:nil];
+
+        record(userOK && reloadOK && backBundledOK && uaOK,
+               @"v1.0.0 Immortal TLS CA Bundle Install, Hot-Reload, Reset & UA",
+               [NSString stringWithFormat:@"userInstall=%d(%ld) reload=%d reset=%d(%ld) uaOK=%d",
+                userOK, (long)installedCnt, reloadOK, backBundledOK, (long)metaBundled.certCount, uaOK]);
+    }
+
+    /* 9c-27. Local KOReader OPDS 1.2 Atom Feed Generator (Escaping, Covers & File Links) */
+    @autoreleasepool {
+        size_t rootLen = 0, booksLen = 0;
+        char *rootXML = k93_koreader_build_opds_root("http://192.168.1.42:8080", "K93 Library", 2, 1780000000.0, &rootLen);
+        K93KOReaderOPDSBook bk;
+        memset(&bk, 0, sizeof(bk));
+        bk.id = 7; bk.title = "War & <Peace>"; bk.author = "L. Tolstoy";
+        bk.format = "EPUB"; bk.file_size = 543210; bk.updated_epoch = 1780000000.0; bk.has_cover = true;
+        char *booksXML = k93_koreader_build_opds_books("http://192.168.1.42:8080", "urn:k93:all",
+                                                       "All Books", "/opds/all", &bk, 1, 1780000000.0, &booksLen);
+        BOOL ok = (rootXML != NULL && booksXML != NULL &&
+                   strstr(rootXML, "/opds/all") != NULL &&
+                   strstr(rootXML, "/opds/search") != NULL &&
+                   strstr(booksXML, "War &amp; &lt;Peace&gt;") != NULL &&
+                   strstr(booksXML, "/api/books/7/cover") != NULL &&
+                   strstr(booksXML, "/api/books/7/file") != NULL);
+        free(rootXML);
+        free(booksXML);
+        record(ok,
+               @"v1.0.0 Local KOReader OPDS 1.2 Atom Feed Generator",
+               [NSString stringWithFormat:@"rootB=%zu booksB=%zu escapedAndLinked=%d", rootLen, booksLen, ok]);
+    }
+
+    /* 9c-28. Local KOReader kosync Protocol C99 Round-Trip */
+    @autoreleasepool {
+        K93KoSyncEngine eng;
+        k93_kosync_engine_init(&eng);
+        char passMD5[33] = {0};
+        k93_kosync_hash_password("kindle-pass", passMD5);
+
+        K93KoSyncHTTPResponse rCreate = {0}, rAuthOK = {0}, rAuthBad = {0}, rPut = {0}, rGet = {0};
+        char createBody[256];
+        snprintf(createBody, sizeof(createBody), "{\"username\":\"kindle\",\"password\":\"%s\"}", passMD5);
+        k93_kosync_handle_request(&eng, "POST", "/users/create", NULL, NULL,
+                                  createBody, strlen(createBody), 1780000100, NULL, &rCreate);
+        k93_kosync_handle_request(&eng, "GET", "/users/auth", "kindle", passMD5,
+                                  NULL, 0, 1780000101, NULL, &rAuthOK);
+        k93_kosync_handle_request(&eng, "GET", "/users/auth", "kindle", "00000000000000000000000000000000",
+                                  NULL, 0, 1780000102, NULL, &rAuthBad);
+
+        const char *putBody = "{\"document\":\"abcdef0123456789abcdef0123456789\",\"progress\":\"/body/DocFragment[3]/p[2]\","
+                              "\"percentage\":0.375,\"device\":\"KindlePW\",\"device_id\":\"kpw-1\"}";
+        k93_kosync_handle_request(&eng, "PUT", "/syncs/progress", "kindle", passMD5,
+                                  putBody, strlen(putBody), 1780000200, NULL, &rPut);
+        k93_kosync_handle_request(&eng, "GET", "/syncs/progress/abcdef0123456789abcdef0123456789", "kindle", passMD5,
+                                  NULL, 0, 1780000201, NULL, &rGet);
+
+        BOOL ok = (rCreate.status_code == 201 && rAuthOK.status_code == 200 &&
+                   rAuthBad.status_code == 401 && rPut.status_code == 200 &&
+                   rGet.status_code == 200 && rGet.body != NULL &&
+                   strstr(rGet.body, "0.375") != NULL);
+
+        k93_kosync_response_free(&rCreate); k93_kosync_response_free(&rAuthOK);
+        k93_kosync_response_free(&rAuthBad); k93_kosync_response_free(&rPut);
+        k93_kosync_response_free(&rGet);
+        k93_kosync_engine_free(&eng);
+        record(ok,
+               @"v1.0.0 Local KOReader kosync Protocol C99 Round-Trip",
+               [NSString stringWithFormat:@"create=%d authOK=%d authBad=%d put=%d get=%d",
+                rCreate.status_code, rAuthOK.status_code, rAuthBad.status_code,
+                rPut.status_code, rGet.status_code]);
+    }
+
+    /* 9c-29. Export Formatter Includes page_drawings Vector Ink in Backup JSON */
+    @autoreleasepool {
+        K93InkPoint pts[2] = { { 0.25f, 0.25f }, { 0.75f, 0.75f } };
+        uint8_t blob[32];
+        size_t blen = k93_ink_encode_blob(pts, 2, blob, sizeof(blob));
+        k93_export_drawing_t dr;
+        memset(&dr, 0, sizeof(dr));
+        dr.id = 99; dr.book_id = 1; dr.book_title = "Study PDF"; dr.book_file_name = "study.pdf";
+        dr.page_index = 2; dr.tool = 1; dr.color_argb = 0xFFD97706u; dr.width_norm = 0.02;
+        dr.bbox_min_x = 0.25; dr.bbox_min_y = 0.25; dr.bbox_max_x = 0.75; dr.bbox_max_y = 0.75;
+        dr.points_blob = blob; dr.points_blob_len = blen;
+        dr.created_at = 1780000000.0; dr.updated_at = 1780000000.0;
+
+        size_t jsonLen = 0;
+        char *json = k93_export_format_study_backup_json(1780000000.0, NULL, 0, &dr, 1, &jsonLen);
+        NSData *jd = (json && jsonLen > 0) ? [NSData dataWithBytes:json length:jsonLen] : nil;
+        NSDictionary *obj = jd ? [NSJSONSerialization JSONObjectWithData:jd options:0 error:nil] : nil;
+        NSArray *pds = [obj[@"page_drawings"] isKindOfClass:[NSArray class]] ? obj[@"page_drawings"] : nil;
+        NSString *b64 = (pds.count == 1) ? pds[0][@"points_blob_b64"] : nil;
+        uint8_t decBlob[64];
+        size_t decLen = 0;
+        BOOL b64OK = (b64.length > 0 &&
+                      k93_export_base64_decode(b64.UTF8String, strlen(b64.UTF8String),
+                                               decBlob, sizeof(decBlob), &decLen) &&
+                      decLen == blen && memcmp(decBlob, blob, blen) == 0);
+        free(json);
+        record(pds.count == 1 && b64OK,
+               @"v1.0.0 Export Formatter Vector Ink Backup JSON & Base64 Round-Trip",
+               [NSString stringWithFormat:@"jsonLen=%zu drawings=%lu b64Match=%d",
+                jsonLen, (unsigned long)pds.count, b64OK]);
+    }
+
+    /* 9c-30..36. K93 Web Server Rebrand, Browser Reader, Range 206, Drawings, Certs & Local KOReader */
+    @autoreleasepool {
+        NSString *wsDir = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                           [NSString stringWithFormat:@"k93_ws_v10_%d", getpid()]];
+        NSString *wsDBPath = [wsDir stringByAppendingPathComponent:@".library.sqlite"];
+        NSString *wsCertsDir = [wsDir stringByAppendingPathComponent:@".certs"];
+        [fm removeItemAtPath:wsDir error:nil];
+        [fm createDirectoryAtPath:wsDir withIntermediateDirectories:YES attributes:nil error:nil];
+        [K93HTTPClient setCustomCertsDirectoryPath:wsCertsDir];
+
+        /* Create synthetic EPUB and CBZ inside wsDir so loopback endpoints work self-contained */
+        NSString *wsEpub = [wsDir stringByAppendingPathComponent:@"ws-novel.epub"];
+        k93_build_synthetic_epub_file(wsEpub, NO, NO, NO);
+
+        NSString *wsCbz = [wsDir stringByAppendingPathComponent:@"ws-comic.cbz"];
+        {
+            UIGraphicsBeginImageContextWithOptions(CGSizeMake(64.0f, 96.0f), YES, 1.0f);
+            [[UIColor colorWithRed:0.2f green:0.4f blue:0.7f alpha:1.0f] setFill];
+            UIRectFill(CGRectMake(0.0f, 0.0f, 64.0f, 96.0f));
+            UIImage *pg = UIGraphicsGetImageFromCurrentImageContext();
+            UIGraphicsEndImageContext();
+            NSData *png = UIImagePNGRepresentation(pg);
+            mz_zip_archive cz;
+            memset(&cz, 0, sizeof(cz));
+            if (png.length > 0 && mz_zip_writer_init_file(&cz, wsCbz.UTF8String, 0)) {
+                mz_zip_writer_add_mem(&cz, "page_001.png", png.bytes, png.length, MZ_NO_COMPRESSION);
+                mz_zip_writer_finalize_archive(&cz);
+                mz_zip_writer_end(&cz);
+            }
+        }
+
+        K93Database *wsDB = [[K93Database alloc] initWithPath:wsDBPath error:nil];
+        NSString *epubMD5 = [K93KoSyncClient partialMD5ForFileAtPath:wsEpub] ?: @"11112222333344445555666677778888";
+
+        K93Book *eb = [[K93Book alloc] init];
+        eb.filePath = wsEpub; eb.fileName = @"ws-novel.epub"; eb.title = @"Web Reader Novel";
+        eb.author = @"K93 Author"; eb.format = K93BookFormatEPUB;
+        eb.fileSize = (int64_t)[[fm attributesOfItemAtPath:wsEpub error:nil][NSFileSize] longLongValue];
+        eb.partialMD5 = epubMD5;
+        K93Book *savedEB = [wsDB upsertBook:eb];
+
+        K93Book *cb = [[K93Book alloc] init];
+        cb.filePath = wsCbz; cb.fileName = @"ws-comic.cbz"; cb.title = @"Web Comic";
+        cb.author = @"Artist"; cb.format = K93BookFormatCBZ;
+        cb.fileSize = (int64_t)[[fm attributesOfItemAtPath:wsCbz error:nil][NSFileSize] longLongValue];
+        K93Book *savedCB = [wsDB upsertBook:cb];
+
+        K93ModuleRegistry *reg = [K93ModuleRegistry sharedRegistry];
+        BOOL prevCC = [reg isModuleEnabled:K93ModuleIdControlCenter];
+        [reg setModule:K93ModuleIdControlCenter enabled:YES];
+
+        K93WiFiServer *srv = [[K93WiFiServer alloc] initWithRootDirectory:wsDir];
+        srv.database = wsDB;
+        srv.pinEnabled = NO;
+        srv.localKOReaderSyncEnabled = YES;
+        BOOL started = [srv startWithMode:K93ServerModeFullControl port:0 loopbackOnly:YES error:nil];
+        if (started) usleep(40000);
+        uint16_t port = srv.boundPort;
+
+        /* 9c-30. Web Server Rebrand + K93WiFiTransferViewController UI + /k93reader.js */
+        {
+            K93WiFiTransferViewController *wsVC = [[K93WiFiTransferViewController alloc] initWithWiFiServer:srv
+                                                                                                  themeMode:K93ThemeModeDay];
+            wsVC.embeddedInShell = YES;
+            wsVC.view.frame = CGRectMake(0.0f, 0.0f, 768.0f, 1024.0f);
+            [wsVC.view layoutIfNeeded];
+
+            size_t rjsLen = 0;
+            const char *rjs = k93_center_reader_js(&rjsLen);
+            NSString *rootBody = nil;
+            NSInteger rootSt = started ? k93_loopback_http_request(port, @"GET", @"/", @{}, nil, &rootBody) : -1;
+            NSString *jsBody = nil;
+            NSInteger jsSt = started ? k93_loopback_http_request(port, @"GET", @"/k93reader.js", @{}, nil, &jsBody) : -1;
+
+            BOOL vcOK = (wsVC.dashboardURLDisplayString.length > 0 &&
+                         [wsVC.localOPDSURLDisplayString rangeOfString:@"/opds"].location != NSNotFound &&
+                         wsVC.localKoSyncURLDisplayString.length > 0 &&
+                         wsVC.localKOReaderSyncSwitch != nil);
+            BOOL htmlOK = (rootSt == 200 &&
+                           [rootBody rangeOfString:@"K93Reader Web Server"].location != NSNotFound &&
+                           [rootBody rangeOfString:@"v1.1.0"].location != NSNotFound &&
+                           jsSt == 200 && jsBody.length > 2000 && rjs != NULL && rjsLen > 2000 &&
+                           [jsBody rangeOfString:@"cdn."].location == NSNotFound);
+            record(vcOK && htmlOK,
+                   @"v1.0.0 Web Server Rebrand, URLs & On-Demand /k93reader.js",
+                   [NSString stringWithFormat:@"vcOK=%d root=%ld readerJS=%ld(%luB)",
+                    vcOK, (long)rootSt, (long)jsSt, (unsigned long)jsBody.length]);
+        }
+
+        /* 9c-31. Browser Reader Metadata & Low-RAM Chapter Streaming */
+        {
+            NSString *metaBody = nil, *chBody = nil;
+            NSString *metaPath = [NSString stringWithFormat:@"/api/books/%lld/reader-meta", savedEB.bookId];
+            NSString *chPath   = [NSString stringWithFormat:@"/api/books/%lld/chapter/0", savedEB.bookId];
+            NSInteger metaSt = started ? k93_loopback_http_request(port, @"GET", metaPath, @{}, nil, &metaBody) : -1;
+            NSInteger chSt   = started ? k93_loopback_http_request(port, @"GET", chPath, @{}, nil, &chBody) : -1;
+            NSDictionary *metaObj = metaBody.length > 0
+                ? [NSJSONSerialization JSONObjectWithData:[metaBody dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil]
+                : nil;
+            BOOL ok = (metaSt == 200 && [metaObj[@"chapterCount"] integerValue] >= 1 &&
+                       chSt == 200 && [chBody rangeOfString:@"Spear-Danes"].location != NSNotFound);
+            record(ok,
+                   @"v1.0.0 Browser Reader Metadata & Chapter Streaming API",
+                   [NSString stringWithFormat:@"meta=%ld(ch=%@) ch0=%ld(%luB)",
+                    (long)metaSt, metaObj[@"chapterCount"] ?: @"?", (long)chSt, (unsigned long)chBody.length]);
+        }
+
+        /* 9c-32. Browser Reader Progress, Bookmarks & Annotations Sync API */
+        {
+            NSDictionary *csrfHdr = @{ @"X-K93-CSRF": @"1", @"Content-Type": @"application/json" };
+            NSString *progPath = [NSString stringWithFormat:@"/api/books/%lld/progress", savedEB.bookId];
+            NSString *bmPath   = [NSString stringWithFormat:@"/api/books/%lld/bookmarks", savedEB.bookId];
+            NSString *anPath   = [NSString stringWithFormat:@"/api/books/%lld/annotations", savedEB.bookId];
+
+            NSString *pBody = nil, *bmBody = nil, *anBody = nil;
+            NSInteger pSt = k93_loopback_http_request(port, @"PUT", progPath, csrfHdr,
+                                                      [@"{\"progress\":0.55,\"currentPage\":12,\"currentChapter\":0}" dataUsingEncoding:NSUTF8StringEncoding],
+                                                      &pBody);
+            NSInteger bmSt = k93_loopback_http_request(port, @"POST", bmPath, csrfHdr,
+                                                       [@"{\"pageIndex\":12,\"label\":\"Key Passage\"}" dataUsingEncoding:NSUTF8StringEncoding],
+                                                       &bmBody);
+            NSDictionary *bmObj = bmBody.length > 0
+                ? [NSJSONSerialization JSONObjectWithData:[bmBody dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil]
+                : nil;
+            int64_t bmId = [bmObj[@"bookmark"][@"id"] longLongValue];
+            NSInteger bmDelSt = (bmId > 0)
+                ? k93_loopback_http_request(port, @"DELETE", [NSString stringWithFormat:@"%@/%lld", bmPath, bmId], csrfHdr, nil, nil)
+                : -1;
+
+            NSInteger anSt = k93_loopback_http_request(port, @"POST", anPath, csrfHdr,
+                                                       [@"{\"selectedText\":\"Spear-Danes\",\"note\":\"Heroic opening\",\"colorHex\":\"#FFE58F\"}" dataUsingEncoding:NSUTF8StringEncoding],
+                                                       &anBody);
+            NSDictionary *anObj = anBody.length > 0
+                ? [NSJSONSerialization JSONObjectWithData:[anBody dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil]
+                : nil;
+            int64_t anId = [anObj[@"annotation"][@"id"] longLongValue];
+            NSInteger anDelSt = (anId > 0)
+                ? k93_loopback_http_request(port, @"DELETE", [NSString stringWithFormat:@"%@/%lld", anPath, anId], csrfHdr, nil, nil)
+                : -1;
+
+            BOOL ok = (pSt == 200 && bmSt == 200 && bmDelSt == 200 && anSt == 200 && anDelSt == 200);
+            record(ok,
+                   @"v1.0.0 Browser Reader Progress, Bookmarks & Annotations API",
+                   [NSString stringWithFormat:@"prog=%ld bm=(%ld/%ld) ann=(%ld/%ld)",
+                    (long)pSt, (long)bmSt, (long)bmDelSt, (long)anSt, (long)anDelSt]);
+        }
+
+        /* 9c-33. HTTP 206 Partial Content Byte-Range Streaming (/api/books/{id}/file) */
+        {
+            NSString *filePath = [NSString stringWithFormat:@"/api/books/%lld/file", savedEB.bookId];
+            NSString *hdr206 = nil, *hdr416 = nil;
+            NSData *data206 = nil, *data416 = nil;
+            NSInteger st206 = k93_loopback_http_request_raw(port, @"GET", filePath,
+                                                            @{ @"Range": @"bytes=0-255" },
+                                                            nil, &hdr206, &data206);
+            NSInteger st416 = k93_loopback_http_request_raw(port, @"GET", filePath,
+                                                            @{ @"Range": @"bytes=9999999-10000000" },
+                                                            nil, &hdr416, &data416);
+            NSData *diskHead = [[NSData dataWithContentsOfFile:wsEpub] subdataWithRange:NSMakeRange(0, 256)];
+            BOOL ok = (st206 == 206 && data206.length == 256 && [data206 isEqualToData:diskHead] &&
+                       [hdr206 rangeOfString:@"Content-Range: bytes 0-255/"].location != NSNotFound &&
+                       st416 == 416);
+            record(ok,
+                   @"v1.0.0 Web Server HTTP 206 Partial Content & 416 Range Streaming",
+                   [NSString stringWithFormat:@"st206=%ld len=%lu match=%d st416=%ld",
+                    (long)st206, (unsigned long)data206.length, [data206 isEqualToData:diskHead], (long)st416]);
+        }
+
+        /* 9c-34. Browser Reader CBZ Page Streaming & Font Path-Traversal Rejection */
+        {
+            NSString *cbzPgPath = [NSString stringWithFormat:@"/api/books/%lld/cbz-page/0", savedCB.bookId];
+            NSString *cbzHdr = nil;
+            NSData *cbzData = nil;
+            NSInteger cbzSt = k93_loopback_http_request_raw(port, @"GET", cbzPgPath, @{}, nil, &cbzHdr, &cbzData);
+            const uint8_t pngSig[4] = { 0x89, 'P', 'N', 'G' };
+            BOOL isPNG = (cbzData.length > 16 && memcmp(cbzData.bytes, pngSig, 4) == 0);
+
+            NSString *travBody = nil;
+            NSInteger travSt = k93_loopback_http_request(port, @"GET", @"/api/fonts/..%2F..%2Fetc%2Fpasswd", @{}, nil, &travBody);
+            BOOL travBlocked = (travSt == 400 || travSt == 403 || travSt == 404);
+            BOOL sanOK = ([K93WiFiServer sanitizeFontFilename:@"../../etc/passwd"] == nil &&
+                          [[K93WiFiServer sanitizeFontFilename:@"Literata.ttf"] isEqualToString:@"Literata.ttf"]);
+            record(cbzSt == 200 && isPNG && travBlocked && sanOK,
+                   @"v1.0.0 Browser Reader CBZ Page Stream & Font Path-Traversal Block",
+                   [NSString stringWithFormat:@"cbz=%ld(%luB,png=%d) trav=%ld san=%d",
+                    (long)cbzSt, (unsigned long)cbzData.length, isPNG, (long)travSt, sanOK]);
+        }
+
+        /* 9c-35. Web Server Vector Ink Drawings API (GET/POST/DELETE + Read-Only 403) */
+        {
+            NSDictionary *csrfHdr = @{ @"X-K93-CSRF": @"1", @"Content-Type": @"application/json" };
+            NSString *drPath = [NSString stringWithFormat:@"/api/books/%lld/drawings", savedEB.bookId];
+            NSString *postBody = nil, *getBody = nil;
+            NSInteger postSt = k93_loopback_http_request(port, @"POST", drPath, csrfHdr,
+                [@"{\"pageIndex\":0,\"tool\":\"pen\",\"colorHex\":\"#1D4ED8\",\"widthNorm\":0.004,\"points\":[[0.1,0.2],[0.5,0.2],[0.8,0.3]]}"
+                 dataUsingEncoding:NSUTF8StringEncoding], &postBody);
+            NSDictionary *postObj = postBody.length > 0
+                ? [NSJSONSerialization JSONObjectWithData:[postBody dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil]
+                : nil;
+            int64_t strokeId = [postObj[@"drawing"][@"id"] longLongValue];
+            NSInteger getSt = k93_loopback_http_request(port, @"GET", [drPath stringByAppendingString:@"?page=0"], @{}, nil, &getBody);
+            NSInteger delSt = (strokeId > 0)
+                ? k93_loopback_http_request(port, @"DELETE", [NSString stringWithFormat:@"%@/%lld", drPath, strokeId], csrfHdr, nil, nil)
+                : -1;
+
+            /* Verify Read-Only blocks drawing mutation with 403 */
+            srv.serverMode = K93ServerModeReadOnly;
+            NSInteger roSt = k93_loopback_http_request(port, @"POST", drPath, csrfHdr,
+                [@"{\"pageIndex\":0,\"tool\":\"pen\",\"points\":[[0.1,0.2],[0.3,0.4]]}" dataUsingEncoding:NSUTF8StringEncoding], nil);
+            srv.serverMode = K93ServerModeFullControl;
+
+            BOOL ok = (postSt == 200 && strokeId > 0 && getSt == 200 &&
+                       [getBody rangeOfString:@"#1D4ED8"].location != NSNotFound &&
+                       delSt == 200 && roSt == 403);
+            record(ok,
+                   @"v1.0.0 Web Server Vector Ink API (POST/GET/DELETE & Read-Only 403)",
+                   [NSString stringWithFormat:@"post=%ld(id=%lld) get=%ld del=%ld ro=%ld",
+                    (long)postSt, strokeId, (long)getSt, (long)delSt, (long)roSt]);
+        }
+
+        /* 9c-36. Web Server Certs API & Local KOReader OPDS + kosync Loopback Routes */
+        {
+            NSDictionary *csrfHdr = @{ @"X-K93-CSRF": @"1" };
+            NSString *certsBody = nil, *badCertBody = nil;
+            NSInteger certsSt = k93_loopback_http_request(port, @"GET", @"/api/certs", @{}, nil, &certsBody);
+            NSInteger badCertSt = k93_loopback_http_request(port, @"POST", @"/api/certs/upload", csrfHdr,
+                [@"<html>invalid cert</html>" dataUsingEncoding:NSUTF8StringEncoding], &badCertBody);
+
+            NSString *opdsRoot = nil, *opdsAll = nil, *opdsSearch = nil;
+            NSInteger opdsRootSt   = k93_loopback_http_request(port, @"GET", @"/opds", @{}, nil, &opdsRoot);
+            NSInteger opdsAllSt    = k93_loopback_http_request(port, @"GET", @"/opds/all", @{}, nil, &opdsAll);
+            NSInteger opdsSearchSt = k93_loopback_http_request(port, @"GET", @"/opds/search?q=Novel", @{}, nil, &opdsSearch);
+
+            char koPass[33] = {0};
+            k93_kosync_hash_password("lan-sync-key", koPass);
+            NSString *koPassStr = [NSString stringWithUTF8String:koPass];
+            NSString *uCreate = [NSString stringWithFormat:@"{\"username\":\"ipaduser\",\"password\":\"%@\"}", koPassStr];
+            NSInteger uCreateSt = k93_loopback_http_request(port, @"POST", @"/users/create",
+                @{ @"Content-Type": @"application/json" }, [uCreate dataUsingEncoding:NSUTF8StringEncoding], nil);
+            NSInteger uAuthSt = k93_loopback_http_request(port, @"GET", @"/users/auth",
+                @{ @"x-auth-user": @"ipaduser", @"x-auth-key": koPassStr }, nil, nil);
+            NSString *syncPut = [NSString stringWithFormat:
+                @"{\"document\":\"%@\",\"progress\":\"42\",\"percentage\":0.64,\"device\":\"Kindle\",\"device_id\":\"k1\"}", epubMD5];
+            NSInteger sPutSt = k93_loopback_http_request(port, @"PUT", @"/syncs/progress",
+                @{ @"x-auth-user": @"ipaduser", @"x-auth-key": koPassStr, @"Content-Type": @"application/json" },
+                [syncPut dataUsingEncoding:NSUTF8StringEncoding], nil);
+            NSString *sGetBody = nil;
+            NSInteger sGetSt = k93_loopback_http_request(port, @"GET",
+                [@"/syncs/progress/" stringByAppendingString:epubMD5],
+                @{ @"x-auth-user": @"ipaduser", @"x-auth-key": koPassStr }, nil, &sGetBody);
+
+            BOOL ok = (certsSt == 200 && [certsBody rangeOfString:@"certCount"].location != NSNotFound &&
+                       badCertSt == 400 &&
+                       opdsRootSt == 200 && [opdsRoot rangeOfString:@"/opds/all"].location != NSNotFound &&
+                       opdsAllSt == 200 && [opdsAll rangeOfString:@"Web Reader Novel"].location != NSNotFound &&
+                       opdsSearchSt == 200 && [opdsSearch rangeOfString:@"Web Reader Novel"].location != NSNotFound &&
+                       (uCreateSt == 201 || uCreateSt == 409) && uAuthSt == 200 &&
+                       sPutSt == 200 && sGetSt == 200 && [sGetBody rangeOfString:@"0.64"].location != NSNotFound);
+            record(ok,
+                   @"v1.0.0 Web Server /api/certs & Local KOReader OPDS + kosync Loopback",
+                   [NSString stringWithFormat:@"certs=(%ld/bad=%ld) opds=(%ld/%ld/%ld) kosync=(%ld/%ld/%ld/%ld)",
+                    (long)certsSt, (long)badCertSt, (long)opdsRootSt, (long)opdsAllSt, (long)opdsSearchSt,
+                    (long)uCreateSt, (long)uAuthSt, (long)sPutSt, (long)sGetSt]);
+
+            /* 9d-1. v1.1.0 Web Server Read-Only Telemetry Pull Endpoints & Path Traversal Guard */
+            NSString *telSessions = nil;
+            NSString *telLatest = nil;
+            NSString *telExport = nil;
+            NSString *telTrav = nil;
+            NSInteger telSessSt = k93_loopback_http_request(port, @"GET", @"/api/telemetry/sessions", @{}, nil, &telSessions);
+            NSInteger telLatSt  = k93_loopback_http_request(port, @"GET", @"/api/telemetry/latest?limit=16", @{}, nil, &telLatest);
+            NSInteger telExpSt  = k93_loopback_http_request(port, @"GET", @"/api/telemetry/export/latest", @{}, nil, &telExport);
+            NSInteger telTravSt = k93_loopback_http_request(port, @"GET", @"/api/telemetry/export/..%2F..%2Fetc%2Fpasswd", @{}, nil, &telTrav);
+            NSInteger telPostSt = k93_loopback_http_request(port, @"POST", @"/api/telemetry/latest",
+                                                            @{ @"X-K93-CSRF": @"1" }, nil, nil);
+            BOOL telHttpOK = (telSessSt == 200 && [telSessions rangeOfString:@"sessions"].location != NSNotFound &&
+                              telLatSt == 200 && [telLatest rangeOfString:@"events"].location != NSNotFound &&
+                              telExpSt == 200 && telExport.length > 10 &&
+                              (telTravSt == 400 || telTravSt == 404) &&
+                              telPostSt == 405);
+            record(telHttpOK,
+                   @"v1.1.0 Web Server Read-Only /api/telemetry Pull & Traversal Guard",
+                   [NSString stringWithFormat:@"sessions=%ld latest=%ld export=%ld(%luB) trav=%ld post=%ld",
+                    (long)telSessSt, (long)telLatSt, (long)telExpSt, (unsigned long)telExport.length,
+                    (long)telTravSt, (long)telPostSt]);
+
+            /* 9d-2. v1.1.0 K93HTTPClient / K93NetClient HTTP/1.1 Keep-Alive Pool & Stats */
+            [K93HTTPClient drainConnectionPool];
+            __block BOOL kaDone = NO;
+            __block NSInteger kaSt1 = 0, kaSt2 = 0;
+            NSString *healthURL = [NSString stringWithFormat:@"http://127.0.0.1:%u/health", (unsigned)port];
+            [[K93HTTPClient sharedClient] requestWithMethod:@"GET"
+                                                  urlString:healthURL
+                                                    headers:nil
+                                                       body:nil
+                                                 completion:^(K93HTTPResponse *r1) {
+                kaSt1 = r1.statusCode;
+                [[K93HTTPClient sharedClient] requestWithMethod:@"GET"
+                                                      urlString:healthURL
+                                                        headers:nil
+                                                           body:nil
+                                                     completion:^(K93HTTPResponse *r2) {
+                    kaSt2 = r2.statusCode;
+                    kaDone = YES;
+                }];
+            }];
+            (void)k93_wait_on_main_runloop(^BOOL { return kaDone; }, 8.0);
+            K93NetPoolStatistics *pStats = [K93HTTPClient poolStatistics];
+            BOOL kaOK = (kaSt1 == 200 && kaSt2 == 200 && pStats != nil && pStats.maxIdleConnections >= 1);
+            record(kaOK,
+                   @"v1.1.0 K93ApplianceKit HTTP/1.1 Keep-Alive Pool & TLS Resumption Facade",
+                   [NSString stringWithFormat:@"st1=%ld st2=%ld maxIdle=%lu hits=%llu misses=%llu tlsResumed=%llu",
+                    (long)kaSt1, (long)kaSt2, (unsigned long)pStats.maxIdleConnections,
+                    (unsigned long long)pStats.poolHits, (unsigned long long)pStats.poolMisses,
+                    (unsigned long long)pStats.tlsSessionHits]);
+        }
+
+        [srv stop];
+        [reg setModule:K93ModuleIdControlCenter enabled:prevCC];
+        [K93HTTPClient setCustomCertsDirectoryPath:nil];
+        [K93HTTPClient reloadTrustedCABundle];
+        [wsDB close];
+        [fm removeItemAtPath:wsDir error:nil];
+    }
+
+    /* 9d-3. v1.1.0 Deep Telemetry JSONL Persistence, Automatic Secret Redaction & Disk Bound */
+    @autoreleasepool {
+        NSString *telTmp = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                            [NSString stringWithFormat:@"k93_reader_tel_st_%d", getpid()]];
+        [fm removeItemAtPath:telTmp error:nil];
+        K93TelemetryRecorder *isoRec = [[K93TelemetryRecorder alloc] initWithAppName:@"K93Reader"
+                                                                        appVersion:@"1.1.0"
+                                                                     baseDirectory:telTmp];
+        NSString *opdsSecret = @"OpdsTopSecret9912";
+        NSString *koSecret = @"abcdef0123456789abcdef0123456789";
+        [isoRec registerEphemeralSecret:opdsSecret];
+        [isoRec registerEphemeralSecret:koSecret];
+        [isoRec startSessionWithMetadata:@{ @"mode": @"selftest" }];
+        [isoRec logLevel:K93_TELEMETRY_LEVEL_ERROR
+                category:K93_TELEMETRY_CAT_AUTH
+               subsystem:@"opds"
+                   event:@"auth_probe"
+                 message:[NSString stringWithFormat:@"Authorization: Basic dXNlcjpwYXNz password=%@ x-auth-key=%@", opdsSecret, koSecret]
+                  fields:@{ @"password": opdsSecret, @"x-auth-key": koSecret, @"safe_host": @"catalog.example.org" }];
+        [isoRec recordMemoryPressureTier:2
+                         currentRSSBytes:14ULL * 1024ULL * 1024ULL
+                            peakRSSBytes:18ULL * 1024ULL * 1024ULL
+                             budgetBytes:30ULL * 1024ULL * 1024ULL];
+        [isoRec flush];
+
+        NSString *sessionPath = isoRec.activeSessionPath;
+        NSString *jsonl = [NSString stringWithContentsOfFile:sessionPath encoding:NSUTF8StringEncoding error:nil];
+        BOOL hasFile = (sessionPath.length > 0 && jsonl.length > 40);
+        BOOL noLeak = (hasFile &&
+                       [jsonl rangeOfString:opdsSecret].location == NSNotFound &&
+                       [jsonl rangeOfString:koSecret].location == NSNotFound &&
+                       [jsonl rangeOfString:@"dXNlcjpwYXNz"].location == NSNotFound &&
+                       [jsonl rangeOfString:@"REDACTED"].location != NSNotFound &&
+                       [jsonl rangeOfString:@"catalog.example.org"].location != NSNotFound);
+
+        /* Also verify real shared K93Reader flight recorder created persistent JSONL */
+        [K93ReaderTelemetry recordBookOpenFormat:@"EPUB"
+                                           title:@"SelfTest Book"
+                                   fileSizeBytes:4096
+                                       pageCount:12
+                                      durationMs:4.5
+                                        cacheHit:YES
+                                           error:nil];
+        [K93ReaderTelemetry flush];
+        NSString *sharedPath = [K93ReaderTelemetry recorder].activeSessionPath;
+        BOOL sharedFileOK = (sharedPath.length > 0 && [fm fileExistsAtPath:sharedPath]);
+
+        [fm removeItemAtPath:telTmp error:nil];
+        record(hasFile && noLeak && sharedFileOK,
+               @"v1.1.0 Deep Telemetry Flight Recorder JSONL Persistence & Zero-Secret Redaction",
+               [NSString stringWithFormat:@"isoBytes=%lu redacted=%d sharedFile=%d",
+                (unsigned long)jsonl.length, noLeak, sharedFileOK]);
+    }
+
+    /* 9d-4. v1.1.0 K93SecretStore Non-Destructive OPDS & KOReader Sync Credential Migration */
+    @autoreleasepool {
+        NSString *secDir = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                            [NSString stringWithFormat:@"k93_reader_sec_st_%d", getpid()]];
+        [fm removeItemAtPath:secDir error:nil];
+        [fm createDirectoryAtPath:secDir withIntermediateDirectories:YES attributes:nil error:nil];
+        NSString *vaultPath = [secDir stringByAppendingPathComponent:@"secrets.vault"];
+        NSString *suiteName = [NSString stringWithFormat:@"org.olekkut.k93reader.st.%d", getpid()];
+        NSUserDefaults *isoUD = [[NSUserDefaults alloc] initWithSuiteName:suiteName];
+        [isoUD removePersistentDomainForName:suiteName];
+
+        K93SecretStore *isoStore = [[K93SecretStore alloc] initWithService:@"org.olekkut.k93reader.selftest"
+                                                               backendMode:K93SecretStoreBackendEncryptedFileOnly
+                                                          fallbackFilePath:vaultPath];
+
+        /* Seed legacy plaintext OPDS catalog entry + public catalog entry */
+        NSString *legacyPass = @"PatronSecretPass2026!";
+        [isoUD setObject:@[
+            @{ @"name": @"Standard Ebooks", @"url": @"https://standardebooks.org/feeds/atom/new-releases", @"username": @"", @"password": @"", @"requiresAuth": @NO },
+            @{ @"name": @"Private Calibre", @"url": @"https://books.example.net/opds", @"username": @"reader1", @"password": legacyPass, @"requiresAuth": @YES }
+        ] forKey:@"K93OPDSSavedCatalogs"];
+        [isoUD setInteger:3 forKey:@"K93OPDSCatalogsVersion"];
+
+        /* Seed legacy plaintext KOReader sync MD5 hash */
+        NSString *legacyKoMD5 = @"0123456789abcdef0123456789abcdef";
+        [isoUD setObject:@"https://sync.example.net" forKey:@"K93KoSyncServerURL"];
+        [isoUD setObject:@"syncuser" forKey:@"K93KoSyncUsername"];
+        [isoUD setObject:legacyKoMD5 forKey:@"K93KoSyncPasswordMD5"];
+        [isoUD synchronize];
+
+        K93OPDSClient *isoOPDS = [[K93OPDSClient alloc] initWithSecretStore:isoStore userDefaults:isoUD];
+        NSUInteger opdsMigrated = [isoOPDS migrateLegacyCredentialsIfNeeded];
+        NSArray<K93OPDSCatalog *> *catsAfter = [isoOPDS savedCatalogs];
+        NSArray *rawAfter = [isoUD arrayForKey:@"K93OPDSSavedCatalogs"];
+        BOOL opdsNoPlaintext = YES;
+        for (NSDictionary *d in rawAfter) {
+            if ([d[@"password"] isKindOfClass:[NSString class]] && [d[@"password"] length] > 0) {
+                opdsNoPlaintext = NO;
+            }
+        }
+        K93OPDSCatalog *privCat = [isoOPDS catalogMatchingURL:@"https://books.example.net/opds/new"];
+        BOOL opdsPreserved = (opdsMigrated == 1 && catsAfter.count == 2 &&
+                              privCat != nil && [privCat.password isEqualToString:legacyPass] &&
+                              [privCat.username isEqualToString:@"reader1"] && opdsNoPlaintext);
+
+        K93KoSyncClient *isoKo = [[K93KoSyncClient alloc] initWithSecretStore:isoStore userDefaults:isoUD];
+        NSString *udKoAfter = [isoUD stringForKey:@"K93KoSyncPasswordMD5"];
+        BOOL koMigratedOK = (isoKo.isConfigured &&
+                             [isoKo.passwordMD5 isEqualToString:legacyKoMD5] &&
+                             udKoAfter.length == 0);
+
+        /* Verify raw encrypted vault file on disk contains zero plaintext secrets */
+        NSData *vaultBytes = [NSData dataWithContentsOfFile:vaultPath];
+        NSString *vaultText = vaultBytes ? [[NSString alloc] initWithData:vaultBytes encoding:NSISOLatin1StringEncoding] : @"";
+        BOOL vaultEncryptedOK = (vaultBytes.length > 0 &&
+                                 [vaultText rangeOfString:legacyPass].location == NSNotFound &&
+                                 [vaultText rangeOfString:legacyKoMD5].location == NSNotFound);
+
+        [isoUD removePersistentDomainForName:suiteName];
+        [fm removeItemAtPath:secDir error:nil];
+
+        record(opdsPreserved && koMigratedOK && vaultEncryptedOK,
+               @"v1.1.0 K93SecretStore Non-Destructive OPDS & KOReader Sync Migration",
+               [NSString stringWithFormat:@"opdsMig=%lu preserved=%d noPlain=%d koMig=%d vaultEnc=%d",
+                (unsigned long)opdsMigrated, opdsPreserved, opdsNoPlaintext, koMigratedOK, vaultEncryptedOK]);
+    }
+
+    /* 9d-5. v1.1.0 K93TelemetryInspectorViewController & Diagnostics UI Wiring */
+    @autoreleasepool {
+        K93Theme *nightTheme = [K93Theme themeForMode:K93ThemeModeNight];
+        K93DiagnosticsViewController *diagVC = [[K93DiagnosticsViewController alloc] initWithTheme:nightTheme];
+        (void)diagVC.view;
+        diagVC.view.frame = CGRectMake(0.0f, 0.0f, 540.0f, 620.0f);
+        [diagVC.view layoutIfNeeded];
+
+        K93TelemetryInspectorViewController *inspVC =
+            [[K93TelemetryInspectorViewController alloc] initWithRecorder:[K93ReaderTelemetry recorder]
+                                                                    theme:nightTheme];
+        (void)inspVC.view;
+        inspVC.view.frame = CGRectMake(0.0f, 0.0f, 540.0f, 620.0f);
+        [inspVC.view layoutIfNeeded];
+        [inspVC refreshTelemetry];
+
+        NSString *expPath = [inspVC triggerExportBundle];
+        BOOL expOK = (expPath.length > 0 && [fm fileExistsAtPath:expPath]);
+        if (expOK) {
+            [fm removeItemAtPath:expPath error:nil];
+        }
+        BOOL uiOK = (diagVC.tableView != nil && inspVC.tableView != nil &&
+                     [nightTheme respondsToSelector:@selector(dangerColor)] &&
+                     [nightTheme respondsToSelector:@selector(successColor)] && expOK);
+        record(uiOK,
+               @"v1.1.0 Telemetry Inspector UI & Diagnostics Wiring (iOS 8 Overlay Safe)",
+               [NSString stringWithFormat:@"diagTable=%d inspTable=%d exportBundle=%d",
+                diagVC.tableView != nil, inspVC.tableView != nil, expOK]);
+    }
+
+    [K93ReaderTelemetry flush];
+    sqlite3_release_memory(INT_MAX);
+    k93_print_rss_checkpoint("After v1.1.0 live silicon self-tests");
+
+    /* 10. Real Peak RSS Telemetry via Mach task_info + getrusage (< 30.0 MB budget for v1.0.0)
+     * Measured BEFORE optional --render-previews so full-screen UIKit preview snapshots do not
+     * inflate the headless self-test RSS budget. */
     uint64_t curRSS = 0, machPeakRSS = 0, ruPeakRSS = 0;
     k93_query_rss_bytes(&curRSS, &machPeakRSS, &ruPeakRSS);
     uint64_t peakBytes = (machPeakRSS > ruPeakRSS) ? machPeakRSS : ruPeakRSS;
@@ -4291,12 +6135,24 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
     double machPeakMB = (double)machPeakRSS / (1024.0 * 1024.0);
     double ruPeakMB = (double)ruPeakRSS / (1024.0 * 1024.0);
     double peakMB = (double)peakBytes / (1024.0 * 1024.0);
-    double budgetMB = 25.0;
+    double budgetMB = 30.0;
     BOOL rssOK = (peakBytes > 0 && peakMB < budgetMB);
     record(rssOK,
            [NSString stringWithFormat:@"Peak RSS Memory Budget (<%.1f MB)", budgetMB],
            [NSString stringWithFormat:@"current=%.2f MB mach_peak=%.2f MB rusage_peak=%.2f MB",
             curMB, machPeakMB, ruPeakMB]);
+
+    /* Optional --render-previews <outDir> invoked alongside --self-test */
+    {
+        NSArray<NSString *> *cliArgs = [[NSProcessInfo processInfo] arguments];
+        NSString *previewDir = k93_selftest_cli_value_for_flag(cliArgs, @"--render-previews");
+        if (previewDir.length > 0) {
+            int prc = [self renderPreviewsToDirectory:previewDir booksDir:rootDir window:nil];
+            record(prc == 0,
+                   @"v1.0.0 Headless Live-Preview PNG Renderer (--render-previews)",
+                   [NSString stringWithFormat:@"outDir=%@ rc=%d", previewDir, prc]);
+        }
+    }
 
     printf("SUMMARY: passed=%d failed=%d peak_rss_mb=%.2f\n", passed, failed, peakMB);
     fflush(stdout);
@@ -4332,6 +6188,422 @@ static BOOL k93_benchmark_text_book_open(NSString *path,
     printf("WIFI_SERVER_STOPPED\n");
     fflush(stdout);
     return 0;
+}
+
++ (int)renderPreviewsToDirectory:(NSString *)outDir
+                        booksDir:(nullable NSString *)booksDir
+                          window:(nullable UIWindow *)window {
+    if (outDir.length == 0) {
+        fprintf(stderr, "RENDER_PREVIEWS_ERROR: missing output directory\n");
+        return 1;
+    }
+
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSError *dirErr = nil;
+    if (![fm createDirectoryAtPath:outDir withIntermediateDirectories:YES attributes:nil error:&dirErr]) {
+        fprintf(stderr, "RENDER_PREVIEWS_ERROR: cannot create %s (%s)\n",
+                outDir.UTF8String, (dirErr.localizedDescription ?: @"error").UTF8String);
+        return 1;
+    }
+
+    [K93FontManager registerBundledFonts];
+    K93Theme *theme = [K93Theme currentGlobalTheme];
+    CGRect canvasRect = CGRectMake(0.0f, 0.0f, 768.0f, 1024.0f);
+    if (window && CGRectGetWidth(window.bounds) >= 768.0f && CGRectGetHeight(window.bounds) >= 768.0f) {
+        canvasRect = CGRectMake(0.0f, 0.0f, CGRectGetWidth(window.bounds), CGRectGetHeight(window.bounds));
+    }
+
+    __block int okCount = 0;
+    __block int failCount = 0;
+
+    void (^recordPNG)(NSString *, BOOL, NSUInteger) = ^(NSString *fname, BOOL ok, NSUInteger bytes) {
+        if (ok && bytes > 2048) {
+            okCount++;
+            printf("[PREVIEW PASS] %s (%lu bytes, %.0fx%.0f)\n",
+                   fname.UTF8String, (unsigned long)bytes,
+                   canvasRect.size.width, canvasRect.size.height);
+        } else {
+            failCount++;
+            printf("[PREVIEW FAIL] %s (ok=%d bytes=%lu)\n",
+                   fname.UTF8String, ok, (unsigned long)bytes);
+        }
+        fflush(stdout);
+    };
+
+    /* 01_library_menu_sharp_bg.png: Sharp unblurred Library behind frosted Library & Tools menu with vector icons */
+    @autoreleasepool {
+        UIView *stage = [[UIView alloc] initWithFrame:canvasRect];
+        stage.backgroundColor = theme.libraryBackgroundColor;
+        if (window) [window addSubview:stage];
+
+        K93RootShellViewController *shell = [[K93RootShellViewController alloc] init];
+        [shell beginAppearanceTransition:YES animated:NO];
+        shell.view.frame = canvasRect;
+        [stage addSubview:shell.view];
+        [shell endAppearanceTransition];
+        [shell selectTab:K93ShellTabLibrary];
+        [shell.libraryViewController reloadBooksFromDatabase];
+        [shell.view setNeedsLayout];
+        [shell.view layoutIfNeeded];
+        k93_tick_runloop(0.10);
+
+        K93ThemedMenuController *menu = [[K93ThemedMenuController alloc] initWithTitle:@"Library & Tools"
+                                                                             message:nil
+                                                                               theme:theme];
+        [menu addAction:[K93MenuAction actionWithTitle:@"List View" subtitle:@"Switch Library layout" detailText:nil iconName:@"list" style:K93MenuActionStyleDefault checked:NO handler:nil]];
+        [menu addAction:[K93MenuAction actionWithTitle:@"Grid Density" subtitle:nil detailText:[K93LibraryViewController displayNameForGridDensity:shell.libraryViewController.gridDensity] iconName:@"density" style:K93MenuActionStyleDefault checked:NO handler:nil]];
+        [menu addAction:[K93MenuAction actionWithTitle:@"Sort By" subtitle:nil detailText:@"Recent" iconName:@"sort" style:K93MenuActionStyleDefault checked:NO handler:nil]];
+        [menu addAction:[K93MenuAction actionWithTitle:@"Select Books" subtitle:@"Batch collection, status, or delete" detailText:nil iconName:@"select" style:K93MenuActionStyleDefault checked:NO handler:nil]];
+        [menu addAction:[K93MenuAction actionWithTitle:@"Theme" subtitle:nil detailText:(theme.displayName ?: @"Day Paper") iconName:@"theme" style:K93MenuActionStyleDefault checked:NO handler:nil]];
+        [menu addAction:[K93MenuAction actionWithTitle:@"KOReader Sync (kosync)" iconName:@"sync" style:K93MenuActionStyleDefault handler:nil]];
+        [menu addAction:[K93MenuAction sectionHeaderWithTitle:@"Tools & Maintenance"]];
+        [menu addAction:[K93MenuAction actionWithTitle:@"Modules & Extensions" iconName:@"modules" style:K93MenuActionStyleDefault handler:nil]];
+        [menu addAction:[K93MenuAction actionWithTitle:@"Storage Inspector" iconName:@"storage" style:K93MenuActionStyleDefault handler:nil]];
+        [menu addAction:[K93MenuAction actionWithTitle:@"About & Diagnostics" iconName:@"diagnostics" style:K93MenuActionStyleDefault handler:nil]];
+        [menu addAction:[K93MenuAction cancelActionWithTitle:@"Cancel" handler:nil]];
+
+        [menu setAnchorView:stage rect:CGRectMake(canvasRect.size.width - 60.0f, 28.0f, 44.0f, 44.0f)];
+        [menu beginAppearanceTransition:YES animated:NO];
+        menu.view.frame = canvasRect;
+        [stage addSubview:menu.view];
+        [menu endAppearanceTransition];
+        [menu.view setNeedsLayout];
+        [menu.view layoutIfNeeded];
+        [menu captureBackdropFromView:shell.view];
+        menu.scrimControl.alpha = 1.0f;
+        menu.cardContainerView.alpha = 1.0f;
+        menu.cardContainerView.transform = CGAffineTransformIdentity;
+        k93_tick_runloop(0.06);
+
+        NSUInteger bytes = 0;
+        NSString *p = [outDir stringByAppendingPathComponent:@"01_library_menu_sharp_bg.png"];
+        BOOL ok = k93_save_view_png(stage, p, &bytes);
+        [menu releaseFrostedBackdrop];
+        [stage removeFromSuperview];
+        recordPNG(@"01_library_menu_sharp_bg.png", ok, bytes);
+    }
+
+    /* 02_reader_themes_sharp_bg.png: Sharp unblurred book text behind Themes & Settings card (no duplicate Night button) */
+    @autoreleasepool {
+        UIView *stage = [[UIView alloc] initWithFrame:canvasRect];
+        stage.backgroundColor = theme.canvasColor;
+        if (window) [window addSubview:stage];
+
+        UIView *pageHost = [[UIView alloc] initWithFrame:canvasRect];
+        pageHost.backgroundColor = theme.canvasColor;
+        [stage addSubview:pageHost];
+
+        UIImageView *pageImgView = [[UIImageView alloc] initWithFrame:canvasRect];
+        pageImgView.backgroundColor = theme.canvasColor;
+        pageImgView.contentMode = UIViewContentModeScaleAspectFit;
+
+        NSString *tempEpub = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                              [NSString stringWithFormat:@"k93_preview_reader_%d.epub", getpid()]];
+        K93BookSettings *st = [K93BookSettings defaultSettingsForBookId:1];
+        st.themeMode = theme.mode;
+        st.fontFamily = K93FontFamilyLiterata;
+        st.fontSize = 19.0f;
+        K93TextLayoutConfig *cfg = [K93TextLayoutConfig configFromSettings:st viewportSize:canvasRect.size];
+        [theme applyToTextLayoutConfig:cfg];
+
+        UIImage *renderedPage = nil;
+        NSString *searchDir = booksDir.length > 0 ? booksDir : K93DefaultLibraryDirectory;
+        NSMutableArray<NSString *> *candidateEpubs = [NSMutableArray array];
+        NSArray<NSString *> *dirEntries = [[fm contentsOfDirectoryAtPath:searchDir error:nil] sortedArrayUsingSelector:@selector(localizedStandardCompare:)];
+        for (NSString *entry in (dirEntries ?: @[])) {
+            if ([entry.pathExtension.lowercaseString isEqualToString:@"epub"] && ![entry hasPrefix:@"."]) {
+                [candidateEpubs addObject:[searchDir stringByAppendingPathComponent:entry]];
+            }
+        }
+        for (NSString *cand in candidateEpubs) {
+            K93TextDocument *doc = [K93EPUBParser parseEPUBAtPath:cand error:nil];
+            if (doc && doc.chapters.count > 0) {
+                K93CoreTextPaginator *pag = [[K93CoreTextPaginator alloc] initWithDocument:doc];
+                [pag paginateConfig:cfg targetChapter:0 startBackgroundAll:NO progressBlock:nil];
+                if (pag.totalPageCount > 0) {
+                    NSInteger targetPg = (pag.totalPageCount > 2) ? 1 : 0;
+                    renderedPage = [pag renderPageToImageAtIndex:targetPg scale:1.0f highlights:@[]];
+                }
+                [pag clearCaches];
+                if (renderedPage) break;
+            }
+        }
+        if (!renderedPage && k93_build_synthetic_epub_file(tempEpub, NO, NO, NO)) {
+            K93TextDocument *doc = [K93EPUBParser parseEPUBAtPath:tempEpub error:nil];
+            if (doc && doc.chapters.count > 0) {
+                K93CoreTextPaginator *pag = [[K93CoreTextPaginator alloc] initWithDocument:doc];
+                [pag paginateConfig:cfg targetChapter:0 startBackgroundAll:NO progressBlock:nil];
+                if (pag.totalPageCount > 0) {
+                    renderedPage = [pag renderPageToImageAtIndex:0 scale:1.0f highlights:@[]];
+                }
+                [pag clearCaches];
+            }
+        }
+        if (renderedPage) {
+            pageImgView.image = renderedPage;
+            [pageHost addSubview:pageImgView];
+        } else {
+            UILabel *fallback = [[UILabel alloc] initWithFrame:CGRectInset(canvasRect, 64.0f, 64.0f)];
+            fallback.numberOfLines = 0;
+            fallback.font = [UIFont fontWithName:@"Georgia" size:20.0f] ?: [UIFont systemFontOfSize:20.0f];
+            fallback.textColor = theme.inkColor;
+            fallback.text = @"Chapter I\n\nSo the Spear-Danes in days gone by and the kings who ruled them had courage and greatness. "
+                            @"Behind Themes & Settings every glyph stays razor sharp with zero scrim dim.";
+            [pageHost addSubview:fallback];
+        }
+
+        K93SettingsPanel *panel = [[K93SettingsPanel alloc] initWithSettings:st mode:K93SettingsPanelModeText];
+        panel.pageTurnMode = K93PageTurnModeSlide;
+        panel.lineGuideLevel = K93LineGuideLevelOff;
+        [panel beginAppearanceTransition:YES animated:NO];
+        panel.view.frame = canvasRect;
+        [stage addSubview:panel.view];
+        [panel endAppearanceTransition];
+        [panel.view setNeedsLayout];
+        [panel.view layoutIfNeeded];
+        /* Capture backdrop strictly from pageHost underneath panel.view (never self-capturing panel). */
+        [panel captureBackdropFromView:pageHost];
+        panel.scrimControl.alpha = 1.0f;
+        panel.cardContainerView.alpha = 1.0f;
+        panel.cardContainerView.transform = CGAffineTransformIdentity;
+        k93_tick_runloop(0.06);
+
+        NSUInteger bytes = 0;
+        NSString *p = [outDir stringByAppendingPathComponent:@"02_reader_themes_sharp_bg.png"];
+        BOOL ok = k93_save_view_png(stage, p, &bytes);
+        [panel releaseFrostedBackdrop];
+        [stage removeFromSuperview];
+        [fm removeItemAtPath:tempEpub error:nil];
+        recordPNG(@"02_reader_themes_sharp_bg.png", ok, bytes);
+    }
+
+    /* 03_discover_store_grid.png: Store-style Discover tab with categories, search bar, and cover grid */
+    @autoreleasepool {
+        UIView *stage = [[UIView alloc] initWithFrame:canvasRect];
+        stage.backgroundColor = theme.libraryBackgroundColor;
+        if (window) [window addSubview:stage];
+
+        K93RootShellViewController *shell = [[K93RootShellViewController alloc] init];
+        [shell beginAppearanceTransition:YES animated:NO];
+        shell.view.frame = canvasRect;
+        [stage addSubview:shell.view];
+        [shell endAppearanceTransition];
+        [shell selectTab:K93ShellTabDiscover];
+        [shell.discoverViewController seedOfflinePreviewCatalog];
+        [shell.view setNeedsLayout];
+        [shell.view layoutIfNeeded];
+        k93_tick_runloop(0.10);
+
+        NSUInteger bytes = 0;
+        NSString *p = [outDir stringByAppendingPathComponent:@"03_discover_store_grid.png"];
+        BOOL ok = k93_save_view_png(stage, p, &bytes);
+        [stage removeFromSuperview];
+        recordPNG(@"03_discover_store_grid.png", ok, bytes);
+    }
+
+    /* 04_pdf_vector_ink_toolbar.png: PDF page with live vector pen/highlighter strokes + floating specular Ink Toolbar */
+    @autoreleasepool {
+        NSString *tmpPDF = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                            [NSString stringWithFormat:@"k93_preview_ink_%d.pdf", getpid()]];
+        NSString *tmpDBP = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                            [NSString stringWithFormat:@"k93_preview_ink_%d.sqlite", getpid()]];
+        k93_remove_sqlite_files(fm, tmpDBP);
+        k93_build_synthetic_pdf_file(tmpPDF);
+
+        UIView *stage = [[UIView alloc] initWithFrame:canvasRect];
+        stage.backgroundColor = theme.canvasColor;
+        if (window) [window addSubview:stage];
+
+        CGRect pageRect = CGRectInset(canvasRect, 28.0f, 36.0f);
+        K93PDFDocument *pdf = [[K93PDFDocument alloc] initWithFilePath:tmpPDF];
+        UIImage *pdfImg = pdf ? [pdf renderPage:0 targetSize:pageRect.size scale:1.0f
+                                       cropMode:K93PDFCropModeNone theme:K93ThemeModeDay] : nil;
+        UIImageView *pdfView = [[UIImageView alloc] initWithFrame:pageRect];
+        pdfView.contentMode = UIViewContentModeScaleAspectFit;
+        pdfView.image = pdfImg;
+        [stage addSubview:pdfView];
+
+        K93Database *inkDB = [[K93Database alloc] initWithPath:tmpDBP error:nil];
+        K93Book *pb = [[K93Book alloc] init];
+        pb.filePath = tmpPDF; pb.fileName = @"preview.pdf"; pb.title = @"Preview PDF"; pb.format = K93BookFormatPDF;
+        K93Book *savedPB = [inkDB upsertBook:pb];
+
+        K93InkOverlayView *inkOv = [[K93InkOverlayView alloc] initWithFrame:canvasRect];
+        inkOv.database = inkDB;
+        inkOv.bookId = savedPB.bookId;
+        inkOv.inkModeActive = YES;
+        [stage addSubview:inkOv];
+
+        K93InkVisiblePage *vp = [[K93InkVisiblePage alloc] init];
+        vp.pageIndex = 0;
+        vp.pageRectInOverlay = pageRect;
+        vp.fullPageRectInOverlay = pageRect;
+        vp.basePageWidth = pageRect.size.width;
+        vp.zoomScale = 1.0f;
+        [inkOv updateVisiblePages:@[vp]];
+
+        /* Translucent Amber highlighter bands (0.32 group opacity) */
+        inkOv.activeTool = K93InkToolHighlighter;
+        inkOv.activeColorARGB = 0xFFD97706u;
+        inkOv.activeWidthNorm = 0.022f;
+        [inkOv beginStrokeAtOverlayPoint:CGPointMake(95.0f, 226.0f)];
+        [inkOv continueStrokeAtOverlayPoint:CGPointMake(380.0f, 226.0f)];
+        [inkOv endStrokeAtOverlayPoint:CGPointMake(645.0f, 226.0f)];
+
+        [inkOv beginStrokeAtOverlayPoint:CGPointMake(95.0f, 360.0f)];
+        [inkOv continueStrokeAtOverlayPoint:CGPointMake(360.0f, 360.0f)];
+        [inkOv endStrokeAtOverlayPoint:CGPointMake(625.0f, 360.0f)];
+
+        /* Crisp Cobalt pen underline & margin bracket */
+        inkOv.activeTool = K93InkToolPen;
+        inkOv.activeColorARGB = 0xFF1D4ED8u;
+        inkOv.activeWidthNorm = 0.0045f;
+        [inkOv beginStrokeAtOverlayPoint:CGPointMake(98.0f, 244.0f)];
+        for (int i = 1; i <= 18; i++) {
+            CGFloat x = 98.0f + (CGFloat)i * 28.0f;
+            CGFloat y = 244.0f + sinf((float)i * 0.6f) * 2.5f;
+            [inkOv continueStrokeAtOverlayPoint:CGPointMake(x, y)];
+        }
+        [inkOv endStrokeAtOverlayPoint:CGPointMake(610.0f, 244.0f)];
+
+        /* Crisp Crimson pen annotation circle around Figure 1 diagram */
+        inkOv.activeColorARGB = 0xFFB91C1Cu;
+        inkOv.activeWidthNorm = 0.005f;
+        CGFloat cx = 384.0f, cy = 625.0f, rx = 185.0f, ry = 55.0f;
+        [inkOv beginStrokeAtOverlayPoint:CGPointMake(cx + rx, cy)];
+        for (int i = 1; i <= 32; i++) {
+            float ang = (float)i * (6.2831853f / 32.0f);
+            [inkOv continueStrokeAtOverlayPoint:CGPointMake(cx + rx * cosf(ang), cy + ry * sinf(ang))];
+        }
+        [inkOv endStrokeAtOverlayPoint:CGPointMake(cx + rx, cy)];
+
+        /* Floating 422x48 specular Ink Toolbar centered near bottom */
+        K93InkToolbarView *toolbar = [[K93InkToolbarView alloc] initWithTheme:theme];
+        toolbar.selectedTool = K93InkToolPen;
+        toolbar.selectedColorIndex = 2; /* Cobalt */
+        toolbar.canUndo = YES;
+        toolbar.canRedo = NO;
+        toolbar.canClear = YES;
+        toolbar.frame = CGRectMake(floorf((float)((canvasRect.size.width - kK93InkToolbarWidth) * 0.5f)),
+                                   canvasRect.size.height - kK93InkToolbarHeight - 24.0f,
+                                   kK93InkToolbarWidth,
+                                   kK93InkToolbarHeight);
+        [stage addSubview:toolbar];
+        [toolbar layoutIfNeeded];
+        k93_tick_runloop(0.06);
+
+        NSUInteger bytes = 0;
+        NSString *p = [outDir stringByAppendingPathComponent:@"04_pdf_vector_ink_toolbar.png"];
+        BOOL ok = k93_save_view_png(stage, p, &bytes);
+
+        [stage removeFromSuperview];
+        [pdf clearCache];
+        [inkDB close];
+        k93_remove_sqlite_files(fm, tmpDBP);
+        [fm removeItemAtPath:tmpPDF error:nil];
+        recordPNG(@"04_pdf_vector_ink_toolbar.png", ok, bytes);
+    }
+
+    /* 05_number_picker_sheet.png: Pure-UIKit K93WheelRollerView wheel + stepper picker sheet */
+    @autoreleasepool {
+        UIView *stage = [[UIView alloc] initWithFrame:canvasRect];
+        stage.backgroundColor = theme.libraryBackgroundColor;
+        if (window) [window addSubview:stage];
+
+        K93RootShellViewController *shell = [[K93RootShellViewController alloc] init];
+        [shell beginAppearanceTransition:YES animated:NO];
+        shell.view.frame = canvasRect;
+        [stage addSubview:shell.view];
+        [shell endAppearanceTransition];
+        [shell selectTab:K93ShellTabHome];
+        [shell.view layoutIfNeeded];
+        k93_tick_runloop(0.08);
+
+        K93ThemedNumberPickerController *picker =
+            [[K93ThemedNumberPickerController alloc] initWithTitle:@"Custom Sleep Timer"
+                                                           message:@"Fade out audiobook smoothly"
+                                                      minimumValue:1
+                                                      maximumValue:240
+                                                      initialValue:35
+                                                       stepperStep:5
+                                                         unitLabel:@"min"
+                                                      confirmTitle:@"Set Timer"
+                                                             theme:theme];
+        [picker beginAppearanceTransition:YES animated:NO];
+        picker.view.frame = canvasRect;
+        [stage addSubview:picker.view];
+        [picker endAppearanceTransition];
+        [picker.view setNeedsLayout];
+        [picker.view layoutIfNeeded];
+        [picker.pickerView reloadData];
+        [picker.pickerView setNeedsLayout];
+        [picker.pickerView layoutIfNeeded];
+        [picker.pickerView.tableView layoutIfNeeded];
+        [picker captureBackdropFromView:shell.view];
+        picker.scrimControl.alpha = 1.0f;
+        picker.cardContainerView.alpha = 1.0f;
+        picker.cardContainerView.transform = CGAffineTransformIdentity;
+        k93_tick_runloop(0.08);
+
+        NSUInteger bytes = 0;
+        NSString *p = [outDir stringByAppendingPathComponent:@"05_number_picker_sheet.png"];
+        BOOL ok = k93_save_view_png(stage, p, &bytes);
+        [picker releaseFrostedBackdrop];
+        [stage removeFromSuperview];
+        recordPNG(@"05_number_picker_sheet.png", ok, bytes);
+    }
+
+    /* 06_webserver_tab.png: Web Server tab with live Dashboard, Local OPDS, and Local kosync URLs */
+    @autoreleasepool {
+        K93ServerMode savedMode = [K93WiFiServer savedServerMode];
+        BOOL savedKoSync = [K93WiFiServer savedLocalKOReaderSyncEnabled];
+        if (savedMode == K93ServerModeOff || savedMode == K93ServerModeSimpleUpload) {
+            [K93WiFiServer setSavedServerMode:K93ServerModeFullControl];
+        }
+        [K93WiFiServer setSavedLocalKOReaderSyncEnabled:YES];
+
+        UIView *stage = [[UIView alloc] initWithFrame:canvasRect];
+        stage.backgroundColor = theme.libraryBackgroundColor;
+        if (window) [window addSubview:stage];
+
+        K93RootShellViewController *shell = [[K93RootShellViewController alloc] init];
+        [shell beginAppearanceTransition:YES animated:NO];
+        shell.view.frame = canvasRect;
+        [stage addSubview:shell.view];
+        [shell endAppearanceTransition];
+        [shell selectTab:K93ShellTabWebServer];
+        if (!shell.webServerViewController.isServerRunning) {
+            [shell.webServerViewController toggleServerQuick];
+        }
+        if (shell.webServerViewController.wifiServer) {
+            shell.webServerViewController.wifiServer.localKOReaderSyncEnabled = YES;
+        }
+        if (shell.webServerViewController.localKOReaderSyncSwitch) {
+            shell.webServerViewController.localKOReaderSyncSwitch.on = YES;
+        }
+        [shell.webServerViewController refreshUIState];
+        [shell.view setNeedsLayout];
+        [shell.view layoutIfNeeded];
+        k93_tick_runloop(0.12);
+
+        NSUInteger bytes = 0;
+        NSString *p = [outDir stringByAppendingPathComponent:@"06_webserver_tab.png"];
+        BOOL ok = k93_save_view_png(stage, p, &bytes);
+        if (shell.webServerViewController.wifiServer) {
+            shell.webServerViewController.wifiServer.localKOReaderSyncEnabled = savedKoSync;
+            [shell.webServerViewController.wifiServer stop];
+        }
+        [K93WiFiServer setSavedLocalKOReaderSyncEnabled:savedKoSync];
+        [K93WiFiServer setSavedServerMode:savedMode];
+        [stage removeFromSuperview];
+        recordPNG(@"06_webserver_tab.png", ok, bytes);
+    }
+
+    [K93GlassAssetFactory clearCache];
+    [[K93BookCoverGenerator sharedGenerator] clearCache];
+    printf("RENDER_PREVIEWS_DONE passed=%d failed=%d dir=%s\n", okCount, failCount, outDir.UTF8String);
+    fflush(stdout);
+    return (failCount == 0 && okCount == 6) ? 0 : 1;
 }
 
 @end

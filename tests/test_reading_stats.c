@@ -324,7 +324,7 @@ int main(void) {
     if (rc != SQLITE_OK) {
         fprintf(stderr, "Migration error (%d): %s\n", rc, err);
     }
-    CHECK(rc == SQLITE_OK && k93_db_get_schema_version(db) == 6, "fresh migration to v6 failed");
+    CHECK(rc == SQLITE_OK && k93_db_get_schema_version(db) == K93_DB_SCHEMA_VERSION, "fresh migration to latest schema failed");
 
     exec_ok(db,
             "INSERT INTO books(id, path, filename, title, author, format) "

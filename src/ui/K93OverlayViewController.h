@@ -5,22 +5,25 @@ NS_ASSUME_NONNULL_BEGIN
 
 /*
  * K93OverlayViewController
- * Custom themed modal base controller for K93Reader v0.9.0 (zero system white alerts,
- * zero live blur views, zero CoreAnimation drop shadows).
+ * Custom themed modal base controller for K93Reader v1.0.0 (zero system white alerts,
+ * zero live blur views, zero full-screen background blur, zero CoreAnimation drop shadows).
  *
  * Presents with UIModalPresentationOverFullScreen + animated:NO and drives a 180 ms
- * ease-out alpha/scale card transition over a full-screen UIControl dismiss scrim plus
- * an optional one-shot K93FrostedBackdrop (automatically freed on dismiss and rotation).
- * Covers 100% of the viewport including top navigation bars so outside taps never leak.
+ * ease-out alpha/scale card transition over a sharp, unblurred screen with a light
+ * translucent dismiss scrim (alpha = 0.14, or 0.0 when clearScrim == YES).
+ * Any one-shot K93FrostedBackdrop is cropped strictly to cardContainerView.frame and
+ * displayed ONLY inside cardContainerView (automatically freed on dismiss and rotation).
  */
 @interface K93OverlayViewController : UIViewController
 
 @property (nonatomic, strong) K93Theme *theme;
 @property (nonatomic, weak, nullable) UIView *backdropSourceView;
 @property (nonatomic, assign) BOOL usesFrostedBackdrop;
+@property (nonatomic, assign) BOOL clearScrim; /* YES => alpha 0.0 clear scrim (live unblurred page preview) */
 @property (nonatomic, assign) BOOL dismissesOnBackgroundTap;
 @property (nonatomic, copy, nullable) void (^onDismiss)(void);
 
+@property (nonatomic, assign, readonly) CGFloat activeScrimAlpha;
 @property (nonatomic, strong, readonly) UIImageView *frostedBackdropImageView;
 @property (nonatomic, strong, readonly) UIControl *scrimControl;
 @property (nonatomic, strong, readonly) UIView *cardContainerView;
@@ -33,9 +36,14 @@ NS_ASSUME_NONNULL_BEGIN
                        completion:(nullable void (^)(void))completion;
 - (void)dismissOverlayWithCompletion:(nullable void (^)(void))completion;
 
+/* Clipped card-only frosted backdrop capture/release (also usable in headless preview rendering). */
+- (void)captureBackdropFromView:(nullable UIView *)sourceView;
+- (void)releaseFrostedBackdrop;
+
 /* Subclass customization hooks */
 - (BOOL)usesPopoverGlassStyle;
 - (CGRect)targetCardFrameForContainerBounds:(CGRect)bounds keyboardOverlap:(CGFloat)keyboardOverlap;
+- (void)layoutCardContents;
 - (void)applyTheme:(K93Theme *)theme;
 
 @end
@@ -53,6 +61,7 @@ typedef NS_ENUM(NSInteger, K93MenuActionStyle) {
 @property (nonatomic, copy) NSString *title;
 @property (nonatomic, copy, nullable) NSString *subtitle;
 @property (nonatomic, copy, nullable) NSString *detailText;
+@property (nonatomic, copy, nullable) NSString *iconName;
 @property (nonatomic, assign) K93MenuActionStyle style;
 @property (nonatomic, assign) BOOL checked;
 @property (nonatomic, assign) BOOL enabled;
@@ -60,6 +69,11 @@ typedef NS_ENUM(NSInteger, K93MenuActionStyle) {
 @property (nonatomic, copy, nullable) void (^handler)(void);
 
 + (instancetype)actionWithTitle:(NSString *)title
+                          style:(K93MenuActionStyle)style
+                        handler:(nullable void (^)(void))handler;
+
++ (instancetype)actionWithTitle:(NSString *)title
+                       iconName:(nullable NSString *)iconName
                           style:(K93MenuActionStyle)style
                         handler:(nullable void (^)(void))handler;
 
@@ -76,6 +90,14 @@ typedef NS_ENUM(NSInteger, K93MenuActionStyle) {
                         checked:(BOOL)checked
                         handler:(nullable void (^)(void))handler;
 
++ (instancetype)actionWithTitle:(NSString *)title
+                       subtitle:(nullable NSString *)subtitle
+                     detailText:(nullable NSString *)detailText
+                       iconName:(nullable NSString *)iconName
+                          style:(K93MenuActionStyle)style
+                        checked:(BOOL)checked
+                        handler:(nullable void (^)(void))handler;
+
 + (instancetype)cancelActionWithTitle:(nullable NSString *)title
                               handler:(nullable void (^)(void))handler;
 
@@ -83,13 +105,16 @@ typedef NS_ENUM(NSInteger, K93MenuActionStyle) {
 
 @end
 
+@compatibility_alias K93OverlayAction K93MenuAction;
+
 @interface K93ThemedMenuController : K93OverlayViewController
 
 @property (nonatomic, copy, nullable) NSString *menuTitle;
 @property (nonatomic, copy, nullable) NSString *menuMessage;
 @property (nonatomic, copy, readonly) NSArray<K93MenuAction *> *actions;
 @property (nonatomic, assign) CGFloat preferredWidth; /* default 320.0 */
-@property (nonatomic, assign) CGFloat maxHeight;      /* default 460.0 */
+@property (nonatomic, assign) CGFloat maxHeight;      /* default 640.0 (fits up to 9 rows cleanly) */
+@property (nonatomic, strong, readonly) UITableView *tableView;
 
 - (instancetype)initWithTitle:(nullable NSString *)title
                       message:(nullable NSString *)message
@@ -230,6 +255,128 @@ typedef NS_ENUM(NSInteger, K93AlertButtonStyle) {
                              confirmTitle:(nullable NSString *)confirmTitle
                                     theme:(nullable K93Theme *)theme
                                  onSubmit:(void (^)(NSString *firstValue, NSString *secondValue))onSubmit;
+
+@end
+
+#pragma mark - K93WheelRollerView
+
+@class K93WheelRollerView;
+
+@protocol K93WheelRollerViewDataSource <NSObject>
+- (NSInteger)numberOfRowsInWheelRollerView:(K93WheelRollerView *)wheelView;
+- (NSString *)wheelRollerView:(K93WheelRollerView *)wheelView titleForRow:(NSInteger)row;
+@end
+
+@protocol K93WheelRollerViewDelegate <NSObject>
+@optional
+- (void)wheelRollerView:(K93WheelRollerView *)wheelView didSelectRow:(NSInteger)row;
+@end
+
+@interface K93WheelRollerView : UIView
+
+@property (nonatomic, weak, nullable) id<K93WheelRollerViewDataSource> dataSource;
+@property (nonatomic, weak, nullable) id<K93WheelRollerViewDelegate> delegate;
+@property (nonatomic, strong) K93Theme *theme;
+@property (nonatomic, strong, readonly) UITableView *tableView;
+@property (nonatomic, strong, readonly) UIView *pickerSelectionHighlightView;
+@property (nonatomic, assign, readonly) NSInteger selectedRow;
+@property (nonatomic, assign, readonly) CGFloat rowHeight;
+@property (nonatomic, assign) BOOL soundFeedbackEnabled;
+
+- (instancetype)initWithFrame:(CGRect)frame theme:(nullable K93Theme *)theme;
+- (void)applyTheme:(K93Theme *)theme;
+- (void)reloadData;
+- (void)selectRow:(NSInteger)row animated:(BOOL)animated;
+
+/* Compatible helper API */
+- (NSInteger)numberOfComponents;
+- (NSInteger)numberOfRowsInComponent:(NSInteger)component;
+- (NSInteger)selectedRowInComponent:(NSInteger)component;
+- (void)reloadAllComponents;
+- (void)selectRow:(NSInteger)row inComponent:(NSInteger)component animated:(BOOL)animated;
+
+@end
+
+#pragma mark - K93ThemedNumberPickerController
+
+@interface K93ThemedNumberPickerController : K93OverlayViewController
+
+@property (nonatomic, copy, nullable) NSString *pickerTitle;
+@property (nonatomic, copy, nullable) NSString *pickerMessage;
+@property (nonatomic, copy, nullable) NSString *unitLabel;
+@property (nonatomic, copy, nullable) NSString *singularUnitLabel;
+@property (nonatomic, assign) NSInteger minimumValue;
+@property (nonatomic, assign) NSInteger maximumValue;
+@property (nonatomic, assign) NSInteger stepperStep;
+@property (nonatomic, assign) NSInteger wheelStep;
+@property (nonatomic, assign) NSInteger currentValue;
+@property (nonatomic, copy) NSString *confirmTitle;
+@property (nonatomic, copy) NSString *cancelTitle;
+@property (nonatomic, assign) CGFloat preferredWidth; /* default 360.0 */
+
+@property (nonatomic, assign, readonly) BOOL isKeyboardMode;
+@property (nonatomic, strong, readonly) K93WheelRollerView *pickerView;
+@property (nonatomic, strong, readonly) UIButton *decrementButton;
+@property (nonatomic, strong, readonly) UIButton *incrementButton;
+@property (nonatomic, strong, readonly) UIButton *keyboardToggleButton;
+@property (nonatomic, strong, readonly) UITextField *numericTextField;
+@property (nonatomic, strong, readonly) UILabel *valueReadoutLabel;
+
+@property (nonatomic, copy, nullable) void (^onConfirm)(NSInteger value);
+@property (nonatomic, copy, nullable) void (^onCancel)(void);
+
+- (instancetype)initWithTitle:(nullable NSString *)title
+                      message:(nullable NSString *)message
+                 minimumValue:(NSInteger)minimumValue
+                 maximumValue:(NSInteger)maximumValue
+                 initialValue:(NSInteger)initialValue
+                  stepperStep:(NSInteger)stepperStep
+                    unitLabel:(nullable NSString *)unitLabel
+                 confirmTitle:(nullable NSString *)confirmTitle
+                        theme:(nullable K93Theme *)theme;
+
+- (void)incrementValue;
+- (void)decrementValue;
+- (void)setKeyboardModeEnabled:(BOOL)enabled animated:(BOOL)animated;
+
++ (instancetype)presentNumberPickerFrom:(UIViewController *)presenter
+                                  title:(nullable NSString *)title
+                                message:(nullable NSString *)message
+                           minimumValue:(NSInteger)minimumValue
+                           maximumValue:(NSInteger)maximumValue
+                           initialValue:(NSInteger)initialValue
+                            stepperStep:(NSInteger)stepperStep
+                              unitLabel:(nullable NSString *)unitLabel
+                           confirmTitle:(nullable NSString *)confirmTitle
+                                  theme:(nullable K93Theme *)theme
+                              onConfirm:(void (^)(NSInteger value))onConfirm;
+
+@end
+
+#pragma mark - K93ApplianceKit v2.0.0 Overlay Bridge Subclasses & Toast
+
+@interface K93MenuSheetController : K93ThemedMenuController
+@end
+
+@interface K93AlertSheetController : K93ThemedAlertController
+@end
+
+@interface K93ToastView : UIView
+
+@property (nonatomic, copy, readonly) NSString *message;
+@property (nonatomic, copy, readonly, nullable) NSString *iconName;
+
++ (K93ToastView *)showInView:(UIView *)parentView
+                     message:(NSString *)message
+                       theme:(nullable K93Theme *)theme;
+
++ (K93ToastView *)showInView:(UIView *)parentView
+                     message:(NSString *)message
+                    iconName:(nullable NSString *)iconName
+                       theme:(nullable K93Theme *)theme
+                    duration:(NSTimeInterval)duration;
+
+- (void)dismissAnimated:(BOOL)animated;
 
 @end
 

@@ -9,7 +9,7 @@
 extern "C" {
 #endif
 
-#define K93_DB_SCHEMA_VERSION 6
+#define K93_DB_SCHEMA_VERSION 7
 
 /* Zero-Cloud Reading Telemetry constants (KOReader-compatible) */
 #define K93_STATS_RING_CAPACITY     64

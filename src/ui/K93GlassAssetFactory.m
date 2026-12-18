@@ -17,11 +17,15 @@ static BOOL gK93GlassHasCachedTheme = NO;
 static K93ThemeMode gK93GlassCachedMode = K93ThemeModeDay;
 static BOOL gK93GlassCachedSolidMode = NO;
 static UIImage *gK93GlassCache[K93GlassTemplateCount];
+static NSCache *gK93VectorIconCache = nil;
 
 static void k93_glassInstallObserversOnce(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         gK93GlassCacheLock = [[NSLock alloc] init];
+        gK93VectorIconCache = [[NSCache alloc] init];
+        gK93VectorIconCache.totalCostLimit = 64 * 1024;
+        gK93VectorIconCache.countLimit = 64;
         NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
         [nc addObserverForName:K93ThemeDidChangeNotification
                         object:nil
@@ -316,6 +320,7 @@ static UIImage *k93_bakeActiveTabPill(K93Theme *theme, BOOL solidMode) {
     }
     gK93GlassHasCachedTheme = NO;
     [gK93GlassCacheLock unlock];
+    [gK93VectorIconCache removeAllObjects];
 }
 
 + (NSUInteger)totalCachedBytes {
@@ -327,6 +332,540 @@ static UIImage *k93_bakeActiveTabPill(K93Theme *theme, BOOL solidMode) {
     }
     [gK93GlassCacheLock unlock];
     return total;
+}
+
+#pragma mark - Crisp 1x CoreGraphics Vector Icons (16x16 canonical grid)
+
++ (NSArray<NSString *> *)supportedVectorIconNames {
+    static NSArray<NSString *> *names = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        names = @[
+            @"list", @"grid", @"sort", @"select", @"density", @"theme",
+            @"modules", @"storage", @"diagnostics", @"toc", @"search",
+            @"highlights", @"lineguide", @"draw", @"info", @"dictionary",
+            @"sync", @"clock", @"moon", @"book", @"notes", @"chapters",
+            @"plus", @"trash", @"check", @"close", @"web", @"cert"
+        ];
+    });
+    return names;
+}
+
+static BOOL k93_drawVectorIconInContext(CGContextRef ctx, NSString *name, UIColor *strokeColor) {
+    CGContextSetStrokeColorWithColor(ctx, strokeColor.CGColor);
+    CGContextSetFillColorWithColor(ctx, strokeColor.CGColor);
+    CGContextSetLineCap(ctx, kCGLineCapRound);
+    CGContextSetLineJoin(ctx, kCGLineJoinRound);
+    CGContextSetLineWidth(ctx, 1.5f);
+
+    if ([name isEqualToString:@"list"]) {
+        const CGFloat ys[3] = { 3.5f, 8.0f, 12.5f };
+        for (int i = 0; i < 3; i++) {
+            CGContextFillEllipseInRect(ctx, CGRectMake(1.5f, ys[i] - 1.0f, 2.0f, 2.0f));
+            CGContextMoveToPoint(ctx, 5.5f, ys[i]);
+            CGContextAddLineToPoint(ctx, 14.5f, ys[i]);
+        }
+        CGContextStrokePath(ctx);
+        return YES;
+    }
+
+    if ([name isEqualToString:@"grid"]) {
+        CGContextSetLineWidth(ctx, 1.4f);
+        const CGRect rects[4] = {
+            CGRectMake(2.0f, 2.0f, 4.8f, 4.8f),
+            CGRectMake(9.2f, 2.0f, 4.8f, 4.8f),
+            CGRectMake(2.0f, 9.2f, 4.8f, 4.8f),
+            CGRectMake(9.2f, 9.2f, 4.8f, 4.8f)
+        };
+        for (int i = 0; i < 4; i++) {
+            UIBezierPath *p = [UIBezierPath bezierPathWithRoundedRect:rects[i] cornerRadius:1.0f];
+            p.lineWidth = 1.4f;
+            [p stroke];
+        }
+        return YES;
+    }
+
+    if ([name isEqualToString:@"sort"]) {
+        CGContextSetLineWidth(ctx, 1.5f);
+        /* Left up arrow */
+        CGContextMoveToPoint(ctx, 4.5f, 13.0f);
+        CGContextAddLineToPoint(ctx, 4.5f, 3.0f);
+        CGContextMoveToPoint(ctx, 2.2f, 5.5f);
+        CGContextAddLineToPoint(ctx, 4.5f, 3.0f);
+        CGContextAddLineToPoint(ctx, 6.8f, 5.5f);
+        /* Right down arrow */
+        CGContextMoveToPoint(ctx, 11.5f, 3.0f);
+        CGContextAddLineToPoint(ctx, 11.5f, 13.0f);
+        CGContextMoveToPoint(ctx, 9.2f, 10.5f);
+        CGContextAddLineToPoint(ctx, 11.5f, 13.0f);
+        CGContextAddLineToPoint(ctx, 13.8f, 10.5f);
+        CGContextStrokePath(ctx);
+        return YES;
+    }
+
+    if ([name isEqualToString:@"select"]) {
+        UIBezierPath *box = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(2.0f, 2.0f, 12.0f, 12.0f)
+                                                       cornerRadius:2.5f];
+        box.lineWidth = 1.4f;
+        [box stroke];
+        CGContextSetLineWidth(ctx, 1.6f);
+        CGContextMoveToPoint(ctx, 4.8f, 8.2f);
+        CGContextAddLineToPoint(ctx, 7.2f, 10.6f);
+        CGContextAddLineToPoint(ctx, 11.4f, 5.6f);
+        CGContextStrokePath(ctx);
+        return YES;
+    }
+
+    if ([name isEqualToString:@"density"]) {
+        const CGFloat coords[3] = { 1.5f, 6.5f, 11.5f };
+        for (int r = 0; r < 3; r++) {
+            for (int c = 0; c < 3; c++) {
+                UIBezierPath *dot = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(coords[c], coords[r], 3.0f, 3.0f)
+                                                               cornerRadius:0.6f];
+                [dot fill];
+            }
+        }
+        return YES;
+    }
+
+    if ([name isEqualToString:@"theme"]) {
+        CGContextSetLineWidth(ctx, 1.4f);
+        CGContextStrokeEllipseInRect(ctx, CGRectMake(2.0f, 2.0f, 12.0f, 12.0f));
+        CGContextSaveGState(ctx);
+        CGContextMoveToPoint(ctx, 8.0f, 2.0f);
+        CGContextAddArc(ctx, 8.0f, 8.0f, 6.0f, (CGFloat)(-M_PI * 0.5), (CGFloat)(M_PI * 0.5), 0);
+        CGContextClosePath(ctx);
+        CGContextFillPath(ctx);
+        CGContextRestoreGState(ctx);
+        return YES;
+    }
+
+    if ([name isEqualToString:@"modules"]) {
+        const CGRect blocks[3] = {
+            CGRectMake(2.0f, 3.5f, 4.8f, 4.8f),
+            CGRectMake(2.0f, 9.7f, 4.8f, 4.8f),
+            CGRectMake(8.2f, 9.7f, 4.8f, 4.8f)
+        };
+        for (int i = 0; i < 3; i++) {
+            UIBezierPath *p = [UIBezierPath bezierPathWithRoundedRect:blocks[i] cornerRadius:1.0f];
+            p.lineWidth = 1.4f;
+            [p stroke];
+        }
+        /* Offset modular top-right block */
+        UIBezierPath *topR = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(9.5f, 1.5f, 4.8f, 4.8f)
+                                                        cornerRadius:1.0f];
+        topR.lineWidth = 1.4f;
+        [topR fill];
+        return YES;
+    }
+
+    if ([name isEqualToString:@"storage"]) {
+        CGContextSetLineWidth(ctx, 1.4f);
+        CGContextStrokeEllipseInRect(ctx, CGRectMake(2.5f, 2.0f, 11.0f, 3.8f));
+        CGContextMoveToPoint(ctx, 2.5f, 3.9f);
+        CGContextAddLineToPoint(ctx, 2.5f, 12.1f);
+        CGContextMoveToPoint(ctx, 13.5f, 3.9f);
+        CGContextAddLineToPoint(ctx, 13.5f, 12.1f);
+        CGContextStrokePath(ctx);
+        /* Middle and bottom curved shelves */
+        CGContextMoveToPoint(ctx, 2.5f, 8.0f);
+        CGContextAddQuadCurveToPoint(ctx, 8.0f, 10.6f, 13.5f, 8.0f);
+        CGContextMoveToPoint(ctx, 2.5f, 12.1f);
+        CGContextAddQuadCurveToPoint(ctx, 8.0f, 14.7f, 13.5f, 12.1f);
+        CGContextStrokePath(ctx);
+        return YES;
+    }
+
+    if ([name isEqualToString:@"diagnostics"]) {
+        UIBezierPath *frame = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(1.5f, 2.5f, 13.0f, 11.0f)
+                                                         cornerRadius:2.0f];
+        frame.lineWidth = 1.4f;
+        [frame stroke];
+        CGContextSetLineWidth(ctx, 1.4f);
+        CGContextMoveToPoint(ctx, 3.2f, 8.5f);
+        CGContextAddLineToPoint(ctx, 5.4f, 8.5f);
+        CGContextAddLineToPoint(ctx, 6.8f, 5.2f);
+        CGContextAddLineToPoint(ctx, 9.0f, 11.2f);
+        CGContextAddLineToPoint(ctx, 10.6f, 8.5f);
+        CGContextAddLineToPoint(ctx, 12.8f, 8.5f);
+        CGContextStrokePath(ctx);
+        return YES;
+    }
+
+    if ([name isEqualToString:@"toc"]) {
+        CGContextSetLineWidth(ctx, 1.5f);
+        CGContextMoveToPoint(ctx, 2.0f, 3.5f);
+        CGContextAddLineToPoint(ctx, 14.0f, 3.5f);
+        CGContextMoveToPoint(ctx, 5.0f, 8.0f);
+        CGContextAddLineToPoint(ctx, 14.0f, 8.0f);
+        CGContextMoveToPoint(ctx, 5.0f, 12.5f);
+        CGContextAddLineToPoint(ctx, 12.0f, 12.5f);
+        CGContextStrokePath(ctx);
+        CGContextFillEllipseInRect(ctx, CGRectMake(1.8f, 7.0f, 2.0f, 2.0f));
+        CGContextFillEllipseInRect(ctx, CGRectMake(1.8f, 11.5f, 2.0f, 2.0f));
+        return YES;
+    }
+
+    if ([name isEqualToString:@"search"]) {
+        CGContextSetLineWidth(ctx, 1.6f);
+        CGContextStrokeEllipseInRect(ctx, CGRectMake(2.0f, 2.0f, 8.8f, 8.8f));
+        CGContextSetLineWidth(ctx, 1.8f);
+        CGContextMoveToPoint(ctx, 9.6f, 9.6f);
+        CGContextAddLineToPoint(ctx, 13.8f, 13.8f);
+        CGContextStrokePath(ctx);
+        return YES;
+    }
+
+    if ([name isEqualToString:@"highlights"]) {
+        CGContextSetLineWidth(ctx, 1.4f);
+        /* Angled highlighter body */
+        CGContextMoveToPoint(ctx, 9.8f, 2.0f);
+        CGContextAddLineToPoint(ctx, 13.5f, 5.7f);
+        CGContextAddLineToPoint(ctx, 7.2f, 12.0f);
+        CGContextAddLineToPoint(ctx, 3.5f, 8.3f);
+        CGContextClosePath(ctx);
+        CGContextStrokePath(ctx);
+        /* Nib */
+        CGContextMoveToPoint(ctx, 3.5f, 8.3f);
+        CGContextAddLineToPoint(ctx, 2.2f, 11.5f);
+        CGContextAddLineToPoint(ctx, 5.4f, 11.8f);
+        CGContextStrokePath(ctx);
+        /* Highlight baseline */
+        CGContextSetLineWidth(ctx, 1.8f);
+        CGContextMoveToPoint(ctx, 2.0f, 14.0f);
+        CGContextAddLineToPoint(ctx, 14.0f, 14.0f);
+        CGContextStrokePath(ctx);
+        return YES;
+    }
+
+    if ([name isEqualToString:@"lineguide"]) {
+        CGContextSetLineWidth(ctx, 1.2f);
+        CGContextMoveToPoint(ctx, 2.5f, 3.0f);
+        CGContextAddLineToPoint(ctx, 13.5f, 3.0f);
+        CGContextMoveToPoint(ctx, 2.5f, 13.0f);
+        CGContextAddLineToPoint(ctx, 13.5f, 13.0f);
+        CGContextStrokePath(ctx);
+        UIBezierPath *band = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(1.5f, 5.8f, 13.0f, 4.4f)
+                                                        cornerRadius:1.2f];
+        band.lineWidth = 1.5f;
+        [band stroke];
+        return YES;
+    }
+
+    if ([name isEqualToString:@"draw"]) {
+        CGContextSetLineWidth(ctx, 1.4f);
+        CGContextMoveToPoint(ctx, 11.2f, 2.0f);
+        CGContextAddLineToPoint(ctx, 13.8f, 4.6f);
+        CGContextAddLineToPoint(ctx, 5.8f, 12.6f);
+        CGContextAddLineToPoint(ctx, 2.2f, 13.6f);
+        CGContextAddLineToPoint(ctx, 3.2f, 10.0f);
+        CGContextClosePath(ctx);
+        CGContextStrokePath(ctx);
+        CGContextMoveToPoint(ctx, 9.4f, 3.8f);
+        CGContextAddLineToPoint(ctx, 12.0f, 6.4f);
+        CGContextMoveToPoint(ctx, 8.5f, 13.8f);
+        CGContextAddLineToPoint(ctx, 14.0f, 13.8f);
+        CGContextStrokePath(ctx);
+        return YES;
+    }
+
+    if ([name isEqualToString:@"info"]) {
+        CGContextSetLineWidth(ctx, 1.4f);
+        CGContextStrokeEllipseInRect(ctx, CGRectMake(1.5f, 1.5f, 13.0f, 13.0f));
+        CGContextFillEllipseInRect(ctx, CGRectMake(7.0f, 4.2f, 2.0f, 2.0f));
+        CGContextSetLineWidth(ctx, 1.6f);
+        CGContextMoveToPoint(ctx, 8.0f, 7.6f);
+        CGContextAddLineToPoint(ctx, 8.0f, 11.6f);
+        CGContextStrokePath(ctx);
+        return YES;
+    }
+
+    if ([name isEqualToString:@"dictionary"]) {
+        CGContextSetLineWidth(ctx, 1.4f);
+        /* Open book spread */
+        CGContextMoveToPoint(ctx, 8.0f, 4.2f);
+        CGContextAddQuadCurveToPoint(ctx, 4.8f, 2.8f, 1.5f, 3.6f);
+        CGContextAddLineToPoint(ctx, 1.5f, 12.4f);
+        CGContextAddQuadCurveToPoint(ctx, 4.8f, 11.6f, 8.0f, 13.2f);
+        CGContextAddQuadCurveToPoint(ctx, 11.2f, 11.6f, 14.5f, 12.4f);
+        CGContextAddLineToPoint(ctx, 14.5f, 3.6f);
+        CGContextAddQuadCurveToPoint(ctx, 11.2f, 2.8f, 8.0f, 4.2f);
+        CGContextMoveToPoint(ctx, 8.0f, 4.2f);
+        CGContextAddLineToPoint(ctx, 8.0f, 13.2f);
+        CGContextStrokePath(ctx);
+        return YES;
+    }
+
+    if ([name isEqualToString:@"sync"]) {
+        CGContextSetLineWidth(ctx, 1.5f);
+        /* Top clockwise arc */
+        CGContextAddArc(ctx, 8.0f, 8.0f, 5.4f, (CGFloat)(-M_PI * 0.85), (CGFloat)(-M_PI * 0.12), 0);
+        CGContextStrokePath(ctx);
+        /* Top-right arrowhead */
+        CGContextMoveToPoint(ctx, 10.6f, 3.5f);
+        CGContextAddLineToPoint(ctx, 13.4f, 5.8f);
+        CGContextAddLineToPoint(ctx, 13.6f, 2.5f);
+        CGContextStrokePath(ctx);
+        /* Bottom clockwise arc */
+        CGContextAddArc(ctx, 8.0f, 8.0f, 5.4f, (CGFloat)(M_PI * 0.15), (CGFloat)(M_PI * 0.88), 0);
+        CGContextStrokePath(ctx);
+        /* Bottom-left arrowhead */
+        CGContextMoveToPoint(ctx, 5.4f, 12.5f);
+        CGContextAddLineToPoint(ctx, 2.6f, 10.2f);
+        CGContextAddLineToPoint(ctx, 2.4f, 13.5f);
+        CGContextStrokePath(ctx);
+        return YES;
+    }
+
+    if ([name isEqualToString:@"clock"]) {
+        CGContextSetLineWidth(ctx, 1.4f);
+        CGContextStrokeEllipseInRect(ctx, CGRectMake(1.5f, 1.5f, 13.0f, 13.0f));
+        CGContextSetLineWidth(ctx, 1.5f);
+        CGContextMoveToPoint(ctx, 8.0f, 4.2f);
+        CGContextAddLineToPoint(ctx, 8.0f, 8.2f);
+        CGContextAddLineToPoint(ctx, 11.2f, 9.8f);
+        CGContextStrokePath(ctx);
+        return YES;
+    }
+
+    if ([name isEqualToString:@"moon"]) {
+        CGContextSetLineWidth(ctx, 1.5f);
+        UIBezierPath *p = [UIBezierPath bezierPath];
+        [p addArcWithCenter:CGPointMake(8.0f, 8.0f)
+                     radius:5.8f
+                 startAngle:(CGFloat)(M_PI * 0.28)
+                   endAngle:(CGFloat)(-M_PI * 0.62)
+                  clockwise:YES];
+        [p addArcWithCenter:CGPointMake(10.8f, 5.6f)
+                     radius:4.6f
+                 startAngle:(CGFloat)(-M_PI * 0.92)
+                   endAngle:(CGFloat)(M_PI * 0.56)
+                  clockwise:NO];
+        [p closePath];
+        p.lineWidth = 1.5f;
+        p.lineJoinStyle = kCGLineJoinRound;
+        [p stroke];
+        return YES;
+    }
+
+    if ([name isEqualToString:@"book"]) {
+        UIBezierPath *cover = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(2.5f, 1.8f, 11.0f, 12.4f)
+                                                         cornerRadius:1.6f];
+        cover.lineWidth = 1.4f;
+        [cover stroke];
+        CGContextSetLineWidth(ctx, 1.3f);
+        CGContextMoveToPoint(ctx, 5.2f, 2.0f);
+        CGContextAddLineToPoint(ctx, 5.2f, 14.0f);
+        CGContextMoveToPoint(ctx, 7.2f, 5.2f);
+        CGContextAddLineToPoint(ctx, 11.2f, 5.2f);
+        CGContextStrokePath(ctx);
+        return YES;
+    }
+
+    if ([name isEqualToString:@"notes"]) {
+        CGContextSetLineWidth(ctx, 1.4f);
+        CGContextMoveToPoint(ctx, 3.0f, 1.8f);
+        CGContextAddLineToPoint(ctx, 9.8f, 1.8f);
+        CGContextAddLineToPoint(ctx, 13.0f, 5.0f);
+        CGContextAddLineToPoint(ctx, 13.0f, 14.2f);
+        CGContextAddLineToPoint(ctx, 3.0f, 14.2f);
+        CGContextClosePath(ctx);
+        CGContextStrokePath(ctx);
+        CGContextMoveToPoint(ctx, 9.6f, 1.8f);
+        CGContextAddLineToPoint(ctx, 9.6f, 5.2f);
+        CGContextAddLineToPoint(ctx, 13.0f, 5.2f);
+        CGContextMoveToPoint(ctx, 5.2f, 8.0f);
+        CGContextAddLineToPoint(ctx, 10.8f, 8.0f);
+        CGContextMoveToPoint(ctx, 5.2f, 11.0f);
+        CGContextAddLineToPoint(ctx, 9.8f, 11.0f);
+        CGContextStrokePath(ctx);
+        return YES;
+    }
+
+    if ([name isEqualToString:@"chapters"]) {
+        CGContextSetLineWidth(ctx, 1.5f);
+        CGContextMoveToPoint(ctx, 4.0f, 2.0f);
+        CGContextAddLineToPoint(ctx, 12.0f, 2.0f);
+        CGContextAddLineToPoint(ctx, 12.0f, 14.0f);
+        CGContextAddLineToPoint(ctx, 8.0f, 10.6f);
+        CGContextAddLineToPoint(ctx, 4.0f, 14.0f);
+        CGContextClosePath(ctx);
+        CGContextStrokePath(ctx);
+        return YES;
+    }
+
+    if ([name isEqualToString:@"plus"]) {
+        CGContextSetLineWidth(ctx, 1.8f);
+        CGContextMoveToPoint(ctx, 8.0f, 2.5f);
+        CGContextAddLineToPoint(ctx, 8.0f, 13.5f);
+        CGContextMoveToPoint(ctx, 2.5f, 8.0f);
+        CGContextAddLineToPoint(ctx, 13.5f, 8.0f);
+        CGContextStrokePath(ctx);
+        return YES;
+    }
+
+    if ([name isEqualToString:@"trash"]) {
+        CGContextSetLineWidth(ctx, 1.4f);
+        CGContextMoveToPoint(ctx, 2.5f, 4.2f);
+        CGContextAddLineToPoint(ctx, 13.5f, 4.2f);
+        CGContextMoveToPoint(ctx, 6.0f, 4.2f);
+        CGContextAddLineToPoint(ctx, 6.0f, 2.4f);
+        CGContextAddLineToPoint(ctx, 10.0f, 2.4f);
+        CGContextAddLineToPoint(ctx, 10.0f, 4.2f);
+        CGContextMoveToPoint(ctx, 3.8f, 4.2f);
+        CGContextAddLineToPoint(ctx, 4.6f, 13.8f);
+        CGContextAddLineToPoint(ctx, 11.4f, 13.8f);
+        CGContextAddLineToPoint(ctx, 12.2f, 4.2f);
+        CGContextMoveToPoint(ctx, 6.6f, 6.8f);
+        CGContextAddLineToPoint(ctx, 6.9f, 11.4f);
+        CGContextMoveToPoint(ctx, 9.4f, 6.8f);
+        CGContextAddLineToPoint(ctx, 9.1f, 11.4f);
+        CGContextStrokePath(ctx);
+        return YES;
+    }
+
+    if ([name isEqualToString:@"check"]) {
+        CGContextSetLineWidth(ctx, 1.9f);
+        CGContextMoveToPoint(ctx, 2.5f, 8.5f);
+        CGContextAddLineToPoint(ctx, 6.4f, 12.4f);
+        CGContextAddLineToPoint(ctx, 13.5f, 4.0f);
+        CGContextStrokePath(ctx);
+        return YES;
+    }
+
+    if ([name isEqualToString:@"close"]) {
+        CGContextSetLineWidth(ctx, 1.8f);
+        CGContextMoveToPoint(ctx, 3.5f, 3.5f);
+        CGContextAddLineToPoint(ctx, 12.5f, 12.5f);
+        CGContextMoveToPoint(ctx, 12.5f, 3.5f);
+        CGContextAddLineToPoint(ctx, 3.5f, 12.5f);
+        CGContextStrokePath(ctx);
+        return YES;
+    }
+
+    if ([name isEqualToString:@"web"]) {
+        CGContextSetLineWidth(ctx, 1.3f);
+        CGContextStrokeEllipseInRect(ctx, CGRectMake(1.5f, 1.5f, 13.0f, 13.0f));
+        CGContextStrokeEllipseInRect(ctx, CGRectMake(5.0f, 1.5f, 6.0f, 13.0f));
+        CGContextMoveToPoint(ctx, 1.8f, 8.0f);
+        CGContextAddLineToPoint(ctx, 14.2f, 8.0f);
+        CGContextMoveToPoint(ctx, 3.0f, 4.8f);
+        CGContextAddLineToPoint(ctx, 13.0f, 4.8f);
+        CGContextMoveToPoint(ctx, 3.0f, 11.2f);
+        CGContextAddLineToPoint(ctx, 13.0f, 11.2f);
+        CGContextStrokePath(ctx);
+        return YES;
+    }
+
+    if ([name isEqualToString:@"cert"]) {
+        CGContextSetLineWidth(ctx, 1.4f);
+        CGContextMoveToPoint(ctx, 8.0f, 1.6f);
+        CGContextAddLineToPoint(ctx, 13.4f, 3.6f);
+        CGContextAddLineToPoint(ctx, 13.4f, 7.8f);
+        CGContextAddQuadCurveToPoint(ctx, 13.4f, 12.0f, 8.0f, 14.4f);
+        CGContextAddQuadCurveToPoint(ctx, 2.6f, 12.0f, 2.6f, 7.8f);
+        CGContextAddLineToPoint(ctx, 2.6f, 3.6f);
+        CGContextClosePath(ctx);
+        CGContextStrokePath(ctx);
+        CGContextSetLineWidth(ctx, 1.5f);
+        CGContextMoveToPoint(ctx, 5.4f, 8.0f);
+        CGContextAddLineToPoint(ctx, 7.3f, 9.9f);
+        CGContextAddLineToPoint(ctx, 10.8f, 6.0f);
+        CGContextStrokePath(ctx);
+        return YES;
+    }
+
+    return NO;
+}
+
+static NSString *k93_colorCacheKey(UIColor * _Nullable color) {
+    if (!color) return @"tpl";
+    CGFloat r = 0.0f, g = 0.0f, b = 0.0f, a = 1.0f;
+    if ([color getRed:&r green:&g blue:&b alpha:&a]) {
+        return [NSString stringWithFormat:@"%02x%02x%02x%02x",
+                (unsigned)llround(r * 255.0),
+                (unsigned)llround(g * 255.0),
+                (unsigned)llround(b * 255.0),
+                (unsigned)llround(a * 255.0)];
+    }
+    CGFloat w = 0.0f;
+    if ([color getWhite:&w alpha:&a]) {
+        return [NSString stringWithFormat:@"w%02x%02x",
+                (unsigned)llround(w * 255.0),
+                (unsigned)llround(a * 255.0)];
+    }
+    return [NSString stringWithFormat:@"%lu", (unsigned long)color.hash];
+}
+
++ (nullable UIImage *)vectorIconNamed:(NSString *)iconName color:(nullable UIColor *)color {
+    return [self vectorIconNamed:iconName size:16.0f color:color];
+}
+
++ (nullable UIImage *)vectorIconNamed:(NSString *)iconName size:(CGFloat)size color:(nullable UIColor *)color {
+    if (iconName.length == 0) return nil;
+    k93_glassInstallObserversOnce();
+
+    NSString *keyName = [iconName lowercaseString];
+    CGFloat s = floorf((float)MAX(8.0f, MIN(64.0f, size)));
+    NSString *cacheKey = [NSString stringWithFormat:@"%@:%.0f:%@", keyName, s, k93_colorCacheKey(color)];
+    UIImage *cached = [gK93VectorIconCache objectForKey:cacheKey];
+    if (cached) return cached;
+
+    UIGraphicsBeginImageContextWithOptions(CGSizeMake(s, s), NO, 1.0f);
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    BOOL drew = NO;
+    if (ctx) {
+        CGContextSetAllowsAntialiasing(ctx, true);
+        CGContextSetShouldAntialias(ctx, true);
+        if (fabs((double)(s - 16.0f)) > 0.01) {
+            CGFloat sc = s / 16.0f;
+            CGContextScaleCTM(ctx, sc, sc);
+        }
+        UIColor *drawColor = color ?: [UIColor blackColor];
+        drew = k93_drawVectorIconInContext(ctx, keyName, drawColor);
+    }
+    UIImage *raw = drew ? UIGraphicsGetImageFromCurrentImageContext() : nil;
+    UIGraphicsEndImageContext();
+    if (!raw) return nil;
+
+    UIImage *finalImg = color
+        ? [raw imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal]
+        : [raw imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+    NSUInteger cost = (NSUInteger)(s * s * 4.0f);
+    [gK93VectorIconCache setObject:finalImg forKey:cacheKey cost:cost];
+    return finalImg;
+}
+
++ (UIImage *)circularCloseIconWithColor:(UIColor *)color
+                        backgroundColor:(nullable UIColor *)backgroundColor
+                                   size:(CGFloat)size {
+    CGFloat s = floorf((float)MAX(12.0f, MIN(44.0f, size)));
+    UIColor *fg = color ?: [UIColor blackColor];
+    UIColor *bg = backgroundColor ?: [fg colorWithAlphaComponent:0.14f];
+
+    UIGraphicsBeginImageContextWithOptions(CGSizeMake(s, s), NO, 1.0f);
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (ctx) {
+        CGContextSetAllowsAntialiasing(ctx, true);
+        CGContextSetShouldAntialias(ctx, true);
+        CGRect circleRect = CGRectMake(0.5f, 0.5f, s - 1.0f, s - 1.0f);
+        CGContextSetFillColorWithColor(ctx, bg.CGColor);
+        CGContextFillEllipseInRect(ctx, circleRect);
+
+        CGFloat inset = floorf((float)(s * 0.30f)) + 0.5f;
+        CGFloat far = s - inset;
+        CGContextSetStrokeColorWithColor(ctx, fg.CGColor);
+        CGContextSetLineWidth(ctx, s >= 18.0f ? 1.8f : 1.5f);
+        CGContextSetLineCap(ctx, kCGLineCapRound);
+        CGContextMoveToPoint(ctx, inset, inset);
+        CGContextAddLineToPoint(ctx, far, far);
+        CGContextMoveToPoint(ctx, far, inset);
+        CGContextAddLineToPoint(ctx, inset, far);
+        CGContextStrokePath(ctx);
+    }
+    UIImage *img = UIGraphicsGetImageFromCurrentImageContext() ?: [[UIImage alloc] init];
+    UIGraphicsEndImageContext();
+    return [img imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
 }
 
 @end

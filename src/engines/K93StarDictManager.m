@@ -1,7 +1,9 @@
 #import "K93StarDictManager.h"
 #import "K93StarDictCore.h"
+#import "../core/K93MemoryCoordinator.h"
 #import "../net/K93HTTPClient.h"
 #import "../net/K93WikDictIndex.h"
+#import <UIKit/UIKit.h>
 #include "miniz.h"
 #include <stdlib.h>
 #include <time.h>
@@ -124,11 +126,32 @@ static NSString * const K93DefaultStarDictDir = @"/var/mobile/Documents/K93Reade
         _hasScanned = NO;
         k93_wikdict_index_init(&_wikDictIndex);
         _wikDictIndexLoaded = NO;
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(handleMemoryTierNotification:)
+                                                     name:K93MemoryCoordinatorDidTriggerTierNotification
+                                                   object:nil];
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(handleSystemMemoryWarning:)
+                                                     name:UIApplicationDidReceiveMemoryWarningNotification
+                                                   object:nil];
     }
     return self;
 }
 
 - (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+    [self releaseResidentTables];
+}
+
+- (void)handleMemoryTierNotification:(NSNotification *)note {
+    NSNumber *tierNum = note.userInfo[K93MemoryCoordinatorTierKey];
+    if ([tierNum integerValue] >= K93MemoryTier2) {
+        [self releaseResidentTables];
+    }
+}
+
+- (void)handleSystemMemoryWarning:(NSNotification *)note {
+    (void)note;
     [self releaseResidentTables];
 }
 
@@ -505,33 +528,32 @@ static BOOL k93_stardict_basenameMatchesLanguage(NSString *basename, NSString *l
 #pragma mark - Curated Open-Source WikDict StarDict Downloader
 
 + (NSArray<NSDictionary<NSString *, id> *> *)wikDictCatalog {
-    static NSArray<NSDictionary<NSString *, id> *> *catalog = nil;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        NSArray<NSArray<NSString *> *> *pairs = @[
-            @[@"en-pl", @"English to Polish"],
-            @[@"pl-en", @"Polish to English"],
-            @[@"en-ru", @"English to Russian"],
-            @[@"ru-en", @"Russian to English"],
-            @[@"en-de", @"English to German"],
-            @[@"de-en", @"German to English"],
-            @[@"en-fr", @"English to French"],
-            @[@"en-es", @"English to Spanish"]
-        ];
-        NSMutableArray<NSDictionary<NSString *, id> *> *list = [NSMutableArray arrayWithCapacity:pairs.count];
-        for (NSArray<NSString *> *item in pairs) {
-            NSString *p = item[0];
-            NSString *title = item[1];
-            NSString *url = [NSString stringWithFormat:@"https://download.wikdict.com/dictionaries/stardict/wikdict-%@.zip", p];
-            [list addObject:@{
-                @"pair": p,
-                @"title": title,
-                @"url": url
-            }];
-        }
-        catalog = [list copy];
-    });
-    return catalog;
+    NSArray<NSArray<NSString *> *> *pairs = @[
+        @[@"en-pl", @"English to Polish"],
+        @[@"pl-en", @"Polish to English"],
+        @[@"en-ru", @"English to Russian"],
+        @[@"ru-en", @"Russian to English"],
+        @[@"en-de", @"English to German"],
+        @[@"de-en", @"German to English"],
+        @[@"en-fr", @"English to French"],
+        @[@"en-es", @"English to Spanish"]
+    ];
+    NSString *baseURL = [K93HTTPClient wikDictIndexURL];
+    if (![baseURL hasSuffix:@"/"]) {
+        baseURL = [baseURL stringByAppendingString:@"/"];
+    }
+    NSMutableArray<NSDictionary<NSString *, id> *> *list = [NSMutableArray arrayWithCapacity:pairs.count];
+    for (NSArray<NSString *> *item in pairs) {
+        NSString *p = item[0];
+        NSString *title = item[1];
+        NSString *url = [NSString stringWithFormat:@"%@wikdict-%@.zip", baseURL, p];
+        [list addObject:@{
+            @"pair": p,
+            @"title": title,
+            @"url": url
+        }];
+    }
+    return [list copy];
 }
 
 + (nullable NSString *)wikDictURLStringForPair:(NSString *)pair {
@@ -547,7 +569,11 @@ static BOOL k93_stardict_basenameMatchesLanguage(NSString *basename, NSString *l
         c3 < 'a' || c3 > 'z' || c4 < 'a' || c4 > 'z') {
         return nil;
     }
-    return [NSString stringWithFormat:@"%swikdict-%@.zip", K93_WIKDICT_INDEX_URL, clean];
+    NSString *baseURL = [K93HTTPClient wikDictIndexURL];
+    if (![baseURL hasSuffix:@"/"]) {
+        baseURL = [baseURL stringByAppendingString:@"/"];
+    }
+    return [NSString stringWithFormat:@"%@wikdict-%@.zip", baseURL, clean];
 }
 
 #pragma mark - Live 452-Entry Streaming WikDict Autoindex
@@ -680,12 +706,12 @@ static BOOL k93_stardict_basenameMatchesLanguage(NSString *basename, NSString *l
     [[NSFileManager defaultManager] removeItemAtPath:tmpHtmlPath error:nil];
 
     NSDictionary<NSString *, NSString *> *headers = @{
-        @"User-Agent": @"K93Reader/0.9.0 (iOS; StarDict)",
+        @"User-Agent": [K93HTTPClient defaultUserAgent],
         @"Accept": @"text/html, */*"
     };
 
     __weak typeof(self) weakSelf = self;
-    [[K93HTTPClient sharedClient] downloadURLString:@K93_WIKDICT_INDEX_URL
+    [[K93HTTPClient sharedClient] downloadURLString:[K93HTTPClient wikDictIndexURL]
                                          toFilePath:tmpHtmlPath
                                             headers:headers
                                            progress:nil
@@ -758,11 +784,11 @@ static BOOL k93_stardict_basenameMatchesLanguage(NSString *basename, NSString *l
     [[NSFileManager defaultManager] removeItemAtPath:tmpHtmlPath error:nil];
 
     NSDictionary<NSString *, NSString *> *headers = @{
-        @"User-Agent": @"K93Reader/0.9.0 (iOS; StarDict)",
+        @"User-Agent": [K93HTTPClient defaultUserAgent],
         @"Accept": @"text/html, */*"
     };
 
-    [[K93HTTPClient sharedClient] downloadURLString:@K93_WIKDICT_INDEX_URL
+    [[K93HTTPClient sharedClient] downloadURLString:[K93HTTPClient wikDictIndexURL]
                                          toFilePath:tmpHtmlPath
                                             headers:headers
                                            progress:nil
@@ -898,7 +924,7 @@ static BOOL k93_stardict_basenameMatchesLanguage(NSString *basename, NSString *l
     [fm removeItemAtPath:tmpZipPath error:nil];
 
     NSDictionary<NSString *, NSString *> *headers = @{
-        @"User-Agent": @"K93Reader/0.9.0 (iOS; StarDict)",
+        @"User-Agent": [K93HTTPClient defaultUserAgent],
         @"Accept": @"application/zip, application/octet-stream, */*"
     };
 

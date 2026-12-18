@@ -955,6 +955,7 @@ static NSArray<K93TextBlock *> *K93ParseMOBISliceBlocks(NSData *rawData,
         NSString *docTitleCopy = [docTitle copy];
         NSString *langCopy = [meta[@"language"] copy];
         K93TextChapter *ch0Preloaded = chapters.count > 0 ? chapters[0] : nil;
+        NSRange ch0PrefixRange = byteRanges.count > 0 ? byteRanges[0].rangeValue : NSMakeRange(NSNotFound, 0);
 
         /* Lazily decompress full MOBI text once if user navigates beyond Ch0 or bg completion runs */
         __block NSData *fullRawCache = nil;
@@ -1019,10 +1020,12 @@ static NSArray<K93TextBlock *> *K93ParseMOBISliceBlocks(NSData *rawData,
             NSMutableArray<K93TextChapter *> *allChs = [NSMutableArray arrayWithCapacity:fRanges.count];
             NSMutableArray<K93TOCItem *> *allTOC = [NSMutableArray arrayWithCapacity:fRanges.count];
             for (NSUInteger i = 0; i < fRanges.count; i++) {
-                if (i == 0 && ch0Preloaded != nil) {
+                NSRange r = fRanges[i].rangeValue;
+                if (i == 0 && ch0Preloaded != nil &&
+                    ch0PrefixRange.location != NSNotFound &&
+                    NSEqualRanges(r, ch0PrefixRange)) {
                     [allChs addObject:ch0Preloaded];
                 } else {
-                    NSRange r = fRanges[i].rangeValue;
                     K93TextChapter *c = [[K93TextChapter alloc] init];
                     c.index = (NSInteger)i;
                     c.href = [NSString stringWithFormat:@"mobi-ch-%lu.html", (unsigned long)(i + 1)];

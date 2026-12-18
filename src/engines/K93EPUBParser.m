@@ -2,9 +2,11 @@
 #import "K93EPUBParser.h"
 #import "K93TextEncoding.h"
 #import "K93XMLHelpers.h"
+#import "../net/K93DiscoverCore.h"
 #import "miniz.h"
 
 #import <ctype.h>
+#import <stdio.h>
 #import <stdlib.h>
 #import <string.h>
 
@@ -13,8 +15,151 @@ static const NSUInteger K93EPUBSubChapterTargetChars = 32768;
 
 #pragma mark - ZIP Helpers
 
+static NSString *K93ZipDecodeEntryName(const char *rawName) {
+    if (rawName == NULL || rawName[0] == '\0') return @"";
+    NSString *s = [NSString stringWithUTF8String:rawName];
+    if (s != nil) return s;
+    /* Fallback for legacy non-UTF-8 ZIP entry names (Central European / Latin-1) */
+    s = [NSString stringWithCString:rawName encoding:NSWindowsCP1250StringEncoding];
+    if (s != nil) return s;
+    s = [NSString stringWithCString:rawName encoding:NSISOLatin1StringEncoding];
+    return s ?: @"";
+}
+
+static NSString *K93ZipNormalizePath(NSString *path) {
+    if (path.length == 0) return @"";
+    NSString *norm = [path stringByReplacingOccurrencesOfString:@"\\" withString:@"/"];
+    while ([norm hasPrefix:@"/"]) norm = [norm substringFromIndex:1];
+    while ([norm hasPrefix:@"./"]) norm = [norm substringFromIndex:2];
+    return norm;
+}
+
+static NSString *K93ZipPercentEncodePathSegments(NSString *path) {
+    if (path.length == 0) return @"";
+    NSArray<NSString *> *parts = [path componentsSeparatedByString:@"/"];
+    NSMutableArray<NSString *> *encoded = [NSMutableArray arrayWithCapacity:parts.count];
+    for (NSString *seg in parts) {
+        char buf[1024];
+        const char *utf8 = seg.UTF8String;
+        if (utf8 && k93_discover_url_encode(utf8, buf, sizeof(buf)) == 0) {
+            NSString *es = [NSString stringWithUTF8String:buf];
+            [encoded addObject:(es ?: seg)];
+        } else {
+            [encoded addObject:seg];
+        }
+    }
+    return [encoded componentsJoinedByString:@"/"];
+}
+
+static BOOL K93OpenEPUBZip(mz_zip_archive *zip, NSString *filePath, NSError **error) {
+    if (zip == NULL || filePath.length == 0) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"K93EPUBParser" code:1
+                                     userInfo:@{ NSLocalizedDescriptionKey: @"Empty file path" }];
+        }
+        return NO;
+    }
+
+    const char *cpath = filePath.fileSystemRepresentation;
+    if (cpath == NULL || cpath[0] == '\0') {
+        cpath = filePath.UTF8String;
+    }
+
+    memset(zip, 0, sizeof(*zip));
+    if (mz_zip_reader_init_file(zip, cpath, 0)) {
+        return YES;
+    }
+    memset(zip, 0, sizeof(*zip));
+    if (mz_zip_reader_init_file(zip, cpath, MZ_ZIP_FLAG_DO_NOT_SORT_CENTRAL_DIRECTORY)) {
+        return YES;
+    }
+
+    /* Inspect file header for leading ZIP preamble (PK\x03\x04) or HTML/XML error pages */
+    FILE *fp = fopen(cpath, "rb");
+    if (fp == NULL) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"K93EPUBParser" code:2
+                                     userInfo:@{ NSLocalizedDescriptionKey: @"Unable to open EPUB file" }];
+        }
+        return NO;
+    }
+
+    off_t totalSize = 0;
+    if (fseeko(fp, 0, SEEK_END) == 0) {
+        totalSize = ftello(fp);
+        fseeko(fp, 0, SEEK_SET);
+    }
+
+    size_t probeCap = 65536U;
+    if (totalSize > 0 && (size_t)totalSize < probeCap) {
+        probeCap = (size_t)totalSize;
+    }
+    uint8_t *probe = (probeCap > 0) ? (uint8_t *)malloc(probeCap) : NULL;
+    size_t probeLen = (probe != NULL) ? fread(probe, 1, probeCap, fp) : 0;
+    fclose(fp);
+
+    /* Preamble recovery: scan up to first 64 KB for PK\x03\x04 local file header */
+    if (probe != NULL && probeLen >= 4U && totalSize >= 22) {
+        int attempts = 0;
+        for (size_t ofs = 1U; ofs + 4U <= probeLen && attempts < 8; ofs++) {
+            if (probe[ofs] == 0x50 && probe[ofs + 1] == 0x4B &&
+                probe[ofs + 2] == 0x03 && probe[ofs + 3] == 0x04) {
+                attempts++;
+                if ((off_t)ofs < totalSize && (totalSize - (off_t)ofs) >= 22) {
+                    mz_uint64 remSize = (mz_uint64)(totalSize - (off_t)ofs);
+                    memset(zip, 0, sizeof(*zip));
+                    if (mz_zip_reader_init_file_v2(zip, cpath, 0, (mz_uint64)ofs, remSize) &&
+                        mz_zip_reader_get_num_files(zip) > 0) {
+                        free(probe);
+                        return YES;
+                    }
+                    mz_zip_reader_end(zip);
+                    memset(zip, 0, sizeof(*zip));
+                    if (mz_zip_reader_init_file_v2(zip, cpath, MZ_ZIP_FLAG_DO_NOT_SORT_CENTRAL_DIRECTORY,
+                                                   (mz_uint64)ofs, remSize) &&
+                        mz_zip_reader_get_num_files(zip) > 0) {
+                        free(probe);
+                        return YES;
+                    }
+                    mz_zip_reader_end(zip);
+                }
+            }
+        }
+    }
+
+    /* Classify invalid/corrupt payload clearly (HTML error page vs XML vs truncated/corrupt) */
+    NSString *errMsg = @"Invalid or corrupted EPUB ZIP archive";
+    if (probeLen == 0) {
+        errMsg = @"EPUB file is empty (0 bytes)";
+    } else if (probe != NULL) {
+        char reason[256];
+        reason[0] = '\0';
+        size_t checkLen = (probeLen < 512U) ? probeLen : 512U;
+        K93DiscoverDownloadStatus st = k93_discover_validate_download_bytes(probe, checkLen, "epub", reason, sizeof(reason));
+        if (st == K93_DL_ERR_HTML_ERROR_PAGE) {
+            errMsg = @"Invalid EPUB: file contains an HTML web page instead of an EPUB archive. Please re-download this book.";
+        } else if (st == K93_DL_ERR_XML_ERROR_PAGE) {
+            errMsg = @"Invalid EPUB: file contains an XML error document instead of an EPUB archive.";
+        } else if (reason[0] != '\0') {
+            errMsg = [NSString stringWithFormat:@"Invalid EPUB: %s", reason];
+        }
+    }
+    free(probe);
+
+    if (error) {
+        *error = [NSError errorWithDomain:@"K93EPUBParser" code:2
+                                 userInfo:@{ NSLocalizedDescriptionKey: errMsg }];
+    }
+    return NO;
+}
+
 static NSData *K93ZipExtractIndex(mz_zip_archive *zip, int idx) {
     if (zip == NULL || idx < 0) return nil;
+    mz_zip_archive_file_stat fstat;
+    if (!mz_zip_reader_file_stat(zip, (mz_uint)idx, &fstat) ||
+        fstat.m_uncomp_size > (32ULL * 1024ULL * 1024ULL)) {
+        return nil;
+    }
     size_t uncompSize = 0;
     void *ptr = mz_zip_reader_extract_to_heap(zip, (mz_uint)idx, &uncompSize, 0);
     if (ptr == NULL) return nil;
@@ -23,32 +168,90 @@ static NSData *K93ZipExtractIndex(mz_zip_archive *zip, int idx) {
     return data;
 }
 
-static NSData *K93ZipReadEntry(mz_zip_archive *zip, NSString *entryPath) {
-    if (zip == NULL || entryPath.length == 0) return nil;
+static int K93ZipLocateEntryIndex(mz_zip_archive *zip, NSString *entryPath) {
+    if (zip == NULL || entryPath.length == 0) return -1;
 
-    NSString *clean = entryPath;
-    while ([clean hasPrefix:@"/"]) clean = [clean substringFromIndex:1];
-    while ([clean hasPrefix:@"./"]) clean = [clean substringFromIndex:2];
-    if (clean.length == 0) return nil;
+    NSString *clean = K93ZipNormalizePath(entryPath);
+    if (clean.length == 0) return -1;
 
+    /* Fast path 1: direct ASCII case-insensitive binary search */
     int idx = mz_zip_reader_locate_file(zip, clean.UTF8String, NULL, 0);
-    if (idx >= 0) return K93ZipExtractIndex(zip, idx);
+    if (idx >= 0) return idx;
 
-    /* Fallback 1: literal percent-encoded spaces stored inside ZIP entry names */
+    /* Fast path 2: NFC and NFD canonical UTF-8 forms (e.g. Beowulf / Beowuelf diacritics) */
+    NSString *nfc = clean.precomposedStringWithCanonicalMapping;
+    if (nfc.length > 0 && ![nfc isEqualToString:clean]) {
+        idx = mz_zip_reader_locate_file(zip, nfc.UTF8String, NULL, 0);
+        if (idx >= 0) return idx;
+    }
+    NSString *nfd = clean.decomposedStringWithCanonicalMapping;
+    if (nfd.length > 0 && ![nfd isEqualToString:clean]) {
+        idx = mz_zip_reader_locate_file(zip, nfd.UTF8String, NULL, 0);
+        if (idx >= 0) return idx;
+    }
+
+    /* Fast path 3: literal percent-encoded spaces or UTF-8 bytes stored inside ZIP entry names */
     if ([clean containsString:@" "]) {
         NSString *pct = [clean stringByReplacingOccurrencesOfString:@" " withString:@"%20"];
         idx = mz_zip_reader_locate_file(zip, pct.UTF8String, NULL, 0);
-        if (idx >= 0) return K93ZipExtractIndex(zip, idx);
+        if (idx >= 0) return idx;
+    }
+    NSString *pctFull = K93ZipPercentEncodePathSegments(nfc ?: clean);
+    if (pctFull.length > 0 && ![pctFull isEqualToString:clean]) {
+        idx = mz_zip_reader_locate_file(zip, pctFull.UTF8String, NULL, 0);
+        if (idx >= 0) return idx;
     }
 
-    /* Fallback 2: Windows backslash separators stored inside ZIP */
+    /* Fast path 4: Windows backslash separators stored inside ZIP */
     if ([clean containsString:@"/"]) {
         NSString *bs = [clean stringByReplacingOccurrencesOfString:@"/" withString:@"\\"];
         idx = mz_zip_reader_locate_file(zip, bs.UTF8String, NULL, 0);
-        if (idx >= 0) return K93ZipExtractIndex(zip, idx);
+        if (idx >= 0) return idx;
     }
 
-    return nil;
+    /* Resilient fallback: scan central directory comparing normalized case-insensitive NFC/NFD paths */
+    NSString *targetNFC = (nfc ?: clean).lowercaseString;
+    NSString *targetNFD = (nfd ?: clean).lowercaseString;
+    NSString *targetPct = pctFull.lowercaseString;
+    BOOL lookingForContainer = [targetNFC isEqualToString:@"meta-inf/container.xml"];
+
+    mz_uint numFiles = mz_zip_reader_get_num_files(zip);
+    for (mz_uint i = 0; i < numFiles; i++) {
+        char fname[1024];
+        mz_uint n = mz_zip_reader_get_filename(zip, i, fname, sizeof(fname));
+        if (n == 0 || n >= sizeof(fname)) continue;
+        NSString *decoded = K93ZipNormalizePath(K93ZipDecodeEntryName(fname));
+        if (decoded.length == 0) continue;
+
+        NSString *candNFC = decoded.precomposedStringWithCanonicalMapping.lowercaseString;
+        if ([candNFC isEqualToString:targetNFC] ||
+            [decoded.decomposedStringWithCanonicalMapping.lowercaseString isEqualToString:targetNFD] ||
+            (targetPct.length > 0 && [candNFC isEqualToString:targetPct])) {
+            return (int)i;
+        }
+        /* Handle percent-encoded entry names inside ZIP */
+        if ([decoded containsString:@"%"]) {
+            char *res = k93_resolve_zip_path("", decoded.UTF8String);
+            if (res != NULL) {
+                NSString *unesc = K93ZipNormalizePath(K93ZipDecodeEntryName(res));
+                free(res);
+                if ([unesc.precomposedStringWithCanonicalMapping.lowercaseString isEqualToString:targetNFC]) {
+                    return (int)i;
+                }
+            }
+        }
+        if (lookingForContainer && [candNFC hasSuffix:@"/meta-inf/container.xml"]) {
+            return (int)i;
+        }
+    }
+
+    return -1;
+}
+
+static NSData *K93ZipReadEntry(mz_zip_archive *zip, NSString *entryPath) {
+    int idx = K93ZipLocateEntryIndex(zip, entryPath);
+    if (idx < 0) return nil;
+    return K93ZipExtractIndex(zip, idx);
 }
 
 /* Ensures raw XML/XHTML bytes are UTF-8 (fast zero-copy path when already UTF-8,
@@ -341,16 +544,18 @@ static NSString *K93FindOPFPath(mz_zip_archive *zip) {
                 }
             }
         }, nil);
-        if (rootfilePath.length > 0) return rootfilePath;
+        if (rootfilePath.length > 0 && K93ZipLocateEntryIndex(zip, rootfilePath) >= 0) {
+            return rootfilePath;
+        }
     }
 
-    /* Fallback: scan ZIP directory for first .opf file */
+    /* Fallback: scan ZIP directory for first .opf file (supports UTF-8 & legacy non-ASCII names) */
     mz_uint numFiles = mz_zip_reader_get_num_files(zip);
     for (mz_uint i = 0; i < numFiles; i++) {
-        char fname[512];
+        char fname[1024];
         mz_uint n = mz_zip_reader_get_filename(zip, i, fname, sizeof(fname));
         if (n > 4 && n < sizeof(fname)) {
-            NSString *s = [NSString stringWithUTF8String:fname];
+            NSString *s = K93ZipDecodeEntryName(fname);
             if ([s.lowercaseString hasSuffix:@".opf"]) {
                 return s;
             }
@@ -362,10 +567,10 @@ static NSString *K93FindOPFPath(mz_zip_archive *zip) {
 static NSString *K93FindFallbackNCXPath(mz_zip_archive *zip) {
     mz_uint numFiles = mz_zip_reader_get_num_files(zip);
     for (mz_uint i = 0; i < numFiles; i++) {
-        char fname[512];
+        char fname[1024];
         mz_uint n = mz_zip_reader_get_filename(zip, i, fname, sizeof(fname));
         if (n > 4 && n < sizeof(fname)) {
-            NSString *s = [NSString stringWithUTF8String:fname];
+            NSString *s = K93ZipDecodeEntryName(fname);
             if ([s.lowercaseString hasSuffix:@".ncx"]) {
                 return s;
             }
@@ -1231,8 +1436,7 @@ static NSArray<K93TextChapter *> *K93ParseXHTMLChapter(NSData *rawXhtmlData,
     if (filePath.length == 0) return @{};
 
     mz_zip_archive zip;
-    memset(&zip, 0, sizeof(zip));
-    if (!mz_zip_reader_init_file(&zip, filePath.UTF8String, 0)) {
+    if (!K93OpenEPUBZip(&zip, filePath, NULL)) {
         return @{};
     }
 
@@ -1265,12 +1469,7 @@ static NSArray<K93TextChapter *> *K93ParseXHTMLChapter(NSData *rawXhtmlData,
     }
 
     mz_zip_archive zip;
-    memset(&zip, 0, sizeof(zip));
-    if (!mz_zip_reader_init_file(&zip, filePath.UTF8String, 0)) {
-        if (error) {
-            *error = [NSError errorWithDomain:@"K93EPUBParser" code:2
-                                     userInfo:@{ NSLocalizedDescriptionKey: @"Invalid EPUB ZIP archive" }];
-        }
+    if (!K93OpenEPUBZip(&zip, filePath, error)) {
         return nil;
     }
 
@@ -1374,8 +1573,7 @@ static NSArray<K93TextChapter *> *K93ParseXHTMLChapter(NSData *rawXhtmlData,
     doc.resourceLoader = ^NSData *(NSString *href) {
         if (href.length == 0) return nil;
         mz_zip_archive z;
-        memset(&z, 0, sizeof(z));
-        if (!mz_zip_reader_init_file(&z, epubPathCopy.UTF8String, 0)) {
+        if (!K93OpenEPUBZip(&z, epubPathCopy, NULL)) {
             return nil;
         }
         NSData *res = K93ZipReadEntry(&z, href);
@@ -1396,12 +1594,7 @@ static NSArray<K93TextChapter *> *K93ParseXHTMLChapter(NSData *rawXhtmlData,
     }
 
     mz_zip_archive zip;
-    memset(&zip, 0, sizeof(zip));
-    if (!mz_zip_reader_init_file(&zip, filePath.UTF8String, 0)) {
-        if (error) {
-            *error = [NSError errorWithDomain:@"K93EPUBParser" code:2
-                                     userInfo:@{ NSLocalizedDescriptionKey: @"Invalid EPUB ZIP archive" }];
-        }
+    if (!K93OpenEPUBZip(&zip, filePath, error)) {
         return nil;
     }
 
@@ -1508,7 +1701,7 @@ static NSArray<K93TextChapter *> *K93ParseXHTMLChapter(NSData *rawXhtmlData,
     mz_uint64 ncxSize = UINT64_MAX, navSize = UINT64_MAX;
     mz_uint32 ncxCRC = 0, navCRC = 0;
     if (pkg.ncxHref.length > 0) {
-        int ncxIdx = mz_zip_reader_locate_file(&zip, pkg.ncxHref.UTF8String, NULL, 0);
+        int ncxIdx = K93ZipLocateEntryIndex(&zip, pkg.ncxHref);
         mz_zip_archive_file_stat st;
         if (ncxIdx >= 0 && mz_zip_reader_file_stat(&zip, (mz_uint)ncxIdx, &st)) {
             ncxSize = st.m_uncomp_size;
@@ -1516,7 +1709,7 @@ static NSArray<K93TextChapter *> *K93ParseXHTMLChapter(NSData *rawXhtmlData,
         }
     }
     if (pkg.navHref.length > 0) {
-        int navIdx = mz_zip_reader_locate_file(&zip, pkg.navHref.UTF8String, NULL, 0);
+        int navIdx = K93ZipLocateEntryIndex(&zip, pkg.navHref);
         mz_zip_archive_file_stat st;
         if (navIdx >= 0 && mz_zip_reader_file_stat(&zip, (mz_uint)navIdx, &st)) {
             navSize = st.m_uncomp_size;
@@ -1607,8 +1800,7 @@ static NSArray<K93TextChapter *> *K93ParseXHTMLChapter(NSData *rawXhtmlData,
         if (chIdx < 0 || (NSUInteger)chIdx >= spineCopy.count) return @[];
         NSString *href = spineCopy[(NSUInteger)chIdx];
         mz_zip_archive z;
-        memset(&z, 0, sizeof(z));
-        if (!mz_zip_reader_init_file(&z, epubPathCopy.UTF8String, 0)) {
+        if (!K93OpenEPUBZip(&z, epubPathCopy, NULL)) {
             return @[];
         }
         NSData *chData = K93ZipReadEntry(&z, href);
@@ -1628,8 +1820,7 @@ static NSArray<K93TextChapter *> *K93ParseXHTMLChapter(NSData *rawXhtmlData,
     doc.resourceLoader = ^NSData *(NSString *href) {
         if (href.length == 0) return nil;
         mz_zip_archive z;
-        memset(&z, 0, sizeof(z));
-        if (!mz_zip_reader_init_file(&z, epubPathCopy.UTF8String, 0)) {
+        if (!K93OpenEPUBZip(&z, epubPathCopy, NULL)) {
             return nil;
         }
         NSData *res = K93ZipReadEntry(&z, href);

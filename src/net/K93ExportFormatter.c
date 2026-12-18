@@ -23,14 +23,19 @@ static void sb_init(k93_strbuf_t *sb, size_t initial_cap) {
 
 static bool sb_reserve(k93_strbuf_t *sb, size_t extra) {
     if (sb->oom) return false;
-    if (sb->len + extra + 1 <= sb->cap) return true;
+    if (extra > SIZE_MAX - 1u || sb->len > SIZE_MAX - 1u - extra) {
+        sb->oom = true;
+        return false;
+    }
+    size_t needed = sb->len + extra + 1u;
+    if (needed <= sb->cap) return true;
     size_t new_cap = sb->cap;
-    while (new_cap < sb->len + extra + 1) {
-        if (new_cap > (SIZE_MAX / 2)) {
-            sb->oom = true;
-            return false;
+    while (new_cap < needed) {
+        if (new_cap > (SIZE_MAX / 2u)) {
+            new_cap = needed;
+            break;
         }
-        new_cap *= 2;
+        new_cap *= 2u;
     }
     char *p = (char *)realloc(sb->data, new_cap);
     if (!p) {
@@ -81,7 +86,7 @@ static void k93_days_to_ymd(int64_t z, int *out_y, int *out_m, int *out_d) {
 
 size_t k93_export_format_iso_date(double epoch_sec, char out_date[16]) {
     if (!out_date) return 0;
-    if (epoch_sec <= 0.0) {
+    if (!(epoch_sec > 0.0) || epoch_sec > 253402300799.0) {
         out_date[0] = '\0';
         return 0;
     }
@@ -289,7 +294,8 @@ char *k93_export_format_obsidian_md(const char *book_title,
                                     size_t entry_count,
                                     size_t *out_len) {
     k93_strbuf_t sb;
-    sb_init(&sb, 512 + entry_count * 192);
+    size_t hint_entries = (entry_count < 4096u) ? entry_count : 4096u;
+    sb_init(&sb, 512u + hint_entries * 192u);
     if (sb.oom) {
         if (out_len) *out_len = 0;
         return NULL;
@@ -422,7 +428,8 @@ char *k93_export_format_readwise_csv(const k93_export_entry_t *entries,
                                      size_t entry_count,
                                      size_t *out_len) {
     k93_strbuf_t sb;
-    sb_init(&sb, 128 + entry_count * 160);
+    size_t hint_entries = (entry_count < 4096u) ? entry_count : 4096u;
+    sb_init(&sb, 128u + hint_entries * 160u);
     if (sb.oom) {
         if (out_len) *out_len = 0;
         return NULL;
@@ -469,6 +476,384 @@ char *k93_export_format_readwise_csv(const k93_export_entry_t *entries,
     if (sb.oom) {
         free(sb.data);
         if (out_len) *out_len = 0;
+        return NULL;
+    }
+    if (out_len) *out_len = sb.len;
+    return sb.data;
+}
+
+size_t k93_export_format_iso_timestamp(double epoch_sec, char out_ts[24]) {
+    if (!out_ts) return 0u;
+    if (!(epoch_sec > 0.0) || epoch_sec > 253402300799.0) {
+        out_ts[0] = '\0';
+        return 0u;
+    }
+    int64_t sec = (int64_t)epoch_sec;
+    int64_t days = sec / 86400;
+    int64_t rem = sec % 86400;
+    if (rem < 0) {
+        rem += 86400;
+        days -= 1;
+    }
+    int y = 1970, m = 1, d = 1;
+    k93_days_to_ymd(days, &y, &m, &d);
+    if (y < 0) y = 0;
+    if (y > 9999) y = 9999;
+    int hh = (int)(rem / 3600);
+    int mm = (int)((rem % 3600) / 60);
+    int ss = (int)(rem % 60);
+    int n = snprintf(out_ts, 24u, "%04d-%02d-%02dT%02d:%02d:%02dZ", y, m, d, hh, mm, ss);
+    return (n > 0) ? (size_t)n : 0u;
+}
+
+size_t k93_export_base64_encode(const uint8_t *src, size_t src_len, char *dst, size_t dst_cap) {
+    static const char b64_tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    if (!dst || dst_cap == 0u) return 0u;
+    if (!src || src_len == 0u) {
+        dst[0] = '\0';
+        return 0u;
+    }
+    if (src_len > ((SIZE_MAX - 5u) / 4u) * 3u) {
+        dst[0] = '\0';
+        return 0u;
+    }
+    size_t needed = ((src_len + 2u) / 3u) * 4u;
+    if (needed >= dst_cap) {
+        dst[0] = '\0';
+        return 0u;
+    }
+
+    size_t w = 0u;
+    size_t i = 0u;
+    while (i + 3u <= src_len) {
+        uint32_t v = ((uint32_t)src[i] << 16) | ((uint32_t)src[i + 1u] << 8) | (uint32_t)src[i + 2u];
+        dst[w++] = b64_tbl[(v >> 18) & 0x3Fu];
+        dst[w++] = b64_tbl[(v >> 12) & 0x3Fu];
+        dst[w++] = b64_tbl[(v >> 6) & 0x3Fu];
+        dst[w++] = b64_tbl[v & 0x3Fu];
+        i += 3u;
+    }
+    size_t rem = src_len - i;
+    if (rem == 1u) {
+        uint32_t v = (uint32_t)src[i] << 16;
+        dst[w++] = b64_tbl[(v >> 18) & 0x3Fu];
+        dst[w++] = b64_tbl[(v >> 12) & 0x3Fu];
+        dst[w++] = '=';
+        dst[w++] = '=';
+    } else if (rem == 2u) {
+        uint32_t v = ((uint32_t)src[i] << 16) | ((uint32_t)src[i + 1u] << 8);
+        dst[w++] = b64_tbl[(v >> 18) & 0x3Fu];
+        dst[w++] = b64_tbl[(v >> 12) & 0x3Fu];
+        dst[w++] = b64_tbl[(v >> 6) & 0x3Fu];
+        dst[w++] = '=';
+    }
+    dst[w] = '\0';
+    return w;
+}
+
+static int k93_exp_b64_val(unsigned char c) {
+    if (c >= 'A' && c <= 'Z') return (int)(c - 'A');
+    if (c >= 'a' && c <= 'z') return (int)(c - 'a' + 26);
+    if (c >= '0' && c <= '9') return (int)(c - '0' + 52);
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+bool k93_export_base64_decode(const char *src, size_t src_len, uint8_t *dst, size_t dst_cap, size_t *out_len) {
+    if (out_len) *out_len = 0u;
+    if (!src) return false;
+    if (src_len == 0u) return true;
+
+    int quad[4] = {0, 0, 0, 0};
+    int qlen = 0;
+    int pad = 0;
+    size_t w = 0u;
+
+    for (size_t i = 0u; i < src_len; i++) {
+        unsigned char c = (unsigned char)src[i];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+        if (c == '=') {
+            if (qlen < 2 || pad >= 2) return false;
+            quad[qlen++] = 0;
+            pad++;
+        } else {
+            int v = k93_exp_b64_val(c);
+            if (v < 0 || pad > 0) return false;
+            quad[qlen++] = v;
+        }
+        if (qlen == 4) {
+            size_t emit = (pad == 0) ? 3u : ((pad == 1) ? 2u : 1u);
+            if (dst && w + emit > dst_cap) return false;
+            uint32_t triple = ((uint32_t)quad[0] << 18) |
+                              ((uint32_t)quad[1] << 12) |
+                              ((uint32_t)quad[2] << 6) |
+                              (uint32_t)quad[3];
+            if (dst) {
+                dst[w] = (uint8_t)((triple >> 16) & 0xFFu);
+                if (pad < 2) dst[w + 1u] = (uint8_t)((triple >> 8) & 0xFFu);
+                if (pad < 1) dst[w + 2u] = (uint8_t)(triple & 0xFFu);
+            }
+            w += emit;
+            qlen = 0;
+        }
+    }
+    if (qlen != 0) return false;
+    if (out_len) *out_len = w;
+    return true;
+}
+
+static double k93_exp_safe_double(double v) {
+    if (!(v == v) || (v - v) != 0.0 || v < -1e15 || v > 1e15) return 0.0;
+    return v;
+}
+
+static void sb_append_json_str(k93_strbuf_t *sb, const char *s) {
+    sb_append_char(sb, '"');
+    if (s) {
+        for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; p++) {
+            unsigned char c = *p;
+            switch (c) {
+                case '"':  sb_append_mem(sb, "\\\"", 2u); break;
+                case '\\': sb_append_mem(sb, "\\\\", 2u); break;
+                case '\b': sb_append_mem(sb, "\\b", 2u); break;
+                case '\f': sb_append_mem(sb, "\\f", 2u); break;
+                case '\n': sb_append_mem(sb, "\\n", 2u); break;
+                case '\r': sb_append_mem(sb, "\\r", 2u); break;
+                case '\t': sb_append_mem(sb, "\\t", 2u); break;
+                default:
+                    if (c < 0x20u) {
+                        char esc[8];
+                        int n = snprintf(esc, sizeof(esc), "\\u%04x", (unsigned int)c);
+                        if (n > 0) sb_append_mem(sb, esc, (size_t)n);
+                    } else {
+                        sb_append_char(sb, (char)c);
+                    }
+                    break;
+            }
+        }
+    }
+    sb_append_char(sb, '"');
+}
+
+static void sb_append_b64_blob_json_str(k93_strbuf_t *sb, const uint8_t *blob, size_t blob_len) {
+    sb_append_char(sb, '"');
+    if (blob && blob_len > 0u) {
+        if (blob_len > ((SIZE_MAX - 5u) / 4u) * 3u) {
+            sb->oom = true;
+            return;
+        }
+        size_t b64_cap = ((blob_len + 2u) / 3u) * 4u + 1u;
+        char *tmp = (char *)malloc(b64_cap);
+        if (!tmp) {
+            sb->oom = true;
+            return;
+        }
+        size_t enc_len = k93_export_base64_encode(blob, blob_len, tmp, b64_cap);
+        sb_append_mem(sb, tmp, enc_len);
+        free(tmp);
+    }
+    sb_append_char(sb, '"');
+}
+
+static void sb_append_drawing_object(k93_strbuf_t *sb, const k93_export_drawing_t *d) {
+    char num[96];
+    const char *tool_name = (d->tool == 1) ? "highlighter" : "pen";
+
+    sb_append_str(sb, "{\"id\":");
+    snprintf(num, sizeof(num), "%lld", (long long)d->id);
+    sb_append_str(sb, num);
+
+    sb_append_str(sb, ",\"book_id\":");
+    snprintf(num, sizeof(num), "%lld", (long long)d->book_id);
+    sb_append_str(sb, num);
+
+    if (d->book_title && d->book_title[0] != '\0') {
+        sb_append_str(sb, ",\"book_title\":");
+        sb_append_json_str(sb, d->book_title);
+    }
+    if (d->book_file_name && d->book_file_name[0] != '\0') {
+        sb_append_str(sb, ",\"book_file_name\":");
+        sb_append_json_str(sb, d->book_file_name);
+    }
+
+    sb_append_str(sb, ",\"page_index\":");
+    snprintf(num, sizeof(num), "%d", (int)d->page_index);
+    sb_append_str(sb, num);
+
+    sb_append_str(sb, ",\"tool\":");
+    snprintf(num, sizeof(num), "%d", (int)d->tool);
+    sb_append_str(sb, num);
+
+    sb_append_str(sb, ",\"tool_name\":");
+    sb_append_json_str(sb, tool_name);
+
+    sb_append_str(sb, ",\"color_argb\":");
+    snprintf(num, sizeof(num), "%u", (unsigned int)d->color_argb);
+    sb_append_str(sb, num);
+
+    sb_append_str(sb, ",\"color_hex\":\"#");
+    snprintf(num, sizeof(num), "%08X", (unsigned int)d->color_argb);
+    sb_append_str(sb, num);
+    sb_append_char(sb, '"');
+
+    sb_append_str(sb, ",\"width_norm\":");
+    snprintf(num, sizeof(num), "%.6f", k93_exp_safe_double(d->width_norm));
+    sb_append_str(sb, num);
+
+    sb_append_str(sb, ",\"bbox_min_x\":");
+    snprintf(num, sizeof(num), "%.6f", k93_exp_safe_double(d->bbox_min_x));
+    sb_append_str(sb, num);
+
+    sb_append_str(sb, ",\"bbox_min_y\":");
+    snprintf(num, sizeof(num), "%.6f", k93_exp_safe_double(d->bbox_min_y));
+    sb_append_str(sb, num);
+
+    sb_append_str(sb, ",\"bbox_max_x\":");
+    snprintf(num, sizeof(num), "%.6f", k93_exp_safe_double(d->bbox_max_x));
+    sb_append_str(sb, num);
+
+    sb_append_str(sb, ",\"bbox_max_y\":");
+    snprintf(num, sizeof(num), "%.6f", k93_exp_safe_double(d->bbox_max_y));
+    sb_append_str(sb, num);
+
+    sb_append_str(sb, ",\"points_blob_b64\":");
+    sb_append_b64_blob_json_str(sb, d->points_blob, d->points_blob_len);
+
+    sb_append_str(sb, ",\"points_blob_len\":");
+    snprintf(num, sizeof(num), "%zu", d->points_blob ? d->points_blob_len : 0u);
+    sb_append_str(sb, num);
+
+    sb_append_str(sb, ",\"created_at\":");
+    snprintf(num, sizeof(num), "%.3f", k93_exp_safe_double(d->created_at));
+    sb_append_str(sb, num);
+
+    sb_append_str(sb, ",\"updated_at\":");
+    snprintf(num, sizeof(num), "%.3f", k93_exp_safe_double(d->updated_at));
+    sb_append_str(sb, num);
+
+    sb_append_char(sb, '}');
+}
+
+char *k93_export_format_drawings_json(const k93_export_drawing_t *drawings,
+                                      size_t drawing_count,
+                                      double exported_at_epoch,
+                                      size_t *out_len) {
+    k93_strbuf_t sb;
+    size_t hint_drawings = (drawing_count < 4096u) ? drawing_count : 4096u;
+    sb_init(&sb, 256u + hint_drawings * 256u);
+    if (sb.oom) {
+        if (out_len) *out_len = 0u;
+        return NULL;
+    }
+
+    char ts[24];
+    k93_export_format_iso_timestamp(exported_at_epoch, ts);
+
+    char num[64];
+    sb_append_str(&sb, "{\"ok\":true,\"schemaVersion\":7,\"exportedAt\":");
+    sb_append_json_str(&sb, ts);
+    sb_append_str(&sb, ",\"count\":");
+    snprintf(num, sizeof(num), "%zu", drawings ? drawing_count : 0u);
+    sb_append_str(&sb, num);
+    sb_append_str(&sb, ",\"page_drawings\":[");
+
+    if (drawings) {
+        for (size_t i = 0u; i < drawing_count; i++) {
+            if (i > 0u) sb_append_char(&sb, ',');
+            sb_append_drawing_object(&sb, &drawings[i]);
+        }
+    }
+    sb_append_str(&sb, "]}\n");
+
+    if (sb.oom) {
+        free(sb.data);
+        if (out_len) *out_len = 0u;
+        return NULL;
+    }
+    if (out_len) *out_len = sb.len;
+    return sb.data;
+}
+
+char *k93_export_format_study_backup_json(double exported_at_epoch,
+                                          const k93_export_entry_t *entries,
+                                          size_t entry_count,
+                                          const k93_export_drawing_t *drawings,
+                                          size_t drawing_count,
+                                          size_t *out_len) {
+    k93_strbuf_t sb;
+    size_t hint_entries = (entry_count < 4096u) ? entry_count : 4096u;
+    size_t hint_drawings = (drawing_count < 4096u) ? drawing_count : 4096u;
+    sb_init(&sb, 512u + hint_entries * 256u + hint_drawings * 256u);
+    if (sb.oom) {
+        if (out_len) *out_len = 0u;
+        return NULL;
+    }
+
+    char ts[24];
+    k93_export_format_iso_timestamp(exported_at_epoch, ts);
+
+    size_t eff_entries = entries ? entry_count : 0u;
+    size_t eff_drawings = drawings ? drawing_count : 0u;
+
+    char num[64];
+    sb_append_str(&sb, "{\"ok\":true,\"schemaVersion\":7,\"exportedAt\":");
+    sb_append_json_str(&sb, ts);
+    sb_append_str(&sb, ",\"count\":");
+    snprintf(num, sizeof(num), "%zu", eff_entries);
+    sb_append_str(&sb, num);
+    sb_append_str(&sb, ",\"drawingCount\":");
+    snprintf(num, sizeof(num), "%zu", eff_drawings);
+    sb_append_str(&sb, num);
+    sb_append_str(&sb, ",\"items\":[");
+
+    for (size_t i = 0u; i < eff_entries; i++) {
+        const k93_export_entry_t *e = &entries[i];
+        if (i > 0u) sb_append_char(&sb, ',');
+
+        char d_iso[16];
+        char ts_iso[24];
+        k93_export_format_iso_date(e->created_at, d_iso);
+        k93_export_format_iso_timestamp(e->created_at, ts_iso);
+
+        sb_append_str(&sb, "{\"kind\":");
+        sb_append_json_str(&sb, e->is_audio_note ? "audio_note" : "highlight");
+        sb_append_str(&sb, ",\"title\":");
+        sb_append_json_str(&sb, e->book_title ? e->book_title : "");
+        sb_append_str(&sb, ",\"author\":");
+        sb_append_json_str(&sb, e->book_author ? e->book_author : "");
+        sb_append_str(&sb, ",\"format\":");
+        sb_append_json_str(&sb, e->book_format ? e->book_format : "");
+        sb_append_str(&sb, ",\"quote\":");
+        sb_append_json_str(&sb, e->quote ? e->quote : "");
+        sb_append_str(&sb, ",\"note\":");
+        sb_append_json_str(&sb, e->note ? e->note : "");
+        sb_append_str(&sb, ",\"location\":");
+        sb_append_json_str(&sb, e->location ? e->location : "");
+        sb_append_str(&sb, ",\"color\":");
+        sb_append_json_str(&sb, e->color ? e->color : "");
+        sb_append_str(&sb, ",\"url\":");
+        sb_append_json_str(&sb, e->url ? e->url : "");
+        sb_append_str(&sb, ",\"createdAt\":");
+        snprintf(num, sizeof(num), "%.3f", k93_exp_safe_double(e->created_at));
+        sb_append_str(&sb, num);
+        sb_append_str(&sb, ",\"date\":");
+        sb_append_json_str(&sb, d_iso);
+        sb_append_str(&sb, ",\"timestamp\":");
+        sb_append_json_str(&sb, ts_iso);
+        sb_append_char(&sb, '}');
+    }
+
+    sb_append_str(&sb, "],\"page_drawings\":[");
+    for (size_t i = 0u; i < eff_drawings; i++) {
+        if (i > 0u) sb_append_char(&sb, ',');
+        sb_append_drawing_object(&sb, &drawings[i]);
+    }
+    sb_append_str(&sb, "]}\n");
+
+    if (sb.oom) {
+        free(sb.data);
+        if (out_len) *out_len = 0u;
         return NULL;
     }
     if (out_len) *out_len = sb.len;

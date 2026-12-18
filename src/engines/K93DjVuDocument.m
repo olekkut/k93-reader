@@ -762,13 +762,19 @@ static NSString *K93DjVuStringFromUTF8(const char *s) {
 
     for (NSInteger i = 0; i < _pageCount && (sampledOdd < 6 || sampledEven < 6); i += step) {
         if ((i % 2) == 0 && sampledEven < 6) {
-            CGRect r = [self computeTightCropBoxForPageLocked:i];
+            BOOL mustRel = NO;
+            ddjvu_page_t *p = [self acquirePageForPreheatLocked:i cancelCheck:nil outMustRelease:&mustRel];
+            CGRect r = (p != NULL) ? [self computeTightCropBoxForPageLocked:i usingPage:p] : CGRectZero;
+            if (mustRel && p != NULL) ddjvu_page_release(p);
             if (!CGRectIsEmpty(r)) {
                 evenUnion = CGRectIsNull(evenUnion) ? r : CGRectUnion(evenUnion, r);
                 sampledEven++;
             }
         } else if ((i % 2) == 1 && sampledOdd < 6) {
-            CGRect r = [self computeTightCropBoxForPageLocked:i];
+            BOOL mustRel = NO;
+            ddjvu_page_t *p = [self acquirePageForPreheatLocked:i cancelCheck:nil outMustRelease:&mustRel];
+            CGRect r = (p != NULL) ? [self computeTightCropBoxForPageLocked:i usingPage:p] : CGRectZero;
+            if (mustRel && p != NULL) ddjvu_page_release(p);
             if (!CGRectIsEmpty(r)) {
                 oddUnion = CGRectIsNull(oddUnion) ? r : CGRectUnion(oddUnion, r);
                 sampledOdd++;
@@ -777,10 +783,20 @@ static NSString *K93DjVuStringFromUTF8(const char *s) {
     }
 
     if (CGRectIsNull(evenUnion) && _pageCount > 0) {
-        evenUnion = [self computeTightCropBoxForPageLocked:0];
+        BOOL mustRel = NO;
+        ddjvu_page_t *p = [self acquirePageForPreheatLocked:0 cancelCheck:nil outMustRelease:&mustRel];
+        evenUnion = (p != NULL) ? [self computeTightCropBoxForPageLocked:0 usingPage:p] : CGRectZero;
+        if (mustRel && p != NULL) ddjvu_page_release(p);
     }
     if (CGRectIsNull(oddUnion)) {
-        oddUnion = (_pageCount > 1) ? [self computeTightCropBoxForPageLocked:1] : evenUnion;
+        if (_pageCount > 1) {
+            BOOL mustRel = NO;
+            ddjvu_page_t *p = [self acquirePageForPreheatLocked:1 cancelCheck:nil outMustRelease:&mustRel];
+            oddUnion = (p != NULL) ? [self computeTightCropBoxForPageLocked:1 usingPage:p] : evenUnion;
+            if (mustRel && p != NULL) ddjvu_page_release(p);
+        } else {
+            oddUnion = evenUnion;
+        }
     }
 
     dispatch_sync(_cacheQueue, ^{
@@ -1580,6 +1596,13 @@ static BOOL K93DjVuNormCropsMatch(K93PDFCropMode cropMode,
                         cancelled = YES;
                         return;
                     }
+                    if (CGRectIsEmpty(cropRect) && cropMode == K93PDFCropModeAutoCropOddEven) {
+                        [strongSelf ensureOddEvenCropLocked];
+                        if (isCancelled()) {
+                            cancelled = YES;
+                            return;
+                        }
+                    }
                     BOOL mustRelease = NO;
                     ddjvu_page_t *tmpPage = [strongSelf acquirePageForPreheatLocked:targetPage
                                                                         cancelCheck:isCancelled
@@ -1713,6 +1736,9 @@ static BOOL K93DjVuNormCropsMatch(K93PDFCropMode cropMode,
         __block NSUInteger cost = 0;
         __block NSString *key = nil;
         dispatch_sync(strongSelf->_djvuQueue, ^{
+            if (cropMode == K93PDFCropModeAutoCropOddEven) {
+                [strongSelf ensureOddEvenCropLocked];
+            }
             BOOL mustRelease = NO;
             ddjvu_page_t *tmpPage = [strongSelf acquirePageForPreheatLocked:pageIndex
                                                                 cancelCheck:nil

@@ -926,19 +926,23 @@ static UIImage *K93DownsampleAudioArtwork(NSData *data, CGFloat maxPixelSize) {
 }
 
 - (void)handleAudioSessionInterruption:(NSNotification *)note {
-    if (!self.hasActiveBook) return;
-    NSDictionary *info = note.userInfo;
-    NSUInteger type = [info[AVAudioSessionInterruptionTypeKey] unsignedIntegerValue];
-    if (type == AVAudioSessionInterruptionTypeBegan) {
-        self.wasPlayingBeforeInterruption = self.isPlaying;
-        [self pauseAndSave:YES];
-    } else if (type == AVAudioSessionInterruptionTypeEnded) {
-        NSUInteger options = [info[AVAudioSessionInterruptionOptionKey] unsignedIntegerValue];
-        if (self.wasPlayingBeforeInterruption && (options & AVAudioSessionInterruptionOptionShouldResume)) {
-            [self play];
+    NSDictionary *info = [note.userInfo copy];
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) s = weakSelf;
+        if (!s || !s.hasActiveBook) return;
+        NSUInteger type = [info[AVAudioSessionInterruptionTypeKey] unsignedIntegerValue];
+        if (type == AVAudioSessionInterruptionTypeBegan) {
+            s.wasPlayingBeforeInterruption = s.isPlaying;
+            [s pauseAndSave:YES];
+        } else if (type == AVAudioSessionInterruptionTypeEnded) {
+            NSUInteger options = [info[AVAudioSessionInterruptionOptionKey] unsignedIntegerValue];
+            if (s.wasPlayingBeforeInterruption && (options & AVAudioSessionInterruptionOptionShouldResume)) {
+                [s play];
+            }
+            s.wasPlayingBeforeInterruption = NO;
         }
-        self.wasPlayingBeforeInterruption = NO;
-    }
+    });
 }
 
 - (void)handleAudioRouteChange:(NSNotification *)note {
@@ -1027,9 +1031,12 @@ static UIImage *K93DownsampleAudioArtwork(NSData *data, CGFloat maxPixelSize) {
 }
 
 - (void)registerRemoteCommands {
-    if (self.remoteCommandsRegistered) return;
     MPRemoteCommandCenter *cc = [MPRemoteCommandCenter sharedCommandCenter];
     if (!cc) return;
+    BOOL hasChapters = (self.document.chapters.count > 0);
+    cc.previousTrackCommand.enabled = hasChapters;
+    cc.nextTrackCommand.enabled = hasChapters;
+    if (self.remoteCommandsRegistered) return;
 
     __weak typeof(self) weakSelf = self;
 
@@ -1076,7 +1083,6 @@ static UIImage *K93DownsampleAudioArtwork(NSData *data, CGFloat maxPixelSize) {
         return MPRemoteCommandHandlerStatusSuccess;
     }];
 
-    BOOL hasChapters = (self.document.chapters.count > 0);
     cc.previousTrackCommand.enabled = hasChapters;
     id t6 = [cc.previousTrackCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *event) {
         (void)event;
@@ -1182,6 +1188,7 @@ static UIImage *K93DownsampleAudioArtwork(NSData *data, CGFloat maxPixelSize) {
 @property (nonatomic, strong) UIButton *drawerCloseButton;
 @property (nonatomic, strong) UITableView *chapterTableView;
 @property (nonatomic, assign) BOOL drawerVisible;
+@property (nonatomic, assign) NSInteger lastHighlightedChapterIndex;
 
 @property (nonatomic, strong) UILabel *errorLabel;
 
@@ -1210,6 +1217,7 @@ static UIImage *K93DownsampleAudioArtwork(NSData *data, CGFloat maxPixelSize) {
     if (!self) return nil;
 
     _book = [book copy];
+    _lastHighlightedChapterIndex = -2;
     self.preferredContentSize = CGSizeMake(540.0, 680.0);
     return self;
 }
@@ -1914,7 +1922,8 @@ static UIImage *K93DownsampleAudioArtwork(NSData *data, CGFloat maxPixelSize) {
         [self.chapterPillButton setTitle:@"Full Audiobook" forState:UIControlStateNormal];
     }
 
-    if (self.drawerVisible) {
+    if (self.drawerVisible && chapIdx != self.lastHighlightedChapterIndex) {
+        self.lastHighlightedChapterIndex = chapIdx;
         [self.chapterTableView reloadData];
     }
 }
@@ -1969,6 +1978,8 @@ static UIImage *K93DownsampleAudioArtwork(NSData *data, CGFloat maxPixelSize) {
         BOOL isCur = (fabsf(val - current) < 0.01f);
         [actions addObject:[K93MenuAction actionWithTitle:label
                                                  subtitle:nil
+                                               detailText:nil
+                                                 iconName:@"clock"
                                                     style:K93MenuActionStyleDefault
                                                   checked:isCur
                                                   handler:^{
@@ -1993,6 +2004,8 @@ static UIImage *K93DownsampleAudioArtwork(NSData *data, CGFloat maxPixelSize) {
 
     [actions addObject:[K93MenuAction actionWithTitle:@"Off"
                                              subtitle:nil
+                                           detailText:nil
+                                             iconName:@"close"
                                                 style:K93MenuActionStyleDefault
                                               checked:(curMode == K93AudioSleepTimerOff)
                                               handler:^{
@@ -2000,6 +2013,8 @@ static UIImage *K93DownsampleAudioArtwork(NSData *data, CGFloat maxPixelSize) {
     }]];
     [actions addObject:[K93MenuAction actionWithTitle:@"10 minutes"
                                              subtitle:nil
+                                           detailText:nil
+                                             iconName:@"clock"
                                                 style:K93MenuActionStyleDefault
                                               checked:(curMode == K93AudioSleepTimer10Min)
                                               handler:^{
@@ -2007,6 +2022,8 @@ static UIImage *K93DownsampleAudioArtwork(NSData *data, CGFloat maxPixelSize) {
     }]];
     [actions addObject:[K93MenuAction actionWithTitle:@"15 minutes"
                                              subtitle:nil
+                                           detailText:nil
+                                             iconName:@"clock"
                                                 style:K93MenuActionStyleDefault
                                               checked:(curMode == K93AudioSleepTimer15Min)
                                               handler:^{
@@ -2014,6 +2031,8 @@ static UIImage *K93DownsampleAudioArtwork(NSData *data, CGFloat maxPixelSize) {
     }]];
     [actions addObject:[K93MenuAction actionWithTitle:@"30 minutes"
                                              subtitle:nil
+                                           detailText:nil
+                                             iconName:@"clock"
                                                 style:K93MenuActionStyleDefault
                                               checked:(curMode == K93AudioSleepTimer30Min)
                                               handler:^{
@@ -2021,6 +2040,8 @@ static UIImage *K93DownsampleAudioArtwork(NSData *data, CGFloat maxPixelSize) {
     }]];
     [actions addObject:[K93MenuAction actionWithTitle:@"45 minutes"
                                              subtitle:nil
+                                           detailText:nil
+                                             iconName:@"clock"
                                                 style:K93MenuActionStyleDefault
                                               checked:(curMode == K93AudioSleepTimer45Min)
                                               handler:^{
@@ -2028,6 +2049,8 @@ static UIImage *K93DownsampleAudioArtwork(NSData *data, CGFloat maxPixelSize) {
     }]];
     [actions addObject:[K93MenuAction actionWithTitle:@"60 minutes"
                                              subtitle:nil
+                                           detailText:nil
+                                             iconName:@"clock"
                                                 style:K93MenuActionStyleDefault
                                               checked:(curMode == K93AudioSleepTimer60Min)
                                               handler:^{
@@ -2037,6 +2060,8 @@ static UIImage *K93DownsampleAudioArtwork(NSData *data, CGFloat maxPixelSize) {
         NSString *eocTitle = (self.session.document.chapters.count > 0) ? @"End of chapter" : @"End of track";
         [actions addObject:[K93MenuAction actionWithTitle:eocTitle
                                                  subtitle:nil
+                                               detailText:nil
+                                                 iconName:@"chapters"
                                                     style:K93MenuActionStyleDefault
                                                   checked:(curMode == K93AudioSleepTimerEndOfChapter)
                                                   handler:^{
@@ -2047,6 +2072,8 @@ static UIImage *K93DownsampleAudioArtwork(NSData *data, CGFloat maxPixelSize) {
                                              subtitle:(curMode == K93AudioSleepTimerCustom && self.session.customSleepMinutes > 0)
                                                  ? [NSString stringWithFormat:@"%ld minutes", (long)self.session.customSleepMinutes]
                                                  : nil
+                                           detailText:nil
+                                             iconName:@"moon"
                                                 style:K93MenuActionStyleDefault
                                               checked:(curMode == K93AudioSleepTimerCustom)
                                               handler:^{
@@ -2073,20 +2100,19 @@ static UIImage *K93DownsampleAudioArtwork(NSData *data, CGFloat maxPixelSize) {
 
     K93Theme *theme = [K93Theme currentGlobalTheme];
     __weak typeof(self) weakSelf = self;
-    [K93ThemedPromptController presentPromptFrom:self
-                                           title:@"Custom Sleep Timer"
-                                         message:@"Enter duration in minutes (1 to 240)."
-                                     placeholder:@"Minutes (1-240)"
-                                     initialText:[NSString stringWithFormat:@"%ld", (long)lastCustom]
-                                    keyboardType:UIKeyboardTypeNumberPad
-                                    confirmTitle:@"Start"
-                                           theme:theme
-                                        onSubmit:^(NSString *value) {
-        NSString *raw = [value stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        NSInteger mins = [raw integerValue];
-        if (mins < 1) mins = 1;
-        if (mins > 240) mins = 240;
-        [weakSelf.session setCustomSleepMinutes:mins];
+    [K93ThemedNumberPickerController presentNumberPickerFrom:self
+                                                       title:@"Custom Sleep Timer"
+                                                     message:@"Select duration (1 to 240 minutes). Fades over final 15s."
+                                                minimumValue:1
+                                                maximumValue:240
+                                                initialValue:lastCustom
+                                                 stepperStep:5
+                                                   unitLabel:@"minutes"
+                                                confirmTitle:@"Start"
+                                                       theme:theme
+                                                   onConfirm:^(NSInteger mins) {
+        NSInteger clamped = MAX(1, MIN(240, mins));
+        [weakSelf.session setCustomSleepMinutes:clamped];
     }];
 }
 

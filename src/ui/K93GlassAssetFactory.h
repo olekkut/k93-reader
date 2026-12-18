@@ -55,6 +55,22 @@ NS_ASSUME_NONNULL_BEGIN
 /* YES when opaque fallback is active (Reduce Transparency enabled or theme.isEInk). */
 + (BOOL)isUsingOpaqueFallbackForTheme:(K93Theme *)theme;
 
+/*
+ * Crisp 1x integer-snapped CoreGraphics vector icons (default 16x16 px).
+ * Supported names: list, grid, sort, select, density, theme, modules, storage,
+ * diagnostics, toc, search, highlights, lineguide, draw, info, dictionary, sync,
+ * clock, moon, book, notes, chapters, plus, trash, check, close, web, cert.
+ * Pass color == nil to get a UIImageRenderingModeAlwaysTemplate image.
+ */
++ (nullable UIImage *)vectorIconNamed:(NSString *)iconName color:(nullable UIColor *)color;
++ (nullable UIImage *)vectorIconNamed:(NSString *)iconName size:(CGFloat)size color:(nullable UIColor *)color;
++ (NSArray<NSString *> *)supportedVectorIconNames;
+
+/* Crisp 1x CoreGraphics circular dismiss 'x' badge for active filter chips. */
++ (UIImage *)circularCloseIconWithColor:(UIColor *)color
+                        backgroundColor:(nullable UIColor *)backgroundColor
+                                   size:(CGFloat)size;
+
 @end
 
 NS_ASSUME_NONNULL_END

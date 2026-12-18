@@ -106,7 +106,7 @@ static void percent_decode(const char *src, size_t src_len, char *dst, size_t ds
     dst[out] = '\0';
 }
 
-int k93_multipart_extract_boundary(const char *content_type,
+int k93r_multipart_extract_boundary(const char *content_type,
                                    char *out_boundary,
                                    size_t out_size) {
     if (!content_type || !out_boundary || out_size < 2) {
@@ -219,19 +219,22 @@ int k93_multipart_sanitize_filename(const char *raw_name,
         out--;
     }
 
-    /* Avoid cutting a multi-byte UTF-8 sequence in half if truncated. */
-    while (out > 0 && (((unsigned char)out_name[out - 1]) & 0xC0) == 0x80) {
-        /* Check if sequence is complete by scanning back to lead byte. */
+    /* Avoid cutting a multi-byte UTF-8 sequence in half (or leaving a dangling lead byte) if truncated. */
+    while (out > 0) {
+        unsigned char last = (unsigned char)out_name[out - 1];
+        if (last < 0x80) {
+            break;
+        }
         size_t lead = out - 1;
         while (lead > 0 && (((unsigned char)out_name[lead]) & 0xC0) == 0x80) {
             lead--;
         }
         unsigned char b0 = (unsigned char)out_name[lead];
-        size_t expected = 1;
+        size_t expected = 0;
         if ((b0 & 0xE0) == 0xC0) expected = 2;
         else if ((b0 & 0xF0) == 0xE0) expected = 3;
         else if ((b0 & 0xF8) == 0xF0) expected = 4;
-        if (out - lead == expected) {
+        if (expected >= 2 && (out - lead) == expected) {
             break;
         }
         out = lead;
@@ -281,8 +284,9 @@ static int begin_part(k93_multipart_parser_t *p) {
 
     if (p->has_dest_dir) {
         p->file_seq++;
-        int n1 = snprintf(p->tmp_path, sizeof(p->tmp_path), "%s/.k93up.%lu.%u.tmp",
-                          p->dest_dir, (unsigned long)getpid(), p->file_seq);
+        int n1 = snprintf(p->tmp_path, sizeof(p->tmp_path), "%s/.k93up.%lu.%lx.%u.tmp",
+                          p->dest_dir, (unsigned long)getpid(),
+                          (unsigned long)(uintptr_t)p, p->file_seq);
         int n2 = snprintf(p->final_path, sizeof(p->final_path), "%s/%s",
                           p->dest_dir, p->filename);
         if (n1 < 0 || (size_t)n1 >= sizeof(p->tmp_path) ||
@@ -408,7 +412,7 @@ static void parse_content_disposition(k93_multipart_parser_t *p, const char *val
             s++;
         }
 
-        char parsed[K93_MULTIPART_MAX_FILENAME];
+        char parsed[1024];
         size_t plen = 0;
         if (*s == '"') {
             s++;
@@ -436,10 +440,12 @@ static void parse_content_disposition(k93_multipart_parser_t *p, const char *val
         parsed[plen] = '\0';
 
         if (key_len == 4 && ascii_strncasecmp(key_start, "name", 4) == 0) {
-            snprintf(p->field_name, sizeof(p->field_name), "%s", parsed);
+            snprintf(p->field_name, sizeof(p->field_name), "%.*s",
+                     (int)(sizeof(p->field_name) - 1U), parsed);
         } else if (key_len == 8 && ascii_strncasecmp(key_start, "filename", 8) == 0) {
             if (!have_ext_filename && plen > 0) {
-                snprintf(p->filename, sizeof(p->filename), "%s", parsed);
+                snprintf(p->filename, sizeof(p->filename), "%.*s",
+                         (int)(sizeof(p->filename) - 1U), parsed);
                 p->is_file_part = true;
             }
         } else if (key_len == 9 && ascii_strncasecmp(key_start, "filename*", 9) == 0) {
@@ -810,7 +816,7 @@ static k93_mp_status_t process_buffer(k93_multipart_parser_t *p) {
     }
 }
 
-k93_mp_status_t k93_multipart_feed(k93_multipart_parser_t *parser,
+k93_mp_status_t k93r_multipart_feed(k93_multipart_parser_t *parser,
                                    const uint8_t *data,
                                    size_t len) {
     if (!parser) {
@@ -855,7 +861,7 @@ k93_mp_status_t k93_multipart_feed(k93_multipart_parser_t *parser,
     return K93_MP_OK;
 }
 
-k93_mp_status_t k93_multipart_finish(k93_multipart_parser_t *parser) {
+k93_mp_status_t k93r_multipart_finish(k93_multipart_parser_t *parser) {
     if (!parser) {
         return K93_MP_ERR_INVALID_ARG;
     }

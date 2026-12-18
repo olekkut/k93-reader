@@ -64,18 +64,17 @@ static UIImage *k93_spCloseIcon(void) {
 @property (nonatomic, strong) K93BookSettings *settings;
 @property (nonatomic, assign) K93SettingsPanelMode mode;
 @property (nonatomic, weak, nullable) UIViewController *hostPresenter;
-@property (nonatomic, assign) K93ThemeMode lastLightThemeMode;
 
-/* Row 1: Stepper / Fit group + Scroll pill + Night pill + Close circle */
+/* Row 1: Stepper / Fit group + Scroll pill + Line Guide pill + Close circle */
 @property (nonatomic, strong) UIView *leftGroupContainer;
 @property (nonatomic, strong) UIButton *leftPrimaryButton;
 @property (nonatomic, strong) UIView *leftGroupDivider;
 @property (nonatomic, strong) UIButton *leftSecondaryButton;
 
-@property (nonatomic, strong) UIButton *scrollToggleButton;
+@property (nonatomic, strong, readwrite) UIButton *scrollToggleButton;
 @property (nonatomic, strong) UIView *scrollUnderline;
-@property (nonatomic, strong) UIButton *nightToggleButton;
-@property (nonatomic, strong) UIView *nightUnderline;
+@property (nonatomic, strong, readwrite) UIButton *lineGuideButton;
+@property (nonatomic, strong) UIView *lineGuideUnderline;
 @property (nonatomic, strong) UIButton *closeButton;
 
 /* Row 2: Brightness slider */
@@ -86,9 +85,8 @@ static UIImage *k93_spCloseIcon(void) {
 /* Row 3: Five 94x68 visual Aa theme preview cards */
 @property (nonatomic, strong) NSMutableArray<UIButton *> *themeCardButtons;
 
-/* Row 4: Line Guide trigger + wide Customize button */
-@property (nonatomic, strong) UIButton *lineGuideButton;
-@property (nonatomic, strong) UIButton *customizeButton;
+/* Row 4: Full-width Customize button */
+@property (nonatomic, strong, readwrite) UIButton *customizeButton;
 @end
 
 @implementation K93SettingsPanel
@@ -97,6 +95,7 @@ static UIImage *k93_spCloseIcon(void) {
     K93Theme *theme = [K93Theme themeForMode:(settings ? settings.themeMode : [K93Theme savedGlobalThemeMode])];
     self = [super initWithTheme:theme];
     if (self) {
+        self.clearScrim = YES; /* 0% scrim dim so sharp book page behind card updates live! */
         _settings = settings ? [settings copy] : [K93BookSettings defaultSettingsForBookId:0];
         _settings.fontFamily = [K93FontManager normalizedFontFamily:_settings.fontFamily];
         if (_settings.scanContrast < 1.0 || _settings.scanContrast > 2.0) _settings.scanContrast = 1.0;
@@ -110,7 +109,6 @@ static UIImage *k93_spCloseIcon(void) {
         _rightEdgeGesture = [K93ReaderChrome savedRightEdgeGesture];
         _pageTurnMode = [K93PageStageController savedPageTurnMode];
         _lineGuideLevel = [K93LineGuideOverlayView savedLineGuideLevel];
-        _lastLightThemeMode = theme.isDark ? K93ThemeModeDay : theme.mode;
         _themeCardButtons = [NSMutableArray arrayWithCapacity:5];
     }
     return self;
@@ -172,7 +170,7 @@ static UIImage *k93_spCloseIcon(void) {
     if (animated) {
         [self dismissOverlayWithCompletion:nil];
     } else {
-        self.frostedBackdropImageView.image = nil;
+        [self releaseFrostedBackdrop];
         [self dismissViewControllerAnimated:NO completion:nil];
     }
 }
@@ -219,7 +217,7 @@ static UIImage *k93_spCloseIcon(void) {
     [self.leftGroupContainer addSubview:self.leftGroupDivider];
     [self.leftGroupContainer addSubview:self.leftSecondaryButton];
 
-    /* Row 1: Quick pills [ Scroll ] and [ Night ] */
+    /* Row 1: Quick pills [ Scroll ] and [ Line Guide ] (no redundant Night button!) */
     self.scrollToggleButton = [UIButton buttonWithType:UIButtonTypeCustom];
     [self.scrollToggleButton setTitle:@"Scroll" forState:UIControlStateNormal];
     self.scrollToggleButton.titleLabel.font = k93_spFontMedium(14.0);
@@ -233,18 +231,21 @@ static UIImage *k93_spCloseIcon(void) {
     self.scrollUnderline.userInteractionEnabled = NO;
     [self.scrollToggleButton addSubview:self.scrollUnderline];
 
-    self.nightToggleButton = [UIButton buttonWithType:UIButtonTypeCustom];
-    [self.nightToggleButton setTitle:@"Night" forState:UIControlStateNormal];
-    self.nightToggleButton.titleLabel.font = k93_spFontMedium(14.0);
-    self.nightToggleButton.layer.cornerRadius = 12.0;
-    self.nightToggleButton.layer.borderWidth = 1.0;
-    self.nightToggleButton.clipsToBounds = YES;
-    [self.nightToggleButton addTarget:self action:@selector(handleNightToggleTapped) forControlEvents:UIControlEventTouchUpInside];
-    [card addSubview:self.nightToggleButton];
+    self.lineGuideButton = [UIButton buttonWithType:UIButtonTypeCustom];
+    [self.lineGuideButton setTitle:@"Line Guide" forState:UIControlStateNormal];
+    self.lineGuideButton.titleLabel.font = k93_spFontMedium(13.5);
+    self.lineGuideButton.titleLabel.adjustsFontSizeToFitWidth = YES;
+    self.lineGuideButton.titleLabel.minimumScaleFactor = 0.85f;
+    self.lineGuideButton.contentEdgeInsets = UIEdgeInsetsMake(0.0, 6.0, 0.0, 6.0);
+    self.lineGuideButton.layer.cornerRadius = 12.0;
+    self.lineGuideButton.layer.borderWidth = 1.0;
+    self.lineGuideButton.clipsToBounds = YES;
+    [self.lineGuideButton addTarget:self action:@selector(handleLineGuideTapped) forControlEvents:UIControlEventTouchUpInside];
+    [card addSubview:self.lineGuideButton];
 
-    self.nightUnderline = [[UIView alloc] initWithFrame:CGRectZero];
-    self.nightUnderline.userInteractionEnabled = NO;
-    [self.nightToggleButton addSubview:self.nightUnderline];
+    self.lineGuideUnderline = [[UIView alloc] initWithFrame:CGRectZero];
+    self.lineGuideUnderline.userInteractionEnabled = NO;
+    [self.lineGuideButton addSubview:self.lineGuideUnderline];
 
     /* Row 1: Circular Close button (44x44) */
     self.closeButton = [UIButton buttonWithType:UIButtonTypeCustom];
@@ -303,14 +304,7 @@ static UIImage *k93_spCloseIcon(void) {
         [self.themeCardButtons addObject:btn];
     }
 
-    /* Row 4: Line Guide trigger + wide Customize button */
-    self.lineGuideButton = [UIButton buttonWithType:UIButtonTypeCustom];
-    self.lineGuideButton.titleLabel.font = k93_spFontMedium(13.5);
-    self.lineGuideButton.layer.cornerRadius = 12.0;
-    self.lineGuideButton.layer.borderWidth = 1.0;
-    [self.lineGuideButton addTarget:self action:@selector(handleLineGuideTapped) forControlEvents:UIControlEventTouchUpInside];
-    [card addSubview:self.lineGuideButton];
-
+    /* Row 4: Full-width Customize button */
     self.customizeButton = [UIButton buttonWithType:UIButtonTypeCustom];
     [self.customizeButton setTitle:@"Customize" forState:UIControlStateNormal];
     self.customizeButton.titleLabel.font = k93_spFontBold(14.5);
@@ -333,13 +327,13 @@ static UIImage *k93_spCloseIcon(void) {
     CGFloat pad = 16.0;
     CGFloat iw = floor(cw - pad * 2.0); /* 510 px on 542 px card */
 
-    /* Row 1 (y=16, h=44) */
+    /* Row 1 (y=16, h=44): [ A- | A+ ] + [ Scroll ] + [ Line Guide ] + [ X ] */
     CGFloat r1Y = 16.0;
     CGFloat r1H = 44.0;
     CGFloat closeW = 44.0;
     CGFloat gap = 10.0;
     CGFloat closeGap = 12.0;
-    CGFloat pillW = floor(MIN(108.0, (iw - closeW - closeGap - gap * 2.0) * 0.24));
+    CGFloat pillW = floor(MIN(116.0, (iw - closeW - closeGap - gap * 2.0) * 0.26));
     CGFloat leftW = floor(iw - closeW - closeGap - pillW * 2.0 - gap * 2.0);
 
     self.leftGroupContainer.frame = CGRectMake(pad, r1Y, leftW, r1H);
@@ -352,9 +346,9 @@ static UIImage *k93_spCloseIcon(void) {
     self.scrollToggleButton.frame = CGRectMake(scrollX, r1Y, pillW, r1H);
     self.scrollUnderline.frame = CGRectMake(16.0, r1H - 3.0, MAX(12.0, pillW - 32.0), 2.0);
 
-    CGFloat nightX = scrollX + pillW + gap;
-    self.nightToggleButton.frame = CGRectMake(nightX, r1Y, pillW, r1H);
-    self.nightUnderline.frame = CGRectMake(16.0, r1H - 3.0, MAX(12.0, pillW - 32.0), 2.0);
+    CGFloat lgX = scrollX + pillW + gap;
+    self.lineGuideButton.frame = CGRectMake(lgX, r1Y, pillW, r1H);
+    self.lineGuideUnderline.frame = CGRectMake(16.0, r1H - 3.0, MAX(12.0, pillW - 32.0), 2.0);
 
     self.closeButton.frame = CGRectMake(cw - pad - closeW, r1Y, closeW, r1H);
 
@@ -384,14 +378,10 @@ static UIImage *k93_spCloseIcon(void) {
         }
     }
 
-    /* Row 4 (y=204, h=44): Line Guide trigger (210px) + wide Customize button (290px) */
+    /* Row 4 (y=204, h=44): Full-width Customize button */
     CGFloat r4Y = 204.0;
     CGFloat r4H = 44.0;
-    CGFloat lgW = floor(MIN(210.0, iw * 0.42));
-    CGFloat custX = pad + lgW + gap;
-    CGFloat custW = floor(iw - lgW - gap);
-    self.lineGuideButton.frame = CGRectMake(pad, r4Y, lgW, r4H);
-    self.customizeButton.frame = CGRectMake(custX, r4Y, custW, r4H);
+    self.customizeButton.frame = CGRectMake(pad, r4Y, iw, r4H);
 }
 
 #pragma mark - Theme & State Styling
@@ -424,10 +414,6 @@ static UIImage *k93_spCloseIcon(void) {
         b.layer.borderColor = sel ? theme.accentOnGlassColor.CGColor : borderCol.CGColor;
     }
 
-    self.lineGuideButton.backgroundColor = controlBg;
-    self.lineGuideButton.layer.borderColor = borderCol.CGColor;
-    [self.lineGuideButton setTitleColor:theme.primaryOnGlassColor forState:UIControlStateNormal];
-
     self.customizeButton.backgroundColor = theme.accentOnGlassColor;
     self.customizeButton.layer.borderColor = theme.accentOnGlassColor.CGColor;
     [self.customizeButton setTitleColor:theme.onAccentButtonColor forState:UIControlStateNormal];
@@ -446,12 +432,12 @@ static UIImage *k93_spCloseIcon(void) {
     self.scrollUnderline.backgroundColor = theme.accentOnGlassColor;
     self.scrollUnderline.hidden = !scrollActive;
 
-    BOOL nightActive = theme.isDark;
-    self.nightToggleButton.backgroundColor = nightActive ? theme.activePillFillColor : [UIColor clearColor];
-    self.nightToggleButton.layer.borderColor = nightActive ? theme.accentOnGlassColor.CGColor : theme.outerBorderColor.CGColor;
-    [self.nightToggleButton setTitleColor:theme.primaryOnGlassColor forState:UIControlStateNormal];
-    self.nightUnderline.backgroundColor = theme.accentOnGlassColor;
-    self.nightUnderline.hidden = !nightActive;
+    BOOL lgActive = (self.lineGuideLevel != K93LineGuideLevelOff);
+    self.lineGuideButton.backgroundColor = lgActive ? theme.activePillFillColor : [UIColor clearColor];
+    self.lineGuideButton.layer.borderColor = lgActive ? theme.accentOnGlassColor.CGColor : theme.outerBorderColor.CGColor;
+    [self.lineGuideButton setTitleColor:theme.primaryOnGlassColor forState:UIControlStateNormal];
+    self.lineGuideUnderline.backgroundColor = theme.accentOnGlassColor;
+    self.lineGuideUnderline.hidden = !lgActive;
 
     if (self.mode != K93SettingsPanelModeText) {
         BOOL fitW = (self.settings.pdfCropMode == K93PDFCropModeFitWidth);
@@ -465,9 +451,14 @@ static UIImage *k93_spCloseIcon(void) {
 }
 
 - (void)updateLineGuideButtonTitle {
-    NSString *shortName = [K93LineGuideOverlayView shortDisplayNameForLevel:self.lineGuideLevel];
-    [self.lineGuideButton setTitle:[NSString stringWithFormat:@"Line Guide: %@", shortName]
-                          forState:UIControlStateNormal];
+    if (self.lineGuideLevel == K93LineGuideLevelOff) {
+        [self.lineGuideButton setTitle:@"Line Guide" forState:UIControlStateNormal];
+    } else {
+        NSString *shortName = [K93LineGuideOverlayView shortDisplayNameForLevel:self.lineGuideLevel];
+        [self.lineGuideButton setTitle:[NSString stringWithFormat:@"Guide: %@", shortName]
+                              forState:UIControlStateNormal];
+    }
+    [self updateQuickToggleStates];
 }
 
 - (void)emitSettingsChanged {
@@ -520,24 +511,8 @@ static UIImage *k93_spCloseIcon(void) {
     }
 }
 
-- (void)handleNightToggleTapped {
-    K93Theme *cur = [K93Theme themeForMode:self.settings.themeMode];
-    K93ThemeMode nextMode;
-    if (cur.isDark) {
-        nextMode = self.lastLightThemeMode;
-    } else {
-        self.lastLightThemeMode = cur.mode;
-        nextMode = K93ThemeModeNight;
-    }
-    [self switchToThemeMode:nextMode];
-}
-
 - (void)handleThemeCardTapped:(UIButton *)sender {
     K93ThemeMode mode = (K93ThemeMode)sender.tag;
-    K93Theme *t = [K93Theme themeForMode:mode];
-    if (!t.isDark) {
-        self.lastLightThemeMode = mode;
-    }
     [self switchToThemeMode:mode];
 }
 
@@ -577,7 +552,6 @@ static UIImage *k93_spCloseIcon(void) {
     K93BookSettings *settingsCopy = [self.settings copy];
     K93SettingsPanelMode panelMode = self.mode;
     K93PageTurnMode turnMode = self.pageTurnMode;
-    K93LineGuideLevel lgLevel = self.lineGuideLevel;
     BOOL showProg = self.showProgressBar;
     BOOL remPerBook = self.rememberPerBook;
     K93TapProfile tapProf = self.tapProfile;
@@ -593,7 +567,10 @@ static UIImage *k93_spCloseIcon(void) {
     void (^turnCb)(K93PageTurnMode) = [self.onPageTurnModeChanged copy];
     void (^lgCb)(K93LineGuideLevel) = [self.onLineGuideLevelChanged copy];
 
+    __weak UIViewController *weakPresenter = presenter;
     [self dismissOverlayWithCompletion:^{
+        UIViewController *strongPresenter = weakPresenter;
+        if (!strongPresenter) return;
         K93CustomizeSheetViewController *sheet =
             [[K93CustomizeSheetViewController alloc] initWithSettings:settingsCopy mode:panelMode];
         sheet.pageTurnMode = turnMode;
@@ -610,9 +587,11 @@ static UIImage *k93_spCloseIcon(void) {
         sheet.onRightEdgeGestureChanged = edgeCb;
         sheet.onPageTurnModeChanged = turnCb;
         sheet.onBackToThemesAndSettings = ^(K93BookSettings *latestSettings) {
+            UIViewController *p2 = weakPresenter;
+            if (!p2) return;
             K93SettingsPanel *reopen = [[K93SettingsPanel alloc] initWithSettings:latestSettings mode:panelMode];
             reopen.pageTurnMode = [K93PageStageController savedPageTurnMode];
-            reopen.lineGuideLevel = lgLevel;
+            reopen.lineGuideLevel = [K93LineGuideOverlayView savedLineGuideLevel];
             reopen.showProgressBar = showProg;
             reopen.rememberPerBook = latestSettings.rememberPerBook;
             reopen.tapProfile = [K93ReaderChrome savedTapProfile];
@@ -626,10 +605,11 @@ static UIImage *k93_spCloseIcon(void) {
             reopen.onRightEdgeGestureChanged = edgeCb;
             reopen.onPageTurnModeChanged = turnCb;
             reopen.onLineGuideLevelChanged = lgCb;
-            [reopen presentAsFloatingCardFromViewController:presenter anchorRect:CGRectZero];
+            [reopen presentAsFloatingCardFromViewController:p2 anchorRect:CGRectZero];
         };
-        sheet.backdropSourceView = presenter.view;
-        [sheet presentFromViewController:presenter completion:nil];
+        sheet.clearScrim = YES;
+        sheet.backdropSourceView = strongPresenter.view;
+        [sheet presentFromViewController:strongPresenter completion:nil];
     }];
 }
 

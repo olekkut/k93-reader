@@ -26,6 +26,313 @@ NSString *const K93DefaultDatabasePath = @"/var/mobile/Documents/K93Reader/libra
 
 @end
 
+@implementation K93PageDrawing
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _tool = K93InkToolPen;
+        _colorARGB = 0xFF1B1B1DU;
+        _widthNorm = 0.0042;
+        _pointsBlob = [NSData data];
+    }
+    return self;
+}
+
+- (id)copyWithZone:(NSZone *)zone {
+    K93PageDrawing *c = [[K93PageDrawing allocWithZone:zone] init];
+    c.drawingId = self.drawingId;
+    c.bookId = self.bookId;
+    c.pageIndex = self.pageIndex;
+    c.tool = self.tool;
+    c.colorARGB = self.colorARGB;
+    c.widthNorm = self.widthNorm;
+    c.bboxMinX = self.bboxMinX;
+    c.bboxMinY = self.bboxMinY;
+    c.bboxMaxX = self.bboxMaxX;
+    c.bboxMaxY = self.bboxMaxY;
+    c.pointsBlob = self.pointsBlob;
+    c.createdAt = self.createdAt;
+    c.updatedAt = self.updatedAt;
+    return c;
+}
+
+- (NSDictionary *)toJSONDictionary {
+    NSMutableArray *pointsArr = [NSMutableArray array];
+    if (self.pointsBlob.length >= K93_INK_BLOB_HEADER_SIZE) {
+        size_t ptCount = 0;
+        if (k93_ink_blob_point_count((const uint8_t *)self.pointsBlob.bytes,
+                                     (size_t)self.pointsBlob.length,
+                                     &ptCount) == 0 && ptCount > 0) {
+            K93InkPoint *pts = (K93InkPoint *)malloc(ptCount * sizeof(K93InkPoint));
+            if (pts != NULL) {
+                size_t dec = k93_ink_decode_blob((const uint8_t *)self.pointsBlob.bytes,
+                                                 (size_t)self.pointsBlob.length,
+                                                 pts,
+                                                 ptCount);
+                for (size_t i = 0; i < dec; i++) {
+                    [pointsArr addObject:@[ @(pts[i].x), @(pts[i].y) ]];
+                }
+                free(pts);
+            }
+        }
+    }
+
+    char hexBuf[10];
+    k93_ink_argb_to_hex(self.colorARGB, hexBuf);
+    NSString *colorHex = [NSString stringWithUTF8String:hexBuf] ?: @"#1B1B1D";
+    NSString *blobB64 = (self.pointsBlob.length > 0)
+        ? [self.pointsBlob base64EncodedStringWithOptions:0]
+        : @"";
+
+    CGFloat safeW = isfinite(self.widthNorm) ? self.widthNorm : 0.004;
+    CGFloat safeMinX = isfinite(self.bboxMinX) ? self.bboxMinX : 0.0;
+    CGFloat safeMinY = isfinite(self.bboxMinY) ? self.bboxMinY : 0.0;
+    CGFloat safeMaxX = isfinite(self.bboxMaxX) ? self.bboxMaxX : 0.0;
+    CGFloat safeMaxY = isfinite(self.bboxMaxY) ? self.bboxMaxY : 0.0;
+    double safeCreated = isfinite(self.createdAt) ? self.createdAt : 0.0;
+    double safeUpdated = isfinite(self.updatedAt) ? self.updatedAt : 0.0;
+
+    return @{
+        @"id": @(self.drawingId),
+        @"book_id": @(self.bookId),
+        @"page_index": @(self.pageIndex),
+        @"tool": @((NSInteger)self.tool),
+        @"color_argb": @((unsigned long long)self.colorARGB),
+        @"color_hex": colorHex,
+        @"width_norm": @(safeW),
+        @"bbox": @{
+            @"min_x": @(safeMinX),
+            @"min_y": @(safeMinY),
+            @"max_x": @(safeMaxX),
+            @"max_y": @(safeMaxY)
+        },
+        @"points": pointsArr,
+        @"points_blob_b64": blobB64,
+        @"created_at": @(safeCreated),
+        @"updated_at": @(safeUpdated)
+    };
+}
+
++ (instancetype)drawingFromJSONDictionary:(NSDictionary *)dict
+                            defaultBookId:(int64_t)defaultBookId
+                         defaultPageIndex:(NSInteger)defaultPageIndex {
+    if (![dict isKindOfClass:[NSDictionary class]]) {
+        return nil;
+    }
+
+    K93PageDrawing *d = [[K93PageDrawing alloc] init];
+
+    id idObj = dict[@"id"] ?: dict[@"drawingId"];
+    if ([idObj respondsToSelector:@selector(longLongValue)]) {
+        d.drawingId = [idObj longLongValue];
+    }
+
+    id bookObj = dict[@"book_id"] ?: dict[@"bookId"];
+    d.bookId = ([bookObj respondsToSelector:@selector(longLongValue)] && [bookObj longLongValue] > 0)
+        ? [bookObj longLongValue] : defaultBookId;
+
+    id pageObj = dict[@"page_index"] ?: dict[@"pageIndex"];
+    d.pageIndex = [pageObj respondsToSelector:@selector(integerValue)]
+        ? [pageObj integerValue] : defaultPageIndex;
+    if (d.pageIndex < 0) {
+        return nil;
+    }
+
+    id toolObj = dict[@"tool"];
+    if ([toolObj isKindOfClass:[NSString class]]) {
+        NSString *ts = [(NSString *)toolObj lowercaseString];
+        d.tool = ([ts isEqualToString:@"highlighter"] || [ts isEqualToString:@"1"])
+            ? K93InkToolHighlighter : K93InkToolPen;
+    } else if ([toolObj respondsToSelector:@selector(integerValue)]) {
+        NSInteger tv = [toolObj integerValue];
+        d.tool = (tv == K93InkToolHighlighter) ? K93InkToolHighlighter : K93InkToolPen;
+    }
+
+    uint32_t colorVal = 0xFF1B1B1DU;
+    id argbObj = dict[@"color_argb"] ?: dict[@"colorARGB"];
+    id hexObj = dict[@"color_hex"] ?: dict[@"colorHex"] ?: dict[@"color"];
+    if ([argbObj respondsToSelector:@selector(unsignedLongLongValue)]) {
+        colorVal = (uint32_t)([argbObj unsignedLongLongValue] & 0xFFFFFFFFULL);
+    } else if ([hexObj isKindOfClass:[NSString class]]) {
+        uint32_t parsed = 0;
+        if (k93_ink_hex_to_argb([(NSString *)hexObj UTF8String], &parsed)) {
+            colorVal = parsed;
+        }
+    }
+    d.colorARGB = colorVal;
+
+    id widthObj = dict[@"width_norm"] ?: dict[@"widthNorm"];
+    CGFloat w = [widthObj respondsToSelector:@selector(doubleValue)] ? (CGFloat)[widthObj doubleValue] : 0.0042;
+    if (isnan(w) || isinf(w) || w <= 0.0) w = 0.0042;
+    if (w < 0.0005) w = 0.0005;
+    if (w > 0.15) w = 0.15;
+    d.widthNorm = w;
+
+    NSData *blob = nil;
+    id b64Obj = dict[@"points_blob_b64"] ?: dict[@"pointsBlob"];
+    if ([b64Obj isKindOfClass:[NSString class]] && [(NSString *)b64Obj length] > 0) {
+        NSData *cand = [[NSData alloc] initWithBase64EncodedString:(NSString *)b64Obj
+                                                           options:NSDataBase64DecodingIgnoreUnknownCharacters];
+        size_t cnt = 0;
+        if (cand.length >= K93_INK_BLOB_HEADER_SIZE &&
+            k93_ink_blob_point_count((const uint8_t *)cand.bytes, (size_t)cand.length, &cnt) == 0) {
+            blob = cand;
+        }
+    }
+
+    if (blob == nil) {
+        id hexBlobObj = dict[@"points_blob_hex"];
+        if ([hexBlobObj isKindOfClass:[NSString class]] && [(NSString *)hexBlobObj length] >= K93_INK_BLOB_HEADER_SIZE * 2) {
+            const char *hs = [(NSString *)hexBlobObj UTF8String];
+            size_t cap = strlen(hs) / 2U;
+            if (cap <= K93_INK_BLOB_HEADER_SIZE + K93_INK_MAX_POINTS * 4U) {
+                uint8_t *tmp = (uint8_t *)malloc(cap);
+                if (tmp != NULL) {
+                    size_t blen = k93_ink_hex_to_blob(hs, tmp, cap);
+                    size_t cnt = 0;
+                    if (blen > 0 && k93_ink_blob_point_count(tmp, blen, &cnt) == 0) {
+                        blob = [NSData dataWithBytes:tmp length:blen];
+                    }
+                    free(tmp);
+                }
+            }
+        }
+    }
+
+    if (blob == nil) {
+        id ptsObj = dict[@"points"];
+        if ([ptsObj isKindOfClass:[NSArray class]]) {
+            NSArray *arr = (NSArray *)ptsObj;
+            NSUInteger count = MIN(arr.count, (NSUInteger)K93_INK_MAX_POINTS);
+            if (count > 0) {
+                K93InkPoint *pts = (K93InkPoint *)malloc((size_t)count * sizeof(K93InkPoint));
+                if (pts != NULL) {
+                    size_t validCount = 0;
+                    for (NSUInteger i = 0; i < count; i++) {
+                        id item = arr[i];
+                        if ([item isKindOfClass:[NSArray class]] && [(NSArray *)item count] >= 2) {
+                            NSArray *pair = (NSArray *)item;
+                            if ([pair[0] respondsToSelector:@selector(floatValue)] &&
+                                [pair[1] respondsToSelector:@selector(floatValue)]) {
+                                pts[validCount].x = [pair[0] floatValue];
+                                pts[validCount].y = [pair[1] floatValue];
+                                validCount++;
+                            }
+                        } else if ([item isKindOfClass:[NSDictionary class]]) {
+                            NSDictionary *pd = (NSDictionary *)item;
+                            if ([pd[@"x"] respondsToSelector:@selector(floatValue)] &&
+                                [pd[@"y"] respondsToSelector:@selector(floatValue)]) {
+                                pts[validCount].x = [pd[@"x"] floatValue];
+                                pts[validCount].y = [pd[@"y"] floatValue];
+                                validCount++;
+                            }
+                        }
+                    }
+                    if (validCount > 0) {
+                        size_t bsz = k93_ink_blob_size_for_points(validCount);
+                        uint8_t *buf = (bsz > 0) ? (uint8_t *)malloc(bsz) : NULL;
+                        if (buf != NULL) {
+                            size_t written = k93_ink_encode_blob(pts, validCount, buf, bsz);
+                            if (written == bsz) {
+                                blob = [NSData dataWithBytes:buf length:written];
+                                K93InkBBox bb;
+                                if (k93_ink_compute_bbox(pts, validCount, &bb)) {
+                                    d.bboxMinX = bb.min_x;
+                                    d.bboxMinY = bb.min_y;
+                                    d.bboxMaxX = bb.max_x;
+                                    d.bboxMaxY = bb.max_y;
+                                }
+                            }
+                            free(buf);
+                        }
+                    }
+                    free(pts);
+                }
+            }
+        }
+    }
+
+    if (blob == nil || blob.length < K93_INK_BLOB_HEADER_SIZE) {
+        return nil;
+    }
+    d.pointsBlob = blob;
+
+    /* Always guarantee accurate AABB from decoded BLOB if bbox not set yet */
+    size_t ptCount = 0;
+    if (k93_ink_blob_point_count((const uint8_t *)blob.bytes, (size_t)blob.length, &ptCount) == 0 && ptCount > 0) {
+        K93InkPoint *pts = (K93InkPoint *)malloc(ptCount * sizeof(K93InkPoint));
+        if (pts != NULL) {
+            size_t dec = k93_ink_decode_blob((const uint8_t *)blob.bytes, (size_t)blob.length, pts, ptCount);
+            K93InkBBox bb;
+            if (dec > 0 && k93_ink_compute_bbox(pts, dec, &bb)) {
+                d.bboxMinX = bb.min_x;
+                d.bboxMinY = bb.min_y;
+                d.bboxMaxX = bb.max_x;
+                d.bboxMaxY = bb.max_y;
+            }
+            free(pts);
+        }
+    }
+
+    id caObj = dict[@"created_at"] ?: dict[@"createdAt"];
+    id uaObj = dict[@"updated_at"] ?: dict[@"updatedAt"];
+    d.createdAt = [caObj respondsToSelector:@selector(doubleValue)] ? [caObj doubleValue] : 0.0;
+    d.updatedAt = [uaObj respondsToSelector:@selector(doubleValue)] ? [uaObj doubleValue] : d.createdAt;
+    return d;
+}
+
+- (BOOL)fillCStrokeData:(K93InkStrokeData *)outStroke {
+    if (outStroke == NULL || self.pointsBlob.length < K93_INK_BLOB_HEADER_SIZE) {
+        return NO;
+    }
+    memset(outStroke, 0, sizeof(*outStroke));
+    size_t len = (size_t)self.pointsBlob.length;
+    uint8_t *copy = (uint8_t *)malloc(len);
+    if (copy == NULL) {
+        return NO;
+    }
+    memcpy(copy, self.pointsBlob.bytes, len);
+    outStroke->id = self.drawingId;
+    outStroke->book_id = self.bookId;
+    outStroke->page_index = (int32_t)self.pageIndex;
+    outStroke->tool = (int32_t)self.tool;
+    outStroke->color_argb = self.colorARGB;
+    outStroke->width_norm = (float)self.widthNorm;
+    outStroke->bbox.min_x = (float)self.bboxMinX;
+    outStroke->bbox.min_y = (float)self.bboxMinY;
+    outStroke->bbox.max_x = (float)self.bboxMaxX;
+    outStroke->bbox.max_y = (float)self.bboxMaxY;
+    outStroke->blob = copy;
+    outStroke->blob_len = len;
+    outStroke->created_at = self.createdAt;
+    outStroke->updated_at = self.updatedAt;
+    return YES;
+}
+
++ (instancetype)drawingFromCStrokeData:(const K93InkStrokeData *)stroke {
+    if (stroke == NULL || stroke->blob == NULL || stroke->blob_len < K93_INK_BLOB_HEADER_SIZE) {
+        return nil;
+    }
+    K93PageDrawing *d = [[K93PageDrawing alloc] init];
+    d.drawingId = stroke->id;
+    d.bookId = stroke->book_id;
+    d.pageIndex = (NSInteger)stroke->page_index;
+    d.tool = (stroke->tool == K93InkToolHighlighter) ? K93InkToolHighlighter : K93InkToolPen;
+    d.colorARGB = stroke->color_argb;
+    d.widthNorm = (CGFloat)stroke->width_norm;
+    d.bboxMinX = (CGFloat)stroke->bbox.min_x;
+    d.bboxMinY = (CGFloat)stroke->bbox.min_y;
+    d.bboxMaxX = (CGFloat)stroke->bbox.max_x;
+    d.bboxMaxY = (CGFloat)stroke->bbox.max_y;
+    d.pointsBlob = [NSData dataWithBytes:stroke->blob length:stroke->blob_len];
+    d.createdAt = stroke->created_at;
+    d.updatedAt = stroke->updated_at;
+    return d;
+}
+
+@end
+
 static NSString *K93ColString(sqlite3_stmt *stmt, int col) {
     const unsigned char *txt = sqlite3_column_text(stmt, col);
     if (txt == NULL) {
@@ -300,6 +607,25 @@ static size_t K93FoldNSStringIntoBuffer(NSString *raw, char **outHeapBuf, char s
         sqlite3_stmt *stmt = NULL;
         if (sqlite3_prepare_v2(self->_db, sql, -1, &stmt, NULL) != SQLITE_OK) return;
         sqlite3_bind_int64(stmt, 1, bookId);
+        if (sqlite3_step(stmt) == SQLITE_ROW) {
+            result = K93BookFromStmt(stmt);
+        }
+        sqlite3_finalize(stmt);
+    });
+    return result;
+}
+
+- (K93Book *)bookForPartialMD5:(NSString *)partialMD5 {
+    NSString *trimmed = [partialMD5 stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (trimmed.length == 0) return nil;
+    __block K93Book *result = nil;
+    dispatch_sync(_queue, ^{
+        if (self->_db == NULL) return;
+        char sql[512];
+        snprintf(sql, sizeof(sql), "%s WHERE LOWER(partial_md5) = LOWER(?) LIMIT 1;", kBookSelectCols);
+        sqlite3_stmt *stmt = NULL;
+        if (sqlite3_prepare_v2(self->_db, sql, -1, &stmt, NULL) != SQLITE_OK) return;
+        K93BindString(stmt, 1, trimmed);
         if (sqlite3_step(stmt) == SQLITE_ROW) {
             result = K93BookFromStmt(stmt);
         }
@@ -2578,20 +2904,31 @@ static K93CustomFontRecord *K93CustomFontFromStmt(sqlite3_stmt *stmt) {
     __block BOOL ok = NO;
     dispatch_sync(_queue, ^{
         if (self->_db == NULL) return;
-        (void)sqlite3_exec(self->_db, "BEGIN IMMEDIATE;", NULL, NULL, NULL);
-        (void)sqlite3_exec(self->_db, "DELETE FROM library_fts;", NULL, NULL, NULL);
+        if (sqlite3_exec(self->_db, "BEGIN IMMEDIATE;", NULL, NULL, NULL) != SQLITE_OK) return;
+        BOOL stepOK = (sqlite3_exec(self->_db, "DELETE FROM library_fts;", NULL, NULL, NULL) == SQLITE_OK);
         NSMutableArray<NSNumber *> *ids = [NSMutableArray array];
         sqlite3_stmt *sel = NULL;
-        if (sqlite3_prepare_v2(self->_db, "SELECT id FROM books;", -1, &sel, NULL) == SQLITE_OK) {
+        if (stepOK && sqlite3_prepare_v2(self->_db, "SELECT id FROM books;", -1, &sel, NULL) == SQLITE_OK) {
             while (sqlite3_step(sel) == SQLITE_ROW) {
                 [ids addObject:@(sqlite3_column_int64(sel, 0))];
             }
             sqlite3_finalize(sel);
+        } else {
+            stepOK = NO;
         }
-        for (NSNumber *num in ids) {
-            [self reindexLibraryFTSLockedForBookId:num.longLongValue];
+        if (stepOK) {
+            for (NSNumber *num in ids) {
+                if (![self reindexLibraryFTSLockedForBookId:num.longLongValue]) {
+                    stepOK = NO;
+                    break;
+                }
+            }
         }
-        ok = (sqlite3_exec(self->_db, "COMMIT;", NULL, NULL, NULL) == SQLITE_OK);
+        if (stepOK && sqlite3_exec(self->_db, "COMMIT;", NULL, NULL, NULL) == SQLITE_OK) {
+            ok = YES;
+        } else {
+            (void)sqlite3_exec(self->_db, "ROLLBACK;", NULL, NULL, NULL);
+        }
     });
     return ok;
 }
@@ -2714,15 +3051,24 @@ static K93CustomFontRecord *K93CustomFontFromStmt(sqlite3_stmt *stmt) {
     __block BOOL ok = NO;
     dispatch_sync(_queue, ^{
         if (self->_db == NULL) return;
-        (void)sqlite3_exec(self->_db, "BEGIN IMMEDIATE;", NULL, NULL, NULL);
-        (void)sqlite3_exec(self->_db, "DELETE FROM active_book_fts;", NULL, NULL, NULL);
-        for (NSUInteger i = 0; i < chapterTexts.count; i++) {
-            NSString *body = chapterTexts[i];
-            if (body.length > 0) {
-                [self indexActiveBookChapterLocked:(NSInteger)i plainText:body];
+        if (sqlite3_exec(self->_db, "BEGIN IMMEDIATE;", NULL, NULL, NULL) != SQLITE_OK) return;
+        BOOL stepOK = (sqlite3_exec(self->_db, "DELETE FROM active_book_fts;", NULL, NULL, NULL) == SQLITE_OK);
+        if (stepOK) {
+            for (NSUInteger i = 0; i < chapterTexts.count; i++) {
+                NSString *body = chapterTexts[i];
+                if (body.length > 0) {
+                    if (![self indexActiveBookChapterLocked:(NSInteger)i plainText:body]) {
+                        stepOK = NO;
+                        break;
+                    }
+                }
             }
         }
-        ok = (sqlite3_exec(self->_db, "COMMIT;", NULL, NULL, NULL) == SQLITE_OK);
+        if (stepOK && sqlite3_exec(self->_db, "COMMIT;", NULL, NULL, NULL) == SQLITE_OK) {
+            ok = YES;
+        } else {
+            (void)sqlite3_exec(self->_db, "ROLLBACK;", NULL, NULL, NULL);
+        }
     });
     return ok;
 }
@@ -3295,6 +3641,370 @@ static BOOL K93IsValidOPDSURL(NSString *url) {
         ok = (k93_db_delete_reading_stats_for_iso_date(self->_db, isoDate.UTF8String, NULL, NULL, 0) == SQLITE_OK);
     });
     return ok;
+}
+
+#pragma mark - Vector Ink Page Drawings (Schema v7 / v1.0.0)
+
+static K93PageDrawing *K93PageDrawingFromStmt(sqlite3_stmt *stmt) {
+    K93PageDrawing *d = [[K93PageDrawing alloc] init];
+    d.drawingId = sqlite3_column_int64(stmt, 0);
+    d.bookId = sqlite3_column_int64(stmt, 1);
+    d.pageIndex = (NSInteger)sqlite3_column_int(stmt, 2);
+    NSInteger rawTool = (NSInteger)sqlite3_column_int(stmt, 3);
+    d.tool = (rawTool == K93InkToolHighlighter) ? K93InkToolHighlighter : K93InkToolPen;
+    d.colorARGB = (uint32_t)(uint64_t)sqlite3_column_int64(stmt, 4);
+    d.widthNorm = (CGFloat)sqlite3_column_double(stmt, 5);
+    d.bboxMinX = (CGFloat)sqlite3_column_double(stmt, 6);
+    d.bboxMinY = (CGFloat)sqlite3_column_double(stmt, 7);
+    d.bboxMaxX = (CGFloat)sqlite3_column_double(stmt, 8);
+    d.bboxMaxY = (CGFloat)sqlite3_column_double(stmt, 9);
+    const void *bptr = sqlite3_column_blob(stmt, 10);
+    int blen = sqlite3_column_bytes(stmt, 10);
+    d.pointsBlob = (bptr != NULL && blen > 0)
+        ? [NSData dataWithBytes:bptr length:(NSUInteger)blen]
+        : [NSData data];
+    d.createdAt = sqlite3_column_double(stmt, 11);
+    d.updatedAt = sqlite3_column_double(stmt, 12);
+    return d;
+}
+
+static const char *const kPageDrawingSelectCols =
+    "SELECT id, book_id, page_index, tool, color_argb, width_norm, "
+    "bbox_min_x, bbox_min_y, bbox_max_x, bbox_max_y, points_blob, created_at, updated_at "
+    "FROM page_drawings";
+
+- (NSArray<K93PageDrawing *> *)drawingsForBookId:(int64_t)bookId pageIndex:(NSInteger)pageIndex {
+    if (bookId <= 0 || pageIndex < 0) return @[];
+    __block NSMutableArray<K93PageDrawing *> *list = [NSMutableArray array];
+    dispatch_sync(_queue, ^{
+        if (self->_db == NULL) return;
+        char sql[384];
+        snprintf(sql, sizeof(sql), "%s WHERE book_id = ? AND page_index = ? ORDER BY id ASC;", kPageDrawingSelectCols);
+        sqlite3_stmt *stmt = NULL;
+        if (sqlite3_prepare_v2(self->_db, sql, -1, &stmt, NULL) != SQLITE_OK) return;
+        sqlite3_bind_int64(stmt, 1, bookId);
+        sqlite3_bind_int(stmt, 2, (int)pageIndex);
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            [list addObject:K93PageDrawingFromStmt(stmt)];
+        }
+        sqlite3_finalize(stmt);
+    });
+    return list;
+}
+
+- (NSArray<K93PageDrawing *> *)allDrawingsForBookId:(int64_t)bookId {
+    if (bookId <= 0) return @[];
+    __block NSMutableArray<K93PageDrawing *> *list = [NSMutableArray array];
+    dispatch_sync(_queue, ^{
+        if (self->_db == NULL) return;
+        char sql[384];
+        snprintf(sql, sizeof(sql), "%s WHERE book_id = ? ORDER BY page_index ASC, id ASC;", kPageDrawingSelectCols);
+        sqlite3_stmt *stmt = NULL;
+        if (sqlite3_prepare_v2(self->_db, sql, -1, &stmt, NULL) != SQLITE_OK) return;
+        sqlite3_bind_int64(stmt, 1, bookId);
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            [list addObject:K93PageDrawingFromStmt(stmt)];
+        }
+        sqlite3_finalize(stmt);
+    });
+    return list;
+}
+
+- (NSArray<K93PageDrawing *> *)allDrawings {
+    __block NSMutableArray<K93PageDrawing *> *list = [NSMutableArray array];
+    dispatch_sync(_queue, ^{
+        if (self->_db == NULL) return;
+        char sql[384];
+        snprintf(sql, sizeof(sql), "%s ORDER BY book_id ASC, page_index ASC, id ASC;", kPageDrawingSelectCols);
+        sqlite3_stmt *stmt = NULL;
+        if (sqlite3_prepare_v2(self->_db, sql, -1, &stmt, NULL) != SQLITE_OK) return;
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            [list addObject:K93PageDrawingFromStmt(stmt)];
+        }
+        sqlite3_finalize(stmt);
+    });
+    return list;
+}
+
+- (K93PageDrawing *)drawingForId:(int64_t)drawingId {
+    if (drawingId <= 0) return nil;
+    __block K93PageDrawing *result = nil;
+    dispatch_sync(_queue, ^{
+        if (self->_db == NULL) return;
+        char sql[384];
+        snprintf(sql, sizeof(sql), "%s WHERE id = ? LIMIT 1;", kPageDrawingSelectCols);
+        sqlite3_stmt *stmt = NULL;
+        if (sqlite3_prepare_v2(self->_db, sql, -1, &stmt, NULL) != SQLITE_OK) return;
+        sqlite3_bind_int64(stmt, 1, drawingId);
+        if (sqlite3_step(stmt) == SQLITE_ROW) {
+            result = K93PageDrawingFromStmt(stmt);
+        }
+        sqlite3_finalize(stmt);
+    });
+    return result;
+}
+
+- (K93PageDrawing *)insertDrawing:(K93PageDrawing *)drawing {
+    if (drawing == nil || drawing.bookId <= 0 || drawing.pageIndex < 0) return nil;
+    NSData *blob = drawing.pointsBlob;
+    size_t ptCount = 0;
+    if (blob.length < K93_INK_BLOB_HEADER_SIZE ||
+        k93_ink_blob_point_count((const uint8_t *)blob.bytes, (size_t)blob.length, &ptCount) != 0 ||
+        ptCount == 0) {
+        return nil;
+    }
+
+    K93PageDrawing *saved = [drawing copy];
+    if (saved.widthNorm <= 0.0 || isnan(saved.widthNorm) || isinf(saved.widthNorm)) {
+        saved.widthNorm = 0.0042;
+    }
+
+    BOOL bboxEmpty = (saved.bboxMinX == 0.0 && saved.bboxMinY == 0.0 &&
+                      saved.bboxMaxX == 0.0 && saved.bboxMaxY == 0.0) ||
+                     (saved.bboxMaxX < saved.bboxMinX) ||
+                     (saved.bboxMaxY < saved.bboxMinY);
+    if (bboxEmpty) {
+        K93InkPoint *pts = (K93InkPoint *)malloc(ptCount * sizeof(K93InkPoint));
+        if (pts != NULL) {
+            size_t dec = k93_ink_decode_blob((const uint8_t *)blob.bytes, (size_t)blob.length, pts, ptCount);
+            K93InkBBox bb;
+            if (dec > 0 && k93_ink_compute_bbox(pts, dec, &bb)) {
+                saved.bboxMinX = bb.min_x;
+                saved.bboxMinY = bb.min_y;
+                saved.bboxMaxX = bb.max_x;
+                saved.bboxMaxY = bb.max_y;
+            }
+            free(pts);
+        }
+    }
+
+    double now = [[NSDate date] timeIntervalSince1970];
+    if (saved.createdAt <= 0.0) saved.createdAt = now;
+    if (saved.updatedAt <= 0.0) saved.updatedAt = now;
+
+    __block BOOL ok = NO;
+    dispatch_sync(_queue, ^{
+        if (self->_db == NULL) return;
+
+        /* If an explicit drawingId > 0 was supplied (e.g., Undo re-insertion), try preserving it first. */
+        if (saved.drawingId > 0) {
+            const char *sqlExplicit =
+                "INSERT INTO page_drawings("
+                "  id, book_id, page_index, tool, color_argb, width_norm, "
+                "  bbox_min_x, bbox_min_y, bbox_max_x, bbox_max_y, points_blob, created_at, updated_at"
+                ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);";
+            sqlite3_stmt *stmt = NULL;
+            if (sqlite3_prepare_v2(self->_db, sqlExplicit, -1, &stmt, NULL) == SQLITE_OK) {
+                sqlite3_bind_int64(stmt, 1, saved.drawingId);
+                sqlite3_bind_int64(stmt, 2, saved.bookId);
+                sqlite3_bind_int(stmt, 3, (int)saved.pageIndex);
+                sqlite3_bind_int(stmt, 4, (int)saved.tool);
+                sqlite3_bind_int64(stmt, 5, (sqlite3_int64)(uint64_t)saved.colorARGB);
+                sqlite3_bind_double(stmt, 6, (double)saved.widthNorm);
+                sqlite3_bind_double(stmt, 7, (double)saved.bboxMinX);
+                sqlite3_bind_double(stmt, 8, (double)saved.bboxMinY);
+                sqlite3_bind_double(stmt, 9, (double)saved.bboxMaxX);
+                sqlite3_bind_double(stmt, 10, (double)saved.bboxMaxY);
+                sqlite3_bind_blob(stmt, 11, blob.bytes, (int)blob.length, SQLITE_TRANSIENT);
+                sqlite3_bind_double(stmt, 12, saved.createdAt);
+                sqlite3_bind_double(stmt, 13, saved.updatedAt);
+                if (sqlite3_step(stmt) == SQLITE_DONE) {
+                    ok = YES;
+                }
+                sqlite3_finalize(stmt);
+            }
+            if (ok) return;
+        }
+
+        const char *sqlAuto =
+            "INSERT INTO page_drawings("
+            "  book_id, page_index, tool, color_argb, width_norm, "
+            "  bbox_min_x, bbox_min_y, bbox_max_x, bbox_max_y, points_blob, created_at, updated_at"
+            ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);";
+        sqlite3_stmt *stmt = NULL;
+        if (sqlite3_prepare_v2(self->_db, sqlAuto, -1, &stmt, NULL) == SQLITE_OK) {
+            sqlite3_bind_int64(stmt, 1, saved.bookId);
+            sqlite3_bind_int(stmt, 2, (int)saved.pageIndex);
+            sqlite3_bind_int(stmt, 3, (int)saved.tool);
+            sqlite3_bind_int64(stmt, 4, (sqlite3_int64)(uint64_t)saved.colorARGB);
+            sqlite3_bind_double(stmt, 5, (double)saved.widthNorm);
+            sqlite3_bind_double(stmt, 6, (double)saved.bboxMinX);
+            sqlite3_bind_double(stmt, 7, (double)saved.bboxMinY);
+            sqlite3_bind_double(stmt, 8, (double)saved.bboxMaxX);
+            sqlite3_bind_double(stmt, 9, (double)saved.bboxMaxY);
+            sqlite3_bind_blob(stmt, 10, blob.bytes, (int)blob.length, SQLITE_TRANSIENT);
+            sqlite3_bind_double(stmt, 11, saved.createdAt);
+            sqlite3_bind_double(stmt, 12, saved.updatedAt);
+            if (sqlite3_step(stmt) == SQLITE_DONE) {
+                saved.drawingId = sqlite3_last_insert_rowid(self->_db);
+                ok = YES;
+            }
+            sqlite3_finalize(stmt);
+        }
+    });
+
+    return ok ? saved : nil;
+}
+
+- (K93PageDrawing *)insertDrawingForBookId:(int64_t)bookId
+                                 pageIndex:(NSInteger)pageIndex
+                                      tool:(K93InkToolType)tool
+                                 colorARGB:(uint32_t)colorARGB
+                                 widthNorm:(CGFloat)widthNorm
+                                pointsBlob:(NSData *)pointsBlob {
+    K93PageDrawing *d = [[K93PageDrawing alloc] init];
+    d.bookId = bookId;
+    d.pageIndex = pageIndex;
+    d.tool = (tool == K93InkToolHighlighter) ? K93InkToolHighlighter : K93InkToolPen;
+    d.colorARGB = colorARGB;
+    d.widthNorm = widthNorm;
+    d.pointsBlob = pointsBlob;
+    return [self insertDrawing:d];
+}
+
+- (BOOL)deleteDrawingWithId:(int64_t)drawingId {
+    if (drawingId <= 0) return NO;
+    __block BOOL ok = NO;
+    dispatch_sync(_queue, ^{
+        if (self->_db == NULL) return;
+        const char *sql = "DELETE FROM page_drawings WHERE id = ?;";
+        sqlite3_stmt *stmt = NULL;
+        if (sqlite3_prepare_v2(self->_db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+            sqlite3_bind_int64(stmt, 1, drawingId);
+            ok = (sqlite3_step(stmt) == SQLITE_DONE);
+            sqlite3_finalize(stmt);
+        }
+    });
+    return ok;
+}
+
+- (BOOL)deleteDrawingWithId:(int64_t)drawingId forBookId:(int64_t)bookId {
+    if (drawingId <= 0 || bookId <= 0) return NO;
+    __block BOOL ok = NO;
+    dispatch_sync(_queue, ^{
+        if (self->_db == NULL) return;
+        const char *sql = "DELETE FROM page_drawings WHERE id = ? AND book_id = ?;";
+        sqlite3_stmt *stmt = NULL;
+        if (sqlite3_prepare_v2(self->_db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+            sqlite3_bind_int64(stmt, 1, drawingId);
+            sqlite3_bind_int64(stmt, 2, bookId);
+            if (sqlite3_step(stmt) == SQLITE_DONE) {
+                ok = (sqlite3_changes(self->_db) > 0);
+            }
+            sqlite3_finalize(stmt);
+        }
+    });
+    return ok;
+}
+
+- (BOOL)clearDrawingsForBookId:(int64_t)bookId pageIndex:(NSInteger)pageIndex {
+    if (bookId <= 0 || pageIndex < 0) return NO;
+    __block BOOL ok = NO;
+    dispatch_sync(_queue, ^{
+        if (self->_db == NULL) return;
+        const char *sql = "DELETE FROM page_drawings WHERE book_id = ? AND page_index = ?;";
+        sqlite3_stmt *stmt = NULL;
+        if (sqlite3_prepare_v2(self->_db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+            sqlite3_bind_int64(stmt, 1, bookId);
+            sqlite3_bind_int(stmt, 2, (int)pageIndex);
+            ok = (sqlite3_step(stmt) == SQLITE_DONE);
+            sqlite3_finalize(stmt);
+        }
+    });
+    return ok;
+}
+
+- (BOOL)clearAllDrawingsForBookId:(int64_t)bookId {
+    if (bookId <= 0) return NO;
+    __block BOOL ok = NO;
+    dispatch_sync(_queue, ^{
+        if (self->_db == NULL) return;
+        const char *sql = "DELETE FROM page_drawings WHERE book_id = ?;";
+        sqlite3_stmt *stmt = NULL;
+        if (sqlite3_prepare_v2(self->_db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+            sqlite3_bind_int64(stmt, 1, bookId);
+            ok = (sqlite3_step(stmt) == SQLITE_DONE);
+            sqlite3_finalize(stmt);
+        }
+    });
+    return ok;
+}
+
+- (NSInteger)drawingCountForBookId:(int64_t)bookId pageIndex:(NSInteger)pageIndex {
+    if (bookId <= 0 || pageIndex < 0) return 0;
+    __block NSInteger count = 0;
+    dispatch_sync(_queue, ^{
+        if (self->_db == NULL) return;
+        const char *sql = "SELECT COUNT(*) FROM page_drawings WHERE book_id = ? AND page_index = ?;";
+        sqlite3_stmt *stmt = NULL;
+        if (sqlite3_prepare_v2(self->_db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+            sqlite3_bind_int64(stmt, 1, bookId);
+            sqlite3_bind_int(stmt, 2, (int)pageIndex);
+            if (sqlite3_step(stmt) == SQLITE_ROW) {
+                count = (NSInteger)sqlite3_column_int(stmt, 0);
+            }
+            sqlite3_finalize(stmt);
+        }
+    });
+    return count;
+}
+
++ (NSData *)serializeDrawingsToJSONData:(NSArray<K93PageDrawing *> *)drawings {
+    NSMutableArray *arr = [NSMutableArray arrayWithCapacity:drawings.count];
+    for (K93PageDrawing *d in drawings) {
+        if ([d isKindOfClass:[K93PageDrawing class]]) {
+            [arr addObject:[d toJSONDictionary]];
+        }
+    }
+    return [NSJSONSerialization dataWithJSONObject:arr options:0 error:nil];
+}
+
++ (NSString *)serializeDrawingsToJSONString:(NSArray<K93PageDrawing *> *)drawings {
+    NSData *data = [self serializeDrawingsToJSONData:drawings];
+    if (data.length == 0) return @"[]";
+    return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] ?: @"[]";
+}
+
++ (NSArray<K93PageDrawing *> *)deserializeDrawingsFromJSONData:(NSData *)jsonData
+                                                 defaultBookId:(int64_t)defaultBookId {
+    if (jsonData.length == 0) return @[];
+    id obj = [NSJSONSerialization JSONObjectWithData:jsonData options:0 error:nil];
+    if (obj == nil) return @[];
+
+    NSArray *rawArray = nil;
+    if ([obj isKindOfClass:[NSArray class]]) {
+        rawArray = (NSArray *)obj;
+    } else if ([obj isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *dict = (NSDictionary *)obj;
+        if ([dict[@"drawings"] isKindOfClass:[NSArray class]]) {
+            rawArray = dict[@"drawings"];
+        } else if ([dict[@"page_drawings"] isKindOfClass:[NSArray class]]) {
+            rawArray = dict[@"page_drawings"];
+        } else {
+            rawArray = @[ dict ];
+        }
+    }
+    if (rawArray.count == 0) return @[];
+
+    NSMutableArray<K93PageDrawing *> *out = [NSMutableArray arrayWithCapacity:rawArray.count];
+    for (id item in rawArray) {
+        if ([item isKindOfClass:[NSDictionary class]]) {
+            K93PageDrawing *d = [K93PageDrawing drawingFromJSONDictionary:(NSDictionary *)item
+                                                            defaultBookId:defaultBookId
+                                                         defaultPageIndex:0];
+            if (d != nil) {
+                [out addObject:d];
+            }
+        }
+    }
+    return out;
+}
+
++ (NSArray<K93PageDrawing *> *)deserializeDrawingsFromJSONString:(NSString *)jsonString
+                                                   defaultBookId:(int64_t)defaultBookId {
+    if (jsonString.length == 0) return @[];
+    NSData *data = [jsonString dataUsingEncoding:NSUTF8StringEncoding];
+    return [self deserializeDrawingsFromJSONData:data defaultBookId:defaultBookId];
 }
 
 @end

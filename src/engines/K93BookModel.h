@@ -405,11 +405,11 @@ typedef void (^K93DocumentBackgroundCompleteBlock)(BOOL (^shouldCancel)(void),
 @property (nonatomic, assign) double seriesIndex;
 @property (nonatomic, copy) NSString *coverImageHref;
 @property (nonatomic, strong) NSData *coverImageData;
-@property (nonatomic, copy) NSArray<K93TextChapter *> *chapters;
-@property (nonatomic, copy) NSArray<K93TOCItem *> *tableOfContents;
+@property (atomic, copy) NSArray<K93TextChapter *> *chapters;
+@property (atomic, copy) NSArray<K93TOCItem *> *tableOfContents;
 @property (nonatomic, copy) K93ResourceLoaderBlock resourceLoader;
 @property (nonatomic, copy) K93ChapterBlocksLoaderBlock chapterLoader;
-@property (nonatomic, assign) BOOL isPartialDocument;
+@property (atomic, assign) BOOL isPartialDocument;
 @property (nonatomic, copy) K93DocumentBackgroundCompleteBlock backgroundCompleteLoader;
 
 /* Lazily loads embedded resource bytes (e.g., EPUB inline images from ZIP). */

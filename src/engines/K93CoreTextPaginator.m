@@ -8,6 +8,7 @@
 #import "K93HTMLParser.h"
 #import "K93DOCXParser.h"
 #import "K93MarkupParser.h"
+#import "../core/K93MemoryCoordinator.h"
 #import <ImageIO/ImageIO.h>
 #import <math.h>
 #import <stdlib.h>
@@ -678,12 +679,17 @@ static NSString *K93SoftHyphenateStringWithContext(NSString *text,
     NSString *result = [[NSString alloc] initWithCharactersNoCopy:dstChars
                                                            length:dstPos
                                                      freeWhenDone:YES];
-    if (outInsertedCount) *outInsertedCount = (NSInteger)breaksCount;
-    if (outOrigBreaks && outBreakCount) {
+    if (result == nil) {
+        free(dstChars);
+    }
+    if (outInsertedCount) *outInsertedCount = result ? (NSInteger)breaksCount : 0;
+    if (outOrigBreaks && outBreakCount && result != nil) {
         *outOrigBreaks = breaks;
         *outBreakCount = breaksCount;
     } else {
         free(breaks);
+        if (outOrigBreaks) *outOrigBreaks = NULL;
+        if (outBreakCount) *outBreakCount = 0;
     }
     return result ?: text;
 }
@@ -786,6 +792,13 @@ static NSString *K93SoftHyphenateStringWithContext(NSString *text,
         cache.countLimit = 4;
         cache.totalCostLimit = 2 * 1024 * 1024; /* Strict 2 MB shared cap across warm re-opens */
         [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidReceiveMemoryWarningNotification
+                                                          object:nil
+                                                           queue:nil
+                                                      usingBlock:^(NSNotification *note) {
+                                                          (void)note;
+                                                          [cache removeAllObjects];
+                                                      }];
+        [[NSNotificationCenter defaultCenter] addObserverForName:K93MemoryCoordinatorEvictPageCacheNotification
                                                           object:nil
                                                            queue:nil
                                                       usingBlock:^(NSNotification *note) {

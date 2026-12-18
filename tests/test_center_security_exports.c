@@ -27,13 +27,17 @@ static void test_host_allowlist(void) {
     CHECK(k93_sec_validate_host("localhost", "192.168.1.42", 80), "bare localhost on port 80 allowed");
     CHECK(k93_sec_validate_host("ipad.local", "192.168.1.42", 80), "bare .local on port 80 allowed");
 
-    /* Blocked: DNS rebinding, wrong port, missing port on non-80, malformed */
+    /* Blocked: DNS rebinding, wrong port, missing port on non-80, malformed, userinfo/path smuggling */
     CHECK(!k93_sec_validate_host("evil.example.com:8080", "192.168.1.42", 8080), "external host must be blocked");
     CHECK(!k93_sec_validate_host("192.168.1.99:8080", "192.168.1.42", 8080), "non-en0 IP must be blocked");
     CHECK(!k93_sec_validate_host("127.0.0.1:9999", "192.168.1.42", 8080), "wrong port must be blocked");
     CHECK(!k93_sec_validate_host("127.0.0.1", "192.168.1.42", 8080), "bare host on port 8080 must be blocked");
     CHECK(!k93_sec_validate_host("ipad.local.evil.com:8080", "192.168.1.42", 8080), "suffix spoof must be blocked");
     CHECK(!k93_sec_validate_host(".local:8080", "192.168.1.42", 8080), "leading dot .local must be blocked");
+    CHECK(!k93_sec_validate_host("127.0.0.1:08080", "192.168.1.42", 8080), "leading zero port must be blocked");
+    CHECK(!k93_sec_validate_host("127.0.0.1:8080@evil.com", "192.168.1.42", 8080), "userinfo smuggling must be blocked");
+    CHECK(!k93_sec_validate_host("127.0.0.1:8080/..", "192.168.1.42", 8080), "slash in Host must be blocked");
+    CHECK(!k93_sec_validate_host("localhost:8080\r\nX-Injected: 1", "192.168.1.42", 8080), "CRLF in Host must be blocked");
     CHECK(!k93_sec_validate_host("", "192.168.1.42", 8080), "empty host must be blocked");
     CHECK(!k93_sec_validate_host(NULL, "192.168.1.42", 8080), "NULL host must be blocked");
 }
@@ -42,18 +46,30 @@ static void test_csrf_and_origin(void) {
     /* Safe methods pass without CSRF header */
     CHECK(k93_sec_check_csrf("GET", NULL, NULL, "127.0.0.1:8080", "192.168.1.42", 8080) == K93_CSRF_OK,
           "GET without CSRF header must pass");
+    CHECK(k93_sec_check_csrf("HEAD", NULL, NULL, "127.0.0.1:8080", "192.168.1.42", 8080) == K93_CSRF_OK,
+          "HEAD without CSRF header must pass");
 
     /* Mutating methods require X-K93-CSRF: 1 */
     CHECK(k93_sec_check_csrf("POST", NULL, NULL, "127.0.0.1:8080", "192.168.1.42", 8080) == K93_CSRF_ERR_MISSING_HEADER,
           "POST without CSRF header must fail");
     CHECK(k93_sec_check_csrf("PUT", "0", NULL, "127.0.0.1:8080", "192.168.1.42", 8080) == K93_CSRF_ERR_MISSING_HEADER,
           "PUT with bad CSRF value must fail");
+    CHECK(k93_sec_check_csrf("PATCH", "", NULL, "127.0.0.1:8080", "192.168.1.42", 8080) == K93_CSRF_ERR_MISSING_HEADER,
+          "PATCH without CSRF value must fail");
     CHECK(k93_sec_check_csrf("DELETE", "1", NULL, "127.0.0.1:8080", "192.168.1.42", 8080) == K93_CSRF_OK,
           "DELETE with X-K93-CSRF: 1 and no Origin must pass");
 
     /* Origin mismatch rejected even with X-K93-CSRF: 1 */
     CHECK(k93_sec_check_csrf("POST", "1", "http://evil.example.com", "127.0.0.1:8080", "192.168.1.42", 8080) == K93_CSRF_ERR_ORIGIN_MISMATCH,
           "mismatched Origin must fail");
+    CHECK(k93_sec_check_csrf("PUT", "1", "http://127.0.0.1:9999", "127.0.0.1:8080", "192.168.1.42", 8080) == K93_CSRF_ERR_ORIGIN_MISMATCH,
+          "wrong port Origin must fail");
+    CHECK(k93_sec_check_csrf("POST", "1", "null", "127.0.0.1:8080", "192.168.1.42", 8080) == K93_CSRF_ERR_ORIGIN_MISMATCH,
+          "null Origin must fail");
+    CHECK(k93_sec_check_csrf("POST", "1", "javascript://127.0.0.1:8080", "127.0.0.1:8080", "192.168.1.42", 8080) == K93_CSRF_ERR_ORIGIN_MISMATCH,
+          "non-http Origin scheme must fail");
+    CHECK(k93_sec_check_csrf("POST", "1", "http://127.0.0.1:8080/evil", "127.0.0.1:8080", "192.168.1.42", 8080) == K93_CSRF_ERR_ORIGIN_MISMATCH,
+          "Origin with path must fail");
     CHECK(k93_sec_check_csrf("POST", "1", "http://127.0.0.1:8080", "127.0.0.1:8080", "192.168.1.42", 8080) == K93_CSRF_OK,
           "matching Origin must pass");
     CHECK(k93_sec_check_csrf("POST", "1", "http://192.168.1.42:8080", "192.168.1.42:8080", "192.168.1.42", 8080) == K93_CSRF_OK,
@@ -94,7 +110,7 @@ static void test_pin_rate_limiter_and_tokens(void) {
     CHECK(!k93_sec_const_time_eq("4291", "429"), "const_time_eq length mismatch failed");
 }
 
-static void test_obsidian_and_readwise_exports(void) {
+static void test_obsidian_readwise_and_drawings_exports(void) {
     char iso[16] = {0};
     CHECK(k93_export_format_iso_date(1735000000.0, iso) == 10, "ISO date len must be 10");
     CHECK(strcmp(iso, "2024-12-24") == 0, "ISO date value mismatch");
@@ -104,6 +120,14 @@ static void test_obsidian_and_readwise_exports(void) {
           "obsidian filename failed");
     CHECK(strstr(fname, ".md") != NULL && strchr(fname, '/') == NULL && strchr(fname, ':') == NULL,
           "obsidian filename must be sanitized .md");
+
+    /* Path traversal attempts in book title must never produce path separators or '..' */
+    char trav_fname[128] = {0};
+    CHECK(k93_export_obsidian_filename("../../etc/passwd", trav_fname, sizeof(trav_fname)) > 3,
+          "traversal obsidian filename sanitization failed");
+    CHECK(strchr(trav_fname, '/') == NULL && strchr(trav_fname, '\\') == NULL &&
+          strstr(trav_fname, "..") == NULL,
+          "obsidian filename must strip traversal sequences");
 
     k93_export_entry_t entries[2];
     memset(entries, 0, sizeof(entries));
@@ -173,13 +197,91 @@ static void test_obsidian_and_readwise_exports(void) {
     CHECK(strstr(csv, "\"Ada, Lovelace\"") != NULL, "RFC 4180 comma quoting failed");
     CHECK(strstr(csv, "00:12:25,2024-12-25\r\n") != NULL, "Readwise CSV audio row / ISO date mismatch");
     free(csv);
+
+    /* v1.0.0 Vector Ink page_drawings JSON & study backup export */
+    const uint8_t sample_blob[20] = {
+        'K', '9', '3', 'I', 'N', 'K', '0', '1',
+        2, 0, 0, 0,
+        0x00, 0x20, 0x00, 0x40,
+        0x00, 0x80, 0x00, 0xA0
+    };
+    char b64[64] = {0};
+    size_t b64_len = k93_export_base64_encode(sample_blob, sizeof(sample_blob), b64, sizeof(b64));
+    CHECK(b64_len > 16, "base64 encode failed");
+    uint8_t dec_blob[32] = {0};
+    size_t dec_len = 0;
+    CHECK(k93_export_base64_decode(b64, b64_len, dec_blob, sizeof(dec_blob), &dec_len), "base64 decode failed");
+    CHECK(dec_len == sizeof(sample_blob) && memcmp(dec_blob, sample_blob, sizeof(sample_blob)) == 0,
+          "base64 round-trip mismatch");
+
+    k93_export_drawing_t drw;
+    memset(&drw, 0, sizeof(drw));
+    drw.id = 77;
+    drw.book_id = 12;
+    drw.book_title = "Linear Algebra \"Notes\"";
+    drw.book_file_name = "linalg.pdf";
+    drw.page_index = 4;
+    drw.tool = 1;
+    drw.color_argb = 0xFF2463A6u;
+    drw.width_norm = 0.005;
+    drw.bbox_min_x = 0.125;
+    drw.bbox_min_y = 0.25;
+    drw.bbox_max_x = 0.5;
+    drw.bbox_max_y = 0.625;
+    drw.points_blob = sample_blob;
+    drw.points_blob_len = sizeof(sample_blob);
+    drw.created_at = 1735000000.0;
+    drw.updated_at = 1735086400.0;
+
+    size_t dj_len = 0;
+    char *dj = k93_export_format_drawings_json(&drw, 1, 1735086400.0, &dj_len);
+    CHECK(dj != NULL && dj_len > 60, "drawings JSON export failed");
+    CHECK(strstr(dj, "\"schemaVersion\":7") != NULL, "drawings JSON missing schemaVersion 7");
+    CHECK(strstr(dj, "\"page_drawings\":[") != NULL, "drawings JSON missing page_drawings array");
+    CHECK(strstr(dj, b64) != NULL, "drawings JSON missing base64 points_blob");
+    CHECK(strstr(dj, "Linear Algebra \\\"Notes\\\"") != NULL, "drawings JSON failed to escape quotes");
+    free(dj);
+
+    size_t sb_len = 0;
+    char *sb = k93_export_format_study_backup_json(1735086400.0, entries, 2, &drw, 1, &sb_len);
+    CHECK(sb != NULL && sb_len > 100, "study backup JSON export failed");
+    CHECK(strstr(sb, "\"count\":2") != NULL, "study backup JSON missing entry count");
+    CHECK(strstr(sb, "\"drawingCount\":1") != NULL, "study backup JSON missing drawingCount");
+    CHECK(strstr(sb, "\"items\":[") != NULL && strstr(sb, "\"page_drawings\":[") != NULL,
+          "study backup JSON missing items or page_drawings");
+    free(sb);
+
+    /* Non-finite / extreme float & NULL blob_len consistency regressions */
+    {
+        double nan_val = strtod("nan", NULL);
+        k93_export_drawing_t edge_drw = drw;
+        edge_drw.width_norm = nan_val;
+        edge_drw.bbox_max_x = 1e300;
+        edge_drw.created_at = 1e300;
+        edge_drw.points_blob = NULL;
+        edge_drw.points_blob_len = 1234;
+        size_t ej_len = 0;
+        char *ej = k93_export_format_drawings_json(&edge_drw, 1, 1e300, &ej_len);
+        CHECK(ej != NULL && ej_len > 40, "edge drawings JSON export failed");
+        CHECK(strstr(ej, "nan") == NULL && strstr(ej, "NaN") == NULL && strstr(ej, "inf") == NULL,
+              "drawings JSON must never emit NaN/Inf");
+        CHECK(strstr(ej, "\"points_blob_len\":0") != NULL,
+              "NULL points_blob must emit points_blob_len:0");
+        free(ej);
+
+        char iso_nan[16] = {0};
+        k93_export_format_iso_date(nan_val, iso_nan);
+        CHECK(iso_nan[0] == '\0', "NaN ISO date must return empty string");
+        k93_export_format_iso_date(1e30, iso_nan);
+        CHECK(iso_nan[0] == '\0', "out-of-range ISO date must return empty string");
+    }
 }
 
 int main(void) {
     test_host_allowlist();
     test_csrf_and_origin();
     test_pin_rate_limiter_and_tokens();
-    test_obsidian_and_readwise_exports();
-    printf("PASS: test_center_security_exports (Host allowlist + CSRF/Origin + 5/60s PIN rate-limiter + 128-bit token + Obsidian YAML + RFC 4180 Readwise CSV)\n");
+    test_obsidian_readwise_and_drawings_exports();
+    printf("PASS: test_center_security_exports (Host allowlist + CSRF/Origin smuggling + 5/60s PIN rate-limiter + 128-bit token + Obsidian YAML + RFC 4180 Readwise CSV + v7 Vector Ink JSON exports)\n");
     return 0;
 }

@@ -8,9 +8,22 @@
 #import "K93StarDictManager.h"
 #import "K93HTTPClient.h"
 #import "K93BookCoverGenerator.h"
+#import "K93ReaderTelemetry.h"
+#import "K93WiFiServer.h"
+#import "ui/K93TelemetryInspectorViewController.h"
 
 #import <mach/mach.h>
 #import <sys/resource.h>
+
+typedef NS_ENUM(NSInteger, K93DiagSection) {
+    K93DiagSectionReadingStats = 0,
+    K93DiagSectionLibrary      = 1,
+    K93DiagSectionEngines      = 2,
+    K93DiagSectionTLSCerts     = 3,
+    K93DiagSectionMaintenance  = 4,
+    K93DiagSectionAuthor       = 5,
+    K93DiagSectionCount        = 6
+};
 
 static UIImage *k93_editorialBookEmblemImage(CGFloat size) {
     CGSize sz = CGSizeMake(size, size);
@@ -163,17 +176,37 @@ static NSString *k93_diagFormatReadingMinutes(double minutes, int64_t seconds) {
     return [NSString stringWithFormat:@"%.1f hr", minutes / 60.0];
 }
 
+static NSString *k93_diagFormatUpdateDate(NSDate * _Nullable date) {
+    if (!date) return @"Built-in Mozilla roots";
+    static NSDateFormatter *fmt = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        fmt = [[NSDateFormatter alloc] init];
+        fmt.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+        fmt.timeZone = [NSTimeZone timeZoneWithAbbreviation:@"UTC"];
+        fmt.dateFormat = @"yyyy-MM-dd HH:mm 'UTC'";
+    });
+    @synchronized(fmt) {
+        return [fmt stringFromDate:date] ?: @"Updated";
+    }
+}
+
 @interface K93DiagnosticsViewController ()
 @property (nonatomic, strong) K93Theme *theme;
 @property (nonatomic, strong) K93CacheStats *stats;
 @property (nonatomic, strong) K93ReadingStatsSummary *readingStats;
+@property (nonatomic, strong) K93CABundleMetadata *caMetadata;
 @property (nonatomic, assign) NSUInteger starDictCount;
 @property (nonatomic, assign) NSUInteger starDictResidentBytes;
 @property (nonatomic, assign) uint64_t currentRSS;
 @property (nonatomic, assign) uint64_t peakRSS;
 @property (nonatomic, copy) NSString *tlsStatus;
+@property (nonatomic, copy) NSString *poolStatus;
+@property (nonatomic, copy) NSString *telemetryStatus;
 @property (nonatomic, copy) NSString *djvuStatus;
 @property (nonatomic, assign) NSInteger schemaVersion;
+@property (nonatomic, assign) BOOL updatingCARoots;
+@property (nonatomic, copy, nullable) NSString *tlsBannerText;
 @property (nonatomic, copy, nullable) NSString *statusBannerText;
 @end
 
@@ -229,7 +262,7 @@ static NSString *k93_diagFormatReadingMinutes(double minutes, int64_t seconds) {
 - (void)buildHeaderView {
     NSString *version = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
     if (![version isKindOfClass:[NSString class]] || version.length == 0) {
-        version = @"0.9.0";
+        version = @"1.1.0";
     }
 
     UIView *header = [[UIView alloc] initWithFrame:CGRectMake(0.0, 0.0, 500.0, 96.0)];
@@ -269,6 +302,7 @@ static NSString *k93_diagFormatReadingMinutes(double minutes, int64_t seconds) {
     self.stats = [mgr cacheStats];
     self.readingStats = [mgr.database readingStatsSummary];
     self.schemaVersion = mgr.database.schemaVersion;
+    self.caMetadata = [K93HTTPClient currentCABundleMetadata];
 
     K93StarDictManager *sdMgr = [K93StarDictManager sharedManager];
     self.starDictCount = [sdMgr dictionaryCount];
@@ -289,6 +323,22 @@ static NSString *k93_diagFormatReadingMinutes(double minutes, int64_t seconds) {
     } else {
         self.tlsStatus = [NSString stringWithFormat:@"%@ (System)", tlsDesc];
     }
+
+    K93NetPoolStatistics *pool = [K93HTTPClient poolStatistics];
+    if (pool) {
+        self.poolStatus = [NSString stringWithFormat:@"%lu idle | %llu reuse | %llu TLS resumed",
+                           (unsigned long)pool.idleConnections,
+                           (unsigned long long)pool.poolHits,
+                           (unsigned long long)pool.tlsSessionHits];
+    } else {
+        self.poolStatus = @"Keep-Alive Ready";
+    }
+
+    K93TelemetryPostmortemSummary tsum = [[K93ReaderTelemetry recorder] postmortemSummary];
+    self.telemetryStatus = [NSString stringWithFormat:@"%llu events | %llu err | %u sessions",
+                            (unsigned long long)tsum.total_events,
+                            (unsigned long long)tsum.error_count,
+                            (unsigned int)tsum.disk_session_count];
 
 #if defined(HAVE_DJVULIBRE) && HAVE_DJVULIBRE
     self.djvuStatus = @"DjVuLibre (Active)";
@@ -329,6 +379,35 @@ static NSString *k93_diagFormatReadingMinutes(double minutes, int64_t seconds) {
     }];
 }
 
+- (void)openTelemetryInspector {
+    K93TelemetryInspectorViewController *vc =
+        [[K93TelemetryInspectorViewController alloc] initWithRecorder:[K93ReaderTelemetry recorder]
+                                                                theme:self.theme];
+    /* Keep the inspector table strictly below the translucent UINavigationBar on iOS 8. */
+    vc.edgesForExtendedLayout = UIRectEdgeNone;
+    NSString *ip = [K93WiFiServer deviceWiFiIPAddress];
+    if (ip.length > 0) {
+        vc.lanEndpointHint = [NSString stringWithFormat:@"http://%@:8080/api/telemetry/latest", ip];
+    } else {
+        vc.lanEndpointHint = @"/api/telemetry/latest";
+    }
+    if (self.navigationController) {
+        [self.navigationController pushViewController:vc animated:YES];
+    } else {
+        vc.navigationItem.rightBarButtonItem =
+            [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
+                                                          target:self
+                                                          action:@selector(dismissPresentedTelemetryModal)];
+        UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+        nav.modalPresentationStyle = UIModalPresentationFormSheet;
+        [self presentViewController:nav animated:YES completion:nil];
+    }
+}
+
+- (void)dismissPresentedTelemetryModal {
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
 - (void)openStorageInspector {
     K93StorageInspectorViewController *inspector = [[K93StorageInspectorViewController alloc] initWithTheme:self.theme];
     __weak typeof(self) weakSelf = self;
@@ -345,6 +424,122 @@ static NSString *k93_diagFormatReadingMinutes(double minutes, int64_t seconds) {
         nav.modalPresentationStyle = UIModalPresentationFormSheet;
         [self presentViewController:nav animated:YES completion:nil];
     }
+}
+
+#pragma mark - TLS Certificates & Future-Proofing Actions
+
+- (void)updateMozillaCARootsAction {
+    if (self.updatingCARoots) return;
+    self.updatingCARoots = YES;
+    self.tlsBannerText = @"Downloading & validating Mozilla CA roots...";
+    [self.tableView reloadData];
+
+    __weak typeof(self) weakSelf = self;
+    [[K93HTTPClient sharedClient] updateCABundleFromURL:nil
+                                             completion:^(BOOL success, NSInteger certCount, NSError * _Nullable error) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf.updatingCARoots = NO;
+        if (success) {
+            strongSelf.tlsBannerText = [NSString stringWithFormat:@"Installed %ld verified Mozilla root CAs (active immediately).",
+                                        (long)certCount];
+            [strongSelf refreshMetrics];
+        } else {
+            NSString *msg = error.localizedDescription ?: @"Unable to download or validate CA bundle.";
+            strongSelf.tlsBannerText = [NSString stringWithFormat:@"CA update failed: %@", msg];
+            [strongSelf refreshMetrics];
+            [K93ThemedAlertController presentNoticeFrom:strongSelf
+                                                  title:@"CA Update Failed"
+                                                message:msg
+                                                okTitle:@"OK"
+                                                  theme:strongSelf.theme
+                                             completion:nil];
+        }
+    }];
+}
+
+- (void)confirmResetToBundledCAs {
+    __weak typeof(self) weakSelf = self;
+    [K93ThemedAlertController presentConfirmFrom:self
+                                           title:@"Reset to Bundled CAs?"
+                                         message:@"Remove updated cacert.pem and custom *.pem certificates in .certs/ and restore the compiled-in Mozilla root bundle?"
+                                    confirmTitle:@"Reset to Bundled"
+                                     destructive:YES
+                                     cancelTitle:@"Cancel"
+                                           theme:self.theme
+                                       onConfirm:^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        NSError *err = nil;
+        if ([K93HTTPClient resetToBundledCABundleIncludingExtras:YES error:&err]) {
+            strongSelf.tlsBannerText = @"Restored bundled Mozilla CA roots (active immediately).";
+        } else {
+            strongSelf.tlsBannerText = err.localizedDescription ?: @"Failed to reset CA bundle.";
+        }
+        [strongSelf refreshMetrics];
+    }];
+}
+
+- (void)promptEditEndpointRow:(NSInteger)row {
+    NSString *title = @"Edit Endpoint";
+    NSString *message = @"Leave blank to restore the built-in default.";
+    NSString *placeholder = @"";
+    NSString *initial = @"";
+    BOOL requireURLScheme = YES;
+
+    if (row == 4) {
+        title = @"WikDict Index URL";
+        placeholder = @"https://download.wikdict.com/dictionaries/stardict/";
+        initial = [K93HTTPClient wikDictIndexURL];
+    } else if (row == 5) {
+        title = @"Wiktionary Host";
+        placeholder = @"wiktionary.org";
+        initial = [K93HTTPClient wiktionaryHost];
+        requireURLScheme = NO;
+    } else {
+        title = @"Default kosync URL";
+        placeholder = @"https://sync.koreader.rocks";
+        initial = [K93HTTPClient defaultKoSyncURL];
+    }
+
+    __weak typeof(self) weakSelf = self;
+    [K93ThemedPromptController presentPromptFrom:self
+                                           title:title
+                                         message:message
+                                     placeholder:placeholder
+                                     initialText:initial
+                                    keyboardType:UIKeyboardTypeURL
+                                    confirmTitle:@"Save"
+                                           theme:self.theme
+                                        onSubmit:^(NSString *value) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        NSString *trimmed = [value stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (requireURLScheme && trimmed.length > 0) {
+            NSURL *u = [NSURL URLWithString:trimmed];
+            NSString *scheme = u.scheme.lowercaseString;
+            if (!u || (![scheme isEqualToString:@"https"] && ![scheme isEqualToString:@"http"]) || u.host.length == 0) {
+                [K93ThemedAlertController presentNoticeFrom:strongSelf
+                                                      title:@"Invalid URL"
+                                                    message:@"Enter a valid http:// or https:// URL, or leave blank to restore the default."
+                                                    okTitle:@"OK"
+                                                      theme:strongSelf.theme
+                                                 completion:nil];
+                return;
+            }
+        }
+        if (row == 4) {
+            [K93HTTPClient setWikDictIndexURL:trimmed];
+            strongSelf.tlsBannerText = @"Updated WikDict index URL.";
+        } else if (row == 5) {
+            [K93HTTPClient setWiktionaryHost:trimmed];
+            strongSelf.tlsBannerText = @"Updated Wiktionary host.";
+        } else {
+            [K93HTTPClient setDefaultKoSyncURL:trimmed];
+            strongSelf.tlsBannerText = @"Updated default kosync URL.";
+        }
+        [strongSelf.tableView reloadData];
+    }];
 }
 
 #pragma mark - Author URL Actions
@@ -383,39 +578,51 @@ static NSString *k93_diagFormatReadingMinutes(double minutes, int64_t seconds) {
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
     (void)tableView;
-    return 5;
+    return K93DiagSectionCount;
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     (void)tableView;
-    if (section == 0) return 5; /* Reading Stats + Reset All Reading Stats */
-    if (section == 1) return 4; /* Library & Caches */
-    if (section == 2) return 5; /* Memory & Native Engines (+ StarDict) */
-    if (section == 3) return 3; /* Maintenance */
-    return 3;                   /* Author */
+    switch (section) {
+        case K93DiagSectionReadingStats: return 5; /* Reading Stats + Reset All Reading Stats */
+        case K93DiagSectionLibrary:      return 4; /* Library & Caches */
+        case K93DiagSectionEngines:      return 6; /* Memory, TLS, Keep-Alive Pool, DjVu, StarDict */
+        case K93DiagSectionTLSCerts:     return 7; /* CA source, date, update, reset, 3 editable endpoints */
+        case K93DiagSectionMaintenance:  return 4; /* Flight Recorder + Maintenance */
+        default:                         return 3; /* Author */
+    }
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     (void)tableView;
-    if (section == 0) return @"Reading Stats";
-    if (section == 1) return @"Library & Caches";
-    if (section == 2) return @"Memory & Native Engines";
-    if (section == 3) return @"Maintenance";
-    return @"Author";
+    switch (section) {
+        case K93DiagSectionReadingStats: return @"Reading Stats";
+        case K93DiagSectionLibrary:      return @"Library & Caches";
+        case K93DiagSectionEngines:      return @"Memory & Native Engines";
+        case K93DiagSectionTLSCerts:     return @"TLS Certificates & Future-Proofing";
+        case K93DiagSectionMaintenance:  return @"Maintenance";
+        default:                         return @"Author";
+    }
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     (void)tableView;
-    if (section == 0) {
+    if (section == K93DiagSectionReadingStats) {
         return @"Stored locally on device. Single-page dwell capped at 120s.";
     }
-    if (section == 2) {
-        return @"RSS measured live via mach_task_basic_info & getrusage. Target ceiling: < 25 MB on 512 MB iPad 2.";
+    if (section == K93DiagSectionEngines) {
+        return @"RSS measured live via mach_task_basic_info & getrusage. Target ceiling: < 30 MB on 512 MB iPad 2.";
     }
-    if (section == 3 && self.statusBannerText.length > 0) {
+    if (section == K93DiagSectionTLSCerts) {
+        if (self.tlsBannerText.length > 0) {
+            return self.tlsBannerText;
+        }
+        return @"Drop custom *.pem certificates in Documents/K93Reader/.certs/ or tap Update to refresh Mozilla roots without restarting.";
+    }
+    if (section == K93DiagSectionMaintenance && self.statusBannerText.length > 0) {
         return self.statusBannerText;
     }
-    if (section == 4) {
+    if (section == K93DiagSectionAuthor) {
         return @"Tap a link above to open in Safari or copy the URL.";
     }
     return nil;
@@ -438,7 +645,7 @@ static NSString *k93_diagFormatReadingMinutes(double minutes, int64_t seconds) {
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (indexPath.section == 0 && indexPath.row == 4) {
+    if (indexPath.section == K93DiagSectionReadingStats && indexPath.row == 4) {
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"DiagActionCell"];
         if (!cell) {
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"DiagActionCell"];
@@ -447,11 +654,78 @@ static NSString *k93_diagFormatReadingMinutes(double minutes, int64_t seconds) {
         cell.textLabel.font = [UIFont systemFontOfSize:15.0];
         cell.textLabel.text = @"Reset All Reading Stats";
         cell.textLabel.textColor = [UIColor colorWithRed:0.84 green:0.22 blue:0.20 alpha:1.0];
+        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
         cell.accessoryType = UITableViewCellAccessoryNone;
         return cell;
     }
 
-    if (indexPath.section < 3) {
+    if (indexPath.section == K93DiagSectionTLSCerts) {
+        if (indexPath.row == 2 || indexPath.row == 3) {
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"DiagActionCell"];
+            if (!cell) {
+                cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"DiagActionCell"];
+            }
+            cell.backgroundColor = self.theme.libraryCardColor;
+            cell.textLabel.font = [UIFont systemFontOfSize:15.5];
+            cell.accessoryType = UITableViewCellAccessoryNone;
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+            if (indexPath.row == 2) {
+                cell.textLabel.text = self.updatingCARoots ? @"Updating Mozilla CA Roots..." : @"Update Mozilla CA Roots";
+                cell.textLabel.textColor = self.updatingCARoots ? self.theme.secondaryTextColor : self.theme.accentColor;
+            } else {
+                BOOL canReset = (self.caMetadata.hasUserBundle || self.caMetadata.extraCertCount > 0);
+                cell.textLabel.text = @"Reset to Bundled CAs";
+                cell.textLabel.textColor = canReset
+                    ? [UIColor colorWithRed:0.84 green:0.22 blue:0.20 alpha:1.0]
+                    : self.theme.secondaryTextColor;
+            }
+            return cell;
+        }
+
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"DiagKVCell"];
+        if (!cell) {
+            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"DiagKVCell"];
+        }
+        cell.backgroundColor = self.theme.libraryCardColor;
+        cell.textLabel.font = [UIFont systemFontOfSize:14.5];
+        cell.textLabel.textColor = self.theme.textColor;
+        cell.detailTextLabel.font = [UIFont systemFontOfSize:13.5];
+        cell.detailTextLabel.textColor = self.theme.secondaryTextColor;
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        cell.accessoryType = UITableViewCellAccessoryNone;
+
+        if (indexPath.row == 0) {
+            K93CABundleMetadata *meta = self.caMetadata ?: [K93HTTPClient currentCABundleMetadata];
+            cell.textLabel.text = @"CA Root Source";
+            cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ (%ld CAs)",
+                                         meta.sourceDisplayName ?: @"Bundled", (long)meta.certCount];
+        } else if (indexPath.row == 1) {
+            K93CABundleMetadata *meta = self.caMetadata ?: [K93HTTPClient currentCABundleMetadata];
+            cell.textLabel.text = @"Last Updated";
+            cell.detailTextLabel.text = k93_diagFormatUpdateDate(meta.lastUpdatedDate);
+        } else if (indexPath.row == 4) {
+            cell.textLabel.text = @"WikDict Index URL";
+            cell.detailTextLabel.text = [K93HTTPClient wikDictIndexURL];
+            cell.detailTextLabel.textColor = self.theme.accentColor;
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        } else if (indexPath.row == 5) {
+            cell.textLabel.text = @"Wiktionary Host";
+            cell.detailTextLabel.text = [K93HTTPClient wiktionaryHost];
+            cell.detailTextLabel.textColor = self.theme.accentColor;
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        } else {
+            cell.textLabel.text = @"Default kosync URL";
+            cell.detailTextLabel.text = [K93HTTPClient defaultKoSyncURL];
+            cell.detailTextLabel.textColor = self.theme.accentColor;
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        }
+        return cell;
+    }
+
+    if (indexPath.section < K93DiagSectionTLSCerts) {
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"DiagKVCell"];
         if (!cell) {
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"DiagKVCell"];
@@ -464,7 +738,7 @@ static NSString *k93_diagFormatReadingMinutes(double minutes, int64_t seconds) {
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
         cell.accessoryType = UITableViewCellAccessoryNone;
 
-        if (indexPath.section == 0) {
+        if (indexPath.section == K93DiagSectionReadingStats) {
             K93ReadingStatsSummary *rs = self.readingStats;
             switch (indexPath.row) {
                 case 0:
@@ -498,7 +772,7 @@ static NSString *k93_diagFormatReadingMinutes(double minutes, int64_t seconds) {
                     }
                     break;
             }
-        } else if (indexPath.section == 1) {
+        } else if (indexPath.section == K93DiagSectionLibrary) {
             switch (indexPath.row) {
                 case 0:
                     cell.textLabel.text = @"Books in Library";
@@ -538,6 +812,10 @@ static NSString *k93_diagFormatReadingMinutes(double minutes, int64_t seconds) {
                     cell.detailTextLabel.text = self.tlsStatus ?: @"-";
                     break;
                 case 3:
+                    cell.textLabel.text = @"HTTP Keep-Alive / TLS Pool";
+                    cell.detailTextLabel.text = self.poolStatus ?: @"-";
+                    break;
+                case 4:
                     cell.textLabel.text = @"DjVu Rendering Engine";
                     cell.detailTextLabel.text = self.djvuStatus ?: @"-";
                     break;
@@ -553,7 +831,7 @@ static NSString *k93_diagFormatReadingMinutes(double minutes, int64_t seconds) {
         return cell;
     }
 
-    if (indexPath.section == 4) {
+    if (indexPath.section == K93DiagSectionAuthor) {
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"DiagAuthorCell"];
         if (!cell) {
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"DiagAuthorCell"];
@@ -585,17 +863,36 @@ static NSString *k93_diagFormatReadingMinutes(double minutes, int64_t seconds) {
         return cell;
     }
 
+    /* Maintenance */
+    if (indexPath.row == 0) {
+        UITableViewCell *tCell = [tableView dequeueReusableCellWithIdentifier:@"DiagKVCell"];
+        if (!tCell) {
+            tCell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"DiagKVCell"];
+        }
+        tCell.backgroundColor = self.theme.libraryCardColor;
+        tCell.textLabel.font = [UIFont systemFontOfSize:15.5];
+        tCell.textLabel.text = @"Flight Recorder & Telemetry";
+        tCell.textLabel.textColor = self.theme.accentColor;
+        tCell.detailTextLabel.font = [UIFont systemFontOfSize:13.0];
+        tCell.detailTextLabel.text = self.telemetryStatus ?: @"Active";
+        tCell.detailTextLabel.textColor = self.theme.secondaryTextColor;
+        tCell.selectionStyle = UITableViewCellSelectionStyleDefault;
+        tCell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        return tCell;
+    }
+
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"DiagActionCell"];
     if (!cell) {
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"DiagActionCell"];
     }
     cell.backgroundColor = self.theme.libraryCardColor;
     cell.textLabel.font = [UIFont systemFontOfSize:15.5];
-    if (indexPath.row == 0) {
+    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+    if (indexPath.row == 1) {
         cell.textLabel.text = @"Modules & Extensions";
         cell.textLabel.textColor = self.theme.textColor;
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-    } else if (indexPath.row == 1) {
+    } else if (indexPath.row == 2) {
         cell.textLabel.text = @"Clear Thumbnail & Pagination Cache";
         cell.textLabel.textColor = [UIColor colorWithRed:0.84 green:0.22 blue:0.20 alpha:1.0];
         cell.accessoryType = UITableViewCellAccessoryNone;
@@ -609,16 +906,30 @@ static NSString *k93_diagFormatReadingMinutes(double minutes, int64_t seconds) {
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    if (indexPath.section == 0 && indexPath.row == 4) {
+    if (indexPath.section == K93DiagSectionReadingStats && indexPath.row == 4) {
         [self confirmResetAllReadingStats];
         return;
     }
-    if (indexPath.section == 1 && indexPath.row == 1) {
+    if (indexPath.section == K93DiagSectionLibrary && indexPath.row == 1) {
         [self openStorageInspector];
         return;
     }
-    if (indexPath.section == 3) {
+    if (indexPath.section == K93DiagSectionTLSCerts) {
+        if (indexPath.row == 2) {
+            [self updateMozillaCARootsAction];
+        } else if (indexPath.row == 3) {
+            if (self.caMetadata.hasUserBundle || self.caMetadata.extraCertCount > 0) {
+                [self confirmResetToBundledCAs];
+            }
+        } else if (indexPath.row >= 4 && indexPath.row <= 6) {
+            [self promptEditEndpointRow:indexPath.row];
+        }
+        return;
+    }
+    if (indexPath.section == K93DiagSectionMaintenance) {
         if (indexPath.row == 0) {
+            [self openTelemetryInspector];
+        } else if (indexPath.row == 1) {
             if (self.onOpenModules) {
                 self.onOpenModules();
             } else {
@@ -631,13 +942,13 @@ static NSString *k93_diagFormatReadingMinutes(double minutes, int64_t seconds) {
                     [self presentViewController:nav animated:YES completion:nil];
                 }
             }
-        } else if (indexPath.row == 1) {
+        } else if (indexPath.row == 2) {
             [self clearCachesAction];
         } else {
             self.statusBannerText = @"Metrics refreshed.";
             [self refreshMetrics];
         }
-    } else if (indexPath.section == 4) {
+    } else if (indexPath.section == K93DiagSectionAuthor) {
         UITableViewCell *cell = [tableView cellForRowAtIndexPath:indexPath];
         CGRect rect = cell ? cell.bounds : CGRectMake(tableView.bounds.size.width * 0.5, 22.0, 1.0, 1.0);
         if (indexPath.row == 1) {

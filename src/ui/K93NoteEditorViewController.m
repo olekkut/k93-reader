@@ -85,6 +85,7 @@ static UIColor *k93_blendColors(UIColor *base, UIColor *tint, CGFloat tintWeight
 
 - (void)dealloc {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
+    _noteTextView.delegate = nil;
 }
 
 - (void)presentOverViewController:(UIViewController *)presenter {

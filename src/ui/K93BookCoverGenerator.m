@@ -1,4 +1,5 @@
 #import "K93BookCoverGenerator.h"
+#import "../core/K93MemoryCoordinator.h"
 #import <math.h>
 
 typedef struct {
@@ -98,8 +99,20 @@ static const NSUInteger kK93CoverLRUMaxBytes = 2800000; /* Strict <= 2.8 MB RAM 
                                                  selector:@selector(handleMemoryWarning:)
                                                      name:UIApplicationDidReceiveMemoryWarningNotification
                                                    object:nil];
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(handleMemoryTierNotification:)
+                                                     name:K93MemoryCoordinatorDidTriggerTierNotification
+                                                   object:nil];
     }
     return self;
+}
+
+- (void)handleMemoryTierNotification:(NSNotification *)note {
+    NSNumber *tierNum = note.userInfo[K93MemoryCoordinatorTierKey];
+    NSNumber *trimOnly = note.userInfo[K93MemoryCoordinatorTrimCoversOnlyKey];
+    if ([tierNum integerValue] >= K93MemoryTier2 || ![trimOnly boolValue]) {
+        [self clearCache];
+    }
 }
 
 - (void)dealloc {

@@ -121,6 +121,12 @@ static const NSUInteger kK93CBZMaxCacheBytes = 20 * 1024 * 1024; /* Strict < 20 
         return nil;
     }
     K93CBZEntry *entry = _entries[(NSUInteger)pageIndex];
+    mz_zip_archive_file_stat fstat;
+    if (!mz_zip_reader_file_stat(&_zip, entry.zipIndex, &fstat) ||
+        fstat.m_uncomp_size == 0 ||
+        fstat.m_uncomp_size > (32ULL * 1024ULL * 1024ULL)) {
+        return nil;
+    }
     size_t uncompSize = 0;
     void *ptr = mz_zip_reader_extract_to_heap(&_zip, entry.zipIndex, &uncompSize, 0);
     if (ptr == NULL || uncompSize == 0) {

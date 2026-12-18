@@ -1,5 +1,6 @@
 #include "K93MOBICore.h"
 
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -164,27 +165,29 @@ int k93_mobi_looks_like_win1251(const uint8_t *data, size_t len) {
     return 0;
 }
 
-#pragma mark - Header & EXTH Parsing
+/* ---------- Header & EXTH Parsing ---------- */
 
 static void k93_parse_exth(const uint8_t *r0, size_t r0_len, size_t exth_off, k93_mobi_info_t *info) {
-    if (exth_off + 12U > r0_len) return;
+    if (exth_off > r0_len || r0_len - exth_off < 12U) return;
     if (memcmp(r0 + exth_off, "EXTH", 4) != 0) return;
 
     uint32_t exth_len = k93_be32(r0 + exth_off + 4U);
     uint32_t rec_count = k93_be32(r0 + exth_off + 8U);
-    size_t exth_end = exth_off + (size_t)exth_len;
-    if (exth_end > r0_len || exth_len < 12U) {
+    size_t exth_end;
+    if (exth_len < 12U || (size_t)exth_len > r0_len - exth_off) {
         exth_end = r0_len;
+    } else {
+        exth_end = exth_off + (size_t)exth_len;
     }
 
     info->has_exth = 1;
     size_t pos = exth_off + 12U;
 
     for (uint32_t i = 0; i < rec_count; i++) {
-        if (pos + 8U > exth_end) break;
+        if (pos > exth_end || exth_end - pos < 8U) break;
         uint32_t rtype = k93_be32(r0 + pos);
         uint32_t rlen  = k93_be32(r0 + pos + 4U);
-        if (rlen < 8U || pos + (size_t)rlen > exth_end) break;
+        if (rlen < 8U || (size_t)rlen > exth_end - pos) break;
 
         const uint8_t *val = r0 + pos + 8U;
         size_t vlen = (size_t)rlen - 8U;
@@ -194,7 +197,9 @@ static void k93_parse_exth(const uint8_t *r0, size_t r0_len, size_t exth_off, k9
             if (!info->exth_author) {
                 info->exth_author = k93_dup_bytes(val, vlen);
                 info->exth_author_len = info->exth_author ? vlen : 0U;
-            } else {
+            } else if (vlen <= SIZE_MAX - 3U &&
+                       info->exth_author_len <= SIZE_MAX - 3U - vlen &&
+                       info->exth_author_len + 2U + vlen <= 65536U) {
                 size_t new_len = info->exth_author_len + 2U + vlen;
                 char *joined = (char *)malloc(new_len + 1U);
                 if (joined) {
@@ -292,7 +297,8 @@ k93_mobi_error_t k93_mobi_parse_headers(const uint8_t *file_data,
     out_info->records = recs;
 
     /* Record 0: PalmDOC header (at least 16 bytes) */
-    if (recs[0].length < 16U || (size_t)recs[0].offset + recs[0].length > file_len) {
+    if (recs[0].length < 16U || (size_t)recs[0].offset > file_len ||
+        (size_t)recs[0].length > file_len - (size_t)recs[0].offset) {
         k93_mobi_info_free(out_info);
         return K93_MOBI_ERR_INVALID_PDB;
     }
@@ -367,13 +373,14 @@ k93_mobi_error_t k93_mobi_parse_headers(const uint8_t *file_data,
     if (out_info->compression != K93_MOBI_COMP_NONE &&
         out_info->compression != K93_MOBI_COMP_PALMDOC &&
         out_info->compression != K93_MOBI_COMP_HUFFCDIC) {
+        k93_mobi_info_free(out_info);
         return K93_MOBI_ERR_UNSUPPORTED;
     }
 
     return K93_MOBI_OK;
 }
 
-#pragma mark - Trailing Extra Data Stripping
+/* ---------- Trailing Extra Data Stripping ---------- */
 
 static uint32_t k93_read_backward_vwi(const uint8_t *buf, size_t len) {
     /* MOBI trailing entry length is a backward-encoded variable-width integer
@@ -427,7 +434,7 @@ size_t k93_mobi_strip_trailing_data(const uint8_t *rec_data,
     return len;
 }
 
-#pragma mark - Dynamic Byte Buffer
+/* ---------- Dynamic Byte Buffer ---------- */
 
 typedef struct {
     uint8_t *data;
@@ -474,7 +481,7 @@ static int k93_bb_append_bytes(k93_bytebuf_t *bb, const uint8_t *src, size_t n) 
     return 0;
 }
 
-#pragma mark - PalmDOC LZ77 Decompression
+/* ---------- PalmDOC LZ77 Decompression ---------- */
 
 static k93_mobi_error_t k93_palmdoc_append(const uint8_t *src,
                                            size_t src_len,
@@ -521,7 +528,7 @@ k93_mobi_error_t k93_mobi_decompress_palmdoc(const uint8_t *src,
                                              size_t max_out_len,
                                              uint8_t **out_buf,
                                              size_t *out_len) {
-    if (!out_buf || !out_len) return K93_MOBI_ERR_CORRUPT;
+    if (!out_buf || !out_len || (!src && src_len > 0U)) return K93_MOBI_ERR_CORRUPT;
     *out_buf = NULL;
     *out_len = 0U;
 
@@ -529,7 +536,9 @@ k93_mobi_error_t k93_mobi_decompress_palmdoc(const uint8_t *src,
     memset(&bb, 0, sizeof(bb));
     bb.limit = (max_out_len > 0U) ? max_out_len : K93_MOBI_MAX_DECOMP_BYTES;
 
-    if (k93_bb_reserve(&bb, (src_len > 0U) ? src_len * 2U : 16U) != 0) {
+    size_t hint = (src_len > 0U && src_len <= bb.limit / 2U) ? (src_len * 2U) :
+                  ((src_len > 0U) ? bb.limit : 16U);
+    if (k93_bb_reserve(&bb, hint) != 0) {
         if (k93_bb_reserve(&bb, 64U) != 0) {
             return K93_MOBI_ERR_OOM;
         }
@@ -551,7 +560,7 @@ k93_mobi_error_t k93_mobi_decompress_palmdoc(const uint8_t *src,
     return K93_MOBI_OK;
 }
 
-#pragma mark - HuffCDIC Decompression
+/* ---------- HuffCDIC Decompression ---------- */
 
 typedef struct {
     const uint8_t *raw_ptr;
@@ -597,7 +606,8 @@ static k93_mobi_error_t k93_huffcdic_init(const uint8_t *file_data,
 
     /* Parse HUFF record */
     const k93_pdb_record_t *hrec = &info->records[info->huff_record_offset];
-    if ((size_t)hrec->offset + hrec->length > file_len || hrec->length < 24U) {
+    if (hrec->length < 24U || (size_t)hrec->offset > file_len ||
+        (size_t)hrec->length > file_len - (size_t)hrec->offset) {
         return K93_MOBI_ERR_CORRUPT;
     }
     const uint8_t *hdata = file_data + hrec->offset;
@@ -610,7 +620,9 @@ static k93_mobi_error_t k93_huffcdic_init(const uint8_t *file_data,
     uint32_t cache_off = k93_be32(hdata + 8);
     uint32_t base_off  = k93_be32(hdata + 12);
 
-    if ((size_t)cache_off + 256U * 4U > hlen || (size_t)base_off + 64U * 4U > hlen) {
+    if (hlen < 256U * 4U ||
+        (size_t)cache_off > hlen - 256U * 4U ||
+        (size_t)base_off > hlen - 64U * 4U) {
         return K93_MOBI_ERR_CORRUPT;
     }
 
@@ -641,7 +653,8 @@ static k93_mobi_error_t k93_huffcdic_init(const uint8_t *file_data,
 
     for (uint32_t c = 0; c < cdic_count; c++) {
         const k93_pdb_record_t *crec = &info->records[info->huff_record_offset + 1U + c];
-        if ((size_t)crec->offset + crec->length > file_len || crec->length < 16U) {
+        if (crec->length < 16U || (size_t)crec->offset > file_len ||
+            (size_t)crec->length > file_len - (size_t)crec->offset) {
             k93_huffcdic_free(hc);
             return K93_MOBI_ERR_CORRUPT;
         }
@@ -824,7 +837,7 @@ static k93_mobi_error_t k93_huffcdic_unpack_slice(k93_huffcdic_t *hc,
     return K93_MOBI_OK;
 }
 
-#pragma mark - Full Text Decompression
+/* ---------- Full Text Decompression ---------- */
 
 k93_mobi_error_t k93_mobi_decompress_text(const uint8_t *file_data,
                                           size_t file_len,
@@ -949,7 +962,7 @@ k93_mobi_error_t k93_mobi_decompress_text_prefix(const uint8_t *file_data,
     return K93_MOBI_OK;
 }
 
-#pragma mark - Image & Cover Extraction
+/* ---------- Image & Cover Extraction ---------- */
 
 int k93_mobi_get_image_record(const uint8_t *file_data,
                               size_t file_len,

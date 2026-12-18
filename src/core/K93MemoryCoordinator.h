@@ -1,4 +1,5 @@
 #import <Foundation/Foundation.h>
+#include <stdint.h>
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -18,6 +19,8 @@ typedef NS_ENUM(NSInteger, K93MemoryTier) {
  */
 FOUNDATION_EXPORT NSString * const K93MemoryCoordinatorDidTriggerTierNotification;
 FOUNDATION_EXPORT NSString * const K93MemoryCoordinatorTierKey;
+FOUNDATION_EXPORT NSString * const K93MemoryCoordinatorRSSBytesKey;
+FOUNDATION_EXPORT NSString * const K93MemoryCoordinatorDidExceedBudgetNotification;
 FOUNDATION_EXPORT NSString * const K93MemoryCoordinatorTrimCoversOnlyKey;
 FOUNDATION_EXPORT NSString * const K93MemoryCoordinatorCoverBudgetBytesKey;
 
@@ -37,8 +40,14 @@ typedef void (^K93MemoryTierHandlerBlock)(K93MemoryTier tier);
 @property (nonatomic, assign, readonly) K93MemoryTier lastTriggeredTier;
 @property (nonatomic, assign, readonly) NSUInteger warningCountInWindow;
 @property (nonatomic, assign, readonly) NSUInteger totalDispatchCount;
+@property (nonatomic, assign) uint64_t rssBudgetBytes;
 
 + (instancetype)sharedCoordinator;
+
+/* Live Mach resident memory telemetry (K93ApplianceKit v2.0.0 compatible). */
+- (uint64_t)currentRSSBytes;
+- (uint64_t)peakRSSBytes;
+- (void)resetPeakRSS;
 
 /* Installs UIApplication lifecycle and memory warning observers (idempotent). */
 - (void)startObserving;

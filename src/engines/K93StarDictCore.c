@@ -2,6 +2,7 @@
 #include "miniz.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,6 +13,7 @@
 #define K93_SD_MAX_BLOCK_BYTES    (64U * 1024U)
 #define K93_SD_MAX_ENTRY_BYTES    (2U * 1024U * 1024U)
 #define K93_SD_MAX_CACHED_DZ_CH   2048U
+#define K93_SD_MAX_GUNZIP_BYTES   (256ULL * 1024ULL * 1024ULL)
 
 struct k93_stardict {
     k93_stardict_ifo_t ifo;
@@ -508,6 +510,10 @@ k93_sd_error_t k93_stardict_gunzip_file(const char *gz_path,
         if (in_pos == in_len && !eof_reached) {
             in_len = fread(in_buf, 1, 16384U, fin);
             in_pos = 0;
+            if (ferror(fin)) {
+                rc = K93_SD_ERR_IO;
+                break;
+            }
             if (in_len < 16384U) {
                 eof_reached = 1;
             }
@@ -527,6 +533,10 @@ k93_sd_error_t k93_stardict_gunzip_file(const char *gz_path,
         in_pos += in_bytes;
 
         if (out_bytes > 0) {
+            if (total_out > K93_SD_MAX_GUNZIP_BYTES - (uint64_t)out_bytes) {
+                rc = K93_SD_ERR_DECOMPRESS;
+                break;
+            }
             if (fwrite(dict_buf + out_pos, 1, out_bytes, fout) != out_bytes) {
                 rc = K93_SD_ERR_IO;
                 break;
@@ -546,7 +556,9 @@ k93_sd_error_t k93_stardict_gunzip_file(const char *gz_path,
             if (t_have < 8U) {
                 t_have += fread(trailer + t_have, 1, 8U - t_have, fin);
             }
-            if (t_have == 8U) {
+            if (t_have != 8U) {
+                rc = K93_SD_ERR_DECOMPRESS;
+            } else {
                 uint32_t exp_crc = read_le32(trailer);
                 uint32_t exp_isize = read_le32(trailer + 4);
                 if (exp_crc != (uint32_t)crc || exp_isize != (uint32_t)(total_out & 0xFFFFFFFFULL)) {
@@ -775,7 +787,9 @@ static k93_sd_error_t load_sidecar_common(const char *sidecar_path,
     uint32_t entry_count = read_le32(header + 16);
     uint32_t stride_count = read_le32(header + 20);
 
-    uint32_t expected_sc = (entry_count + K93_STARDICT_STRIDE - 1U) / K93_STARDICT_STRIDE;
+    uint32_t expected_sc = (entry_count > 0U)
+        ? (((entry_count - 1U) / K93_STARDICT_STRIDE) + 1U)
+        : 0U;
     if (memcmp(header, magic, 4) != 0 ||
         ver != K93_SD_SIDECAR_VERSION ||
         stride != K93_STARDICT_STRIDE ||
@@ -866,12 +880,16 @@ static k93_sd_error_t parse_dictzip_header(k93_stardict_t *dict, const char *dz_
         }
         uint16_t slen = read_le16(sf + 2);
         long sf_data_start = ftell(fp);
-        if (sf_data_start + (long)slen > extra_end) {
+        if (sf_data_start < 0 || sf_data_start + (long)slen > extra_end) {
             fclose(fp);
             return K93_SD_ERR_INVALID_DICTZIP;
         }
 
         if (sf[0] == 'R' && sf[1] == 'A') {
+            if (found_ra) {
+                fclose(fp);
+                return K93_SD_ERR_INVALID_DICTZIP;
+            }
             if (slen < 6U) {
                 fclose(fp);
                 return K93_SD_ERR_INVALID_DICTZIP;
@@ -1153,6 +1171,7 @@ size_t k93_stardict_resident_bytes(const k93_stardict_t *dict) {
 
 static int read_word_at_offset(FILE *fp, uint32_t offset, char *out, size_t cap) {
     if (!out || cap == 0) return 0;
+    if ((uint64_t)offset > (uint64_t)LONG_MAX) return 0;
     if (fseek(fp, (long)offset, SEEK_SET) != 0) return 0;
     size_t n = 0;
     int ch;
@@ -1530,6 +1549,7 @@ static int get_dz_chunk_len(const k93_stardict_t *dict, FILE *fp, uint32_t chunk
 }
 
 static int sum_dz_prior_chunks(const k93_stardict_t *dict, FILE *fp, uint32_t start_chunk, uint64_t *out_offset) {
+    if (start_chunk > dict->dz_chcnt) return 0;
     uint64_t off = dict->dz_data_offset;
     if (dict->dz_chunk_lens) {
         for (uint32_t i = 0; i < start_chunk; i++) {
@@ -1574,7 +1594,8 @@ k93_sd_error_t k93_stardict_read_data(const k93_stardict_t *dict,
     }
 
     if (!dict->is_dictzip) {
-        if (fseek(fp, (long)offset, SEEK_SET) != 0 ||
+        if ((uint64_t)offset > (uint64_t)LONG_MAX ||
+            fseek(fp, (long)offset, SEEK_SET) != 0 ||
             fread(result, 1, size, fp) != size) {
             free(result);
             fclose(fp);
@@ -1590,12 +1611,14 @@ k93_sd_error_t k93_stardict_read_data(const k93_stardict_t *dict,
     /* RFC 1952 DictZip random-access inflate via miniz */
     uint32_t chlen = dict->dz_chlen;
     uint32_t start_chunk = offset / chlen;
-    uint32_t end_chunk = (offset + size - 1U) / chlen;
-    if (start_chunk >= dict->dz_chcnt || end_chunk >= dict->dz_chcnt) {
+    uint64_t end_byte = (uint64_t)offset + (uint64_t)size - 1ULL;
+    uint64_t end_chunk64 = end_byte / (uint64_t)chlen;
+    if (start_chunk >= dict->dz_chcnt || end_chunk64 >= (uint64_t)dict->dz_chcnt) {
         free(result);
         fclose(fp);
         return K93_SD_ERR_INVALID_DICTZIP;
     }
+    uint32_t end_chunk = (uint32_t)end_chunk64;
 
     uint64_t comp_off = 0;
     if (!sum_dz_prior_chunks(dict, fp, start_chunk, &comp_off)) {
@@ -1636,7 +1659,8 @@ k93_sd_error_t k93_stardict_read_data(const k93_stardict_t *dict,
             rc = K93_SD_ERR_IO;
             break;
         }
-        if (fseek(fp, (long)comp_off, SEEK_SET) != 0 ||
+        if (comp_off > (uint64_t)LONG_MAX ||
+            fseek(fp, (long)comp_off, SEEK_SET) != 0 ||
             fread(comp_buf, 1, clen, fp) != clen) {
             rc = K93_SD_ERR_IO;
             break;

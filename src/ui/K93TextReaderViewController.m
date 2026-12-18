@@ -5,6 +5,7 @@
 #import "K93Database.h"
 #import "K93SQLiteSchema.h"
 #import "K93MemoryCoordinator.h"
+#import "K93ReaderTelemetry.h"
 #import "K93Theme.h"
 #import "K93ReaderChrome.h"
 #import "K93SettingsPanel.h"
@@ -1331,11 +1332,16 @@ static void k93_appendRangeRectsFromCTFrame(CTFrameRef frame,
     CGContextFillRect(ctx, rect);
 
     if (self.paginator && self.paginator.totalPageCount > 0) {
+        double drawT0 = CACurrentMediaTime();
         /* Saved highlights & active selection render in flat CAShapeLayer overlays above */
         [self.paginator drawPageAtIndex:self.pageIndex
                               inContext:ctx
                                  bounds:self.bounds
                              highlights:@[]];
+        double drawMs = (CACurrentMediaTime() - drawT0) * 1000.0;
+        [K93ReaderTelemetry recordPageRenderFormat:@"Text"
+                                         pageIndex:self.pageIndex
+                                        durationMs:drawMs];
     }
 }
 
@@ -2020,6 +2026,7 @@ static void k93_appendRangeRectsFromCTFrame(CTFrameRef frame,
     (void)pageIndex;
     if (![pageView isKindOfClass:[K93TextPageView class]]) return;
     K93TextPageView *pv = (K93TextPageView *)pageView;
+    pv.paginator = nil;
     pv.selectionChapterIndex = -1;
     pv.selectionRange = NSMakeRange(NSNotFound, 0);
     pv.activeSearchHighlightTerm = nil;
@@ -2085,21 +2092,41 @@ static void k93_appendRangeRectsFromCTFrame(CTFrameRef frame,
     NSInteger targetChapter = MAX(0, self.book.currentChapter);
     K93TextLayoutConfig *cfg = [self buildLayoutConfigForViewport:vp];
 
+    double openT0 = CACurrentMediaTime();
+    NSString *fmtBadge = K93BookFormatBadgeTitle(self.book.format);
     __weak typeof(self) weakSelf = self;
     [K93CoreTextPaginator openBookAsync:self.book
                                database:[K93Database sharedDatabase]
                                  config:cfg
                           targetChapter:targetChapter
                              readyBlock:^(K93CoreTextPaginator *paginator, NSError *error) {
+        double openMs = (CACurrentMediaTime() - openT0) * 1000.0;
         __strong typeof(weakSelf) s = weakSelf;
         if (!s || s.openGeneration != gen) {
             [paginator cancelBackgroundPagination];
             return;
         }
         if (error || !paginator || paginator.totalPageCount <= 0) {
+            NSError *openErr = error ?: [NSError errorWithDomain:@"org.olekkut.k93reader.text"
+                                                            code:-1
+                                                        userInfo:@{NSLocalizedDescriptionKey: @"Unable to parse document."}];
+            [K93ReaderTelemetry recordBookOpenFormat:fmtBadge
+                                               title:s.book.title
+                                       fileSizeBytes:s.book.fileSize
+                                           pageCount:0
+                                          durationMs:openMs
+                                            cacheHit:NO
+                                               error:openErr];
             [s.loadingCard showErrorMessage:(error.localizedDescription ?: @"Unable to parse document.")];
             return;
         }
+        [K93ReaderTelemetry recordBookOpenFormat:fmtBadge
+                                           title:(paginator.document.title.length > 0 ? paginator.document.title : s.book.title)
+                                   fileSizeBytes:s.book.fileSize
+                                       pageCount:paginator.totalPageCount
+                                      durationMs:openMs
+                                        cacheHit:paginator.usedChapterCache
+                                           error:nil];
 
         s.paginator = paginator;
         s.document = paginator.document;
@@ -2150,10 +2177,16 @@ static void k93_appendRangeRectsFromCTFrame(CTFrameRef frame,
             [s reflowPreservingPosition];
         }
     } progressBlock:^(NSInteger totalPageCount, NSInteger paginatedChapters, NSInteger totalChapters, BOOL finished) {
-        (void)paginatedChapters;
-        (void)totalChapters;
         __strong typeof(weakSelf) s = weakSelf;
         if (!s || s.openGeneration != gen || !s.paginator) return;
+        if (finished) {
+            double layoutMs = (CACurrentMediaTime() - openT0) * 1000.0;
+            [K93ReaderTelemetry recordBookLayoutFormat:fmtBadge
+                                            totalPages:totalPageCount
+                                              chapters:(totalChapters > 0 ? totalChapters : paginatedChapters)
+                                            durationMs:layoutMs
+                                              cacheHit:s.paginator.usedChapterCache];
+        }
         [s handleBackgroundPaginationProgressWithTotalPages:totalPageCount finished:finished];
     }];
 }

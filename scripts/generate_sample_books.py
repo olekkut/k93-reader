@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 """
 Generate 4 rich, standards-compliant sample books for K93Reader Gate 2 & HIL testing:
   1. sample-guide.epub  - EPUB3/EPUB2 with cover, inline PNG, NCX+nav TOC, entities, Polish UTF-8
@@ -21,7 +21,7 @@ import zipfile
 import zlib
 from pathlib import Path
 
-DEFAULT_OUT_DIR = Path("build/sample-books")
+DEFAULT_OUT_DIR = Path.home() / "k93a-out/phase6-reader/sample-books"
 
 # Minimal 5x7 bitmap font for crisp pixel-rendered titles/numbers inside generated PNGs.
 FONT_5X7 = {

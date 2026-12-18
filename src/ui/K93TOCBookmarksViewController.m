@@ -246,6 +246,9 @@ static UIImage *k93_tocEmptyIcon(NSInteger segmentIndex) {
 
 - (void)dealloc {
     self.searchGeneration++;
+    _searchBar.delegate = nil;
+    _tableView.dataSource = nil;
+    _tableView.delegate = nil;
 }
 
 - (void)applyThemeStyling:(K93Theme *)theme {

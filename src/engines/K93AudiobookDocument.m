@@ -222,9 +222,12 @@ static void k93_mp4_parse_stbl(FILE *fp, int64_t start, int64_t end, K93MP4Track
                 uint32_t defSize = k93_be32(buf + 4);
                 uint32_t count = k93_be32(buf + 8);
                 if (count > 0 && count <= K93_MP4_MAX_SAMPLES) {
-                    track->defaultSampleSize = defSize;
-                    track->sampleCount = count;
-                    if (defSize == 0 && (int64_t)(12 + (uint64_t)count * 4) <= pLen) {
+                    if (defSize != 0) {
+                        free(track->sampleSizes);
+                        track->sampleSizes = NULL;
+                        track->defaultSampleSize = defSize;
+                        track->sampleCount = count;
+                    } else if ((int64_t)(12 + (uint64_t)count * 4) <= pLen) {
                         uint32_t *sizes = (uint32_t *)malloc(sizeof(uint32_t) * count);
                         if (sizes) {
                             for (uint32_t i = 0; i < count; i++) {
@@ -232,6 +235,8 @@ static void k93_mp4_parse_stbl(FILE *fp, int64_t start, int64_t end, K93MP4Track
                             }
                             free(track->sampleSizes);
                             track->sampleSizes = sizes;
+                            track->defaultSampleSize = 0;
+                            track->sampleCount = count;
                         }
                     }
                 }

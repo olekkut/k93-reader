@@ -933,9 +933,10 @@ static UIImage *K93DownsampleImageData(NSData *data, CGSize maxSize) {
         return NO;
     }
     if (oldPath.length > 0 && ![oldPath isEqualToString:newPath]) {
-        NSString *stdOld = oldPath.stringByStandardizingPath;
-        NSString *stdCovers = self.coversDirectory.stringByStandardizingPath;
-        if ([stdOld hasPrefix:stdCovers]) {
+        NSString *stdOld = [[oldPath stringByStandardizingPath] stringByResolvingSymlinksInPath];
+        NSString *stdCovers = [[self.coversDirectory stringByStandardizingPath] stringByResolvingSymlinksInPath];
+        NSString *coversPrefix = [stdCovers hasSuffix:@"/"] ? stdCovers : [stdCovers stringByAppendingString:@"/"];
+        if ([stdOld hasPrefix:coversPrefix]) {
             [[NSFileManager defaultManager] removeItemAtPath:oldPath error:nil];
         }
     }

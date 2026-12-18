@@ -185,7 +185,7 @@ int main(void) {
     if (rc != SQLITE_OK) {
         fprintf(stderr, "Migration error (%d): %s\n", rc, err);
     }
-    CHECK(rc == SQLITE_OK && k93_db_get_schema_version(db) == 6, "migration to v6 failed");
+    CHECK(rc == SQLITE_OK && k93_db_get_schema_version(db) == K93_DB_SCHEMA_VERSION, "migration to latest schema failed");
 
     verify_composite_primary_key(db);
     test_separate_en_pl_ru_keys(db);

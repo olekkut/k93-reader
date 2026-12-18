@@ -1,5 +1,6 @@
 #import "K93TiledDjVuView.h"
 #import "K93TiledPDFView.h"
+#import "K93ReaderTelemetry.h"
 #import <QuartzCore/QuartzCore.h>
 #import <math.h>
 
@@ -312,6 +313,7 @@
         return cancelled;
     };
 
+    double tileT0 = CACurrentMediaTime();
     CGImageRef tileImg = [doc createTileImageForPage:pageIdx
                                             cropRect:crop
                                       normalizedTile:normalizedTile
@@ -330,6 +332,10 @@
         CGContextScaleCTM(ctx, 1.0, -1.0);
         CGContextDrawImage(ctx, CGRectMake(0.0, 0.0, drawRect.size.width, drawRect.size.height), tileImg);
         CGContextRestoreGState(ctx);
+        double tileMs = (CACurrentMediaTime() - tileT0) * 1000.0;
+        [K93ReaderTelemetry recordPageRenderFormat:@"DjVu"
+                                         pageIndex:pageIdx
+                                        durationMs:tileMs];
     }
 
     CGImageRelease(tileImg);

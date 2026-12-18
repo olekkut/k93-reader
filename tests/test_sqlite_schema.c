@@ -430,11 +430,89 @@ static void test_v6_telemetry_opds_and_typography(sqlite3 *db) {
     exec_ok(db, "DELETE FROM books WHERE id IN (500, 501);");
 }
 
-static void test_fresh_v0_to_v6(const char *db_path, const char *backup_path, const char *corrupt_path) {
+static void test_v7_page_drawings(sqlite3 *db) {
+    /* 1. Verify page_drawings table and (book_id, page_index) index exist */
+    CHECK(query_int(db, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='page_drawings';") == 1,
+          "page_drawings table missing in v7");
+    CHECK(query_int(db, "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_page_drawings_book_page';") == 1,
+          "idx_page_drawings_book_page index missing in v7");
+
+    exec_ok(db,
+            "INSERT OR REPLACE INTO books(id, path, filename, title, author, format) "
+            "VALUES(700, '/var/mobile/Documents/K93Reader/v7-ink.pdf', 'v7-ink.pdf', 'V7 Ink PDF', 'Author V7', 2);");
+
+    /* Valid 2-point K93INK01 BLOB (20 bytes): magic + LE u32 count=2 + 2*(LE u16 x, y) */
+    const char *blob_hex = "4B3933494E4B3031020000000020004000C000A0";
+
+    /* Stroke 1: Pen (0xFF1565C0 = 4279592384) on page 0 */
+    exec_ok(db,
+            "INSERT INTO page_drawings("
+            "  book_id, page_index, tool, color_argb, width_norm, "
+            "  bbox_min_x, bbox_min_y, bbox_max_x, bbox_max_y, points_blob, created_at, updated_at"
+            ") VALUES(700, 0, 0, 4279592384, 0.0042, 0.125, 0.250, 0.750, 0.625, "
+            "X'4B3933494E4B3031020000000020004000C000A0', 1785000000.0, 1785000000.0);");
+    int id1 = query_int(db, "SELECT last_insert_rowid();");
+
+    /* Stroke 2: Highlighter on page 0 */
+    exec_ok(db,
+            "INSERT INTO page_drawings("
+            "  book_id, page_index, tool, color_argb, width_norm, "
+            "  bbox_min_x, bbox_min_y, bbox_max_x, bbox_max_y, points_blob, created_at, updated_at"
+            ") VALUES(700, 0, 1, 4292905472, 0.022, 0.10, 0.20, 0.80, 0.30, "
+            "X'4B3933494E4B3031020000000020004000C000A0', 1785000005.0, 1785000005.0);");
+
+    /* Stroke 3: Pen on page 1 */
+    exec_ok(db,
+            "INSERT INTO page_drawings("
+            "  book_id, page_index, tool, color_argb, width_norm, "
+            "  bbox_min_x, bbox_min_y, bbox_max_x, bbox_max_y, points_blob, created_at, updated_at"
+            ") VALUES(700, 1, 0, 4279966493, 0.0022, 0.05, 0.05, 0.95, 0.95, "
+            "X'4B3933494E4B3031020000000020004000C000A0', 1785000010.0, 1785000010.0);");
+
+    CHECK(query_int(db, "SELECT COUNT(*) FROM page_drawings WHERE book_id=700 AND page_index=0;") == 2,
+          "page 0 drawings count mismatch");
+    CHECK(query_int(db, "SELECT COUNT(*) FROM page_drawings WHERE book_id=700;") == 3,
+          "book drawings count mismatch");
+
+    /* Readback exact uint32 ARGB + BLOB type/length/bytes */
+    sqlite3_stmt *sel = NULL;
+    CHECK(sqlite3_prepare_v2(db,
+                             "SELECT tool, color_argb, width_norm, bbox_min_x, bbox_max_y, "
+                             "       typeof(points_blob), length(points_blob), hex(points_blob) "
+                             "FROM page_drawings WHERE id=?;",
+                             -1, &sel, NULL) == SQLITE_OK,
+          "prepare page_drawings select failed");
+    sqlite3_bind_int(sel, 1, id1);
+    CHECK(sqlite3_step(sel) == SQLITE_ROW, "expected row for pen stroke");
+    CHECK(sqlite3_column_int(sel, 0) == 0, "tool readback mismatch");
+    CHECK((uint32_t)(uint64_t)sqlite3_column_int64(sel, 1) == 0xFF1565C0U, "color_argb uint32 readback mismatch");
+    CHECK(fabs(sqlite3_column_double(sel, 2) - 0.0042) < 1e-6, "width_norm readback mismatch");
+    CHECK(fabs(sqlite3_column_double(sel, 3) - 0.125) < 1e-6, "bbox_min_x readback mismatch");
+    CHECK(fabs(sqlite3_column_double(sel, 4) - 0.625) < 1e-6, "bbox_max_y readback mismatch");
+    const unsigned char *btype = sqlite3_column_text(sel, 5);
+    int blen = sqlite3_column_int(sel, 6);
+    const unsigned char *bhex = sqlite3_column_text(sel, 7);
+    CHECK(btype != NULL && strcmp((const char *)btype, "blob") == 0, "points_blob must have BLOB affinity");
+    CHECK(blen == 20, "points_blob byte length mismatch");
+    CHECK(bhex != NULL && strcmp((const char *)bhex, blob_hex) == 0, "points_blob hex readback mismatch");
+    sqlite3_finalize(sel);
+
+    /* Delete page 0 drawings; page 1 drawing must remain */
+    exec_ok(db, "DELETE FROM page_drawings WHERE book_id=700 AND page_index=0;");
+    CHECK(query_int(db, "SELECT COUNT(*) FROM page_drawings WHERE book_id=700;") == 1,
+          "clear page 0 drawings failed");
+
+    /* ON DELETE CASCADE when deleting parent book */
+    exec_ok(db, "DELETE FROM books WHERE id=700;");
+    CHECK(query_int(db, "SELECT COUNT(*) FROM page_drawings WHERE book_id=700;") == 0,
+          "ON DELETE CASCADE failed for page_drawings");
+}
+
+static void test_fresh_v0_to_v7(const char *db_path, const char *backup_path, const char *corrupt_path) {
     sqlite3 *db = NULL;
     CHECK(sqlite3_open(db_path, &db) == SQLITE_OK && db != NULL, "sqlite3_open failed");
 
-    CHECK(K93_DB_SCHEMA_VERSION == 6, "K93_DB_SCHEMA_VERSION must be 6 in v0.7.0");
+    CHECK(K93_DB_SCHEMA_VERSION == 7, "K93_DB_SCHEMA_VERSION must be 7 in v1.0.0");
     CHECK(k93_db_get_schema_version(db) == 0, "fresh DB schema version must be 0");
 
     char err[512] = {0};
@@ -442,24 +520,25 @@ static void test_fresh_v0_to_v6(const char *db_path, const char *backup_path, co
     if (rc != SQLITE_OK) {
         fprintf(stderr, "Migration error (%d): %s\n", rc, err);
     }
-    CHECK(rc == SQLITE_OK, "first v0 -> v6 migration failed");
-    CHECK(k93_db_get_schema_version(db) == 6, "schema version after fresh migration must be 6");
+    CHECK(rc == SQLITE_OK, "first v0 -> v7 migration failed");
+    CHECK(k93_db_get_schema_version(db) == 7, "schema version after fresh migration must be 7");
 
     /* Idempotency */
     err[0] = '\0';
     rc = k93_db_apply_migrations(db, err, sizeof(err));
-    CHECK(rc == SQLITE_OK, "idempotent v6 migration failed");
-    CHECK(k93_db_get_schema_version(db) == 6, "schema version changed on idempotent migration");
+    CHECK(rc == SQLITE_OK, "idempotent v7 migration failed");
+    CHECK(k93_db_get_schema_version(db) == 7, "schema version changed on idempotent migration");
 
     char meta_ver[32] = {0};
     query_text(db, "SELECT value FROM schema_meta WHERE key='schema_version';", meta_ver, sizeof(meta_ver));
-    CHECK(strcmp(meta_ver, "6") == 0, "schema_meta schema_version must be '6'");
+    CHECK(strcmp(meta_ver, "7") == 0, "schema_meta schema_version must be '7'");
 
     test_chapter_cache_crud_and_cascade(db);
     test_audiobook_columns_and_dictionary_cache_crud(db);
     test_v4_audio_notes_playback_rate_and_backup(db, backup_path, corrupt_path);
     test_v5_collections_fonts_pdf_and_fts(db);
     test_v6_telemetry_opds_and_typography(db);
+    test_v7_page_drawings(db);
 
     sqlite3_close(db);
 }
@@ -547,8 +626,8 @@ static void test_upgrade_v1_to_v3(const char *db_path) {
     if (rc != SQLITE_OK) {
         fprintf(stderr, "v1 -> v3 migration error (%d): %s\n", rc, err);
     }
-    CHECK(rc == SQLITE_OK, "v1 -> v6 migration failed");
-    CHECK(k93_db_get_schema_version(db) == 6, "upgraded DB must be schema v6");
+    CHECK(rc == SQLITE_OK, "v1 -> v7 migration failed");
+    CHECK(k93_db_get_schema_version(db) == 7, "upgraded DB must be schema v7");
 
     /* Verify all pre-existing v1 rows survived intact */
     char title[128] = {0};
@@ -575,6 +654,7 @@ static void test_upgrade_v1_to_v3(const char *db_path) {
     test_v4_audio_notes_playback_rate_and_backup(db, NULL, NULL);
     test_v5_collections_fonts_pdf_and_fts(db);
     test_v6_telemetry_opds_and_typography(db);
+    test_v7_page_drawings(db);
 
     sqlite3_close(db);
 }
@@ -676,14 +756,14 @@ static void test_upgrade_v2_to_v3(const char *db_path) {
     if (rc != SQLITE_OK) {
         fprintf(stderr, "v2 -> v3 migration error (%d): %s\n", rc, err);
     }
-    CHECK(rc == SQLITE_OK, "v2 -> v6 migration failed");
-    CHECK(k93_db_get_schema_version(db) == 6, "upgraded v2 DB must be schema v6");
+    CHECK(rc == SQLITE_OK, "v2 -> v7 migration failed");
+    CHECK(k93_db_get_schema_version(db) == 7, "upgraded v2 DB must be schema v7");
 
     /* Re-run migration to confirm safe ALTER TABLE idempotency */
     err[0] = '\0';
     rc = k93_db_apply_migrations(db, err, sizeof(err));
-    CHECK(rc == SQLITE_OK, "idempotent v2 -> v6 re-migration failed");
-    CHECK(k93_db_get_schema_version(db) == 6, "schema version changed on idempotent re-migration");
+    CHECK(rc == SQLITE_OK, "idempotent v2 -> v7 re-migration failed");
+    CHECK(k93_db_get_schema_version(db) == 7, "schema version changed on idempotent re-migration");
 
     char meta_ver[32] = {0};
     char title[128] = {0};
@@ -694,7 +774,7 @@ static void test_upgrade_v2_to_v3(const char *db_path) {
     query_text(db, "SELECT label FROM bookmarks WHERE book_id=1;", bm_label, sizeof(bm_label));
     query_text(db, "SELECT note FROM highlights WHERE book_id=1;", hl_note, sizeof(hl_note));
 
-    CHECK(strcmp(meta_ver, "6") == 0, "schema_meta must be '6' after v2->v6");
+    CHECK(strcmp(meta_ver, "7") == 0, "schema_meta must be '7' after v2->v7");
     CHECK(strcmp(title, "V2 Classic") == 0, "v2 book title lost during v2->v3 migration");
     CHECK(query_int(db, "SELECT current_page FROM books WHERE id=1;") == 88, "v2 book progress lost");
     CHECK(strcmp(bm_label, "V2 Bookmark") == 0, "v2 bookmark lost during v2->v3 migration");
@@ -718,6 +798,7 @@ static void test_upgrade_v2_to_v3(const char *db_path) {
     test_v4_audio_notes_playback_rate_and_backup(db, NULL, NULL);
     test_v5_collections_fonts_pdf_and_fts(db);
     test_v6_telemetry_opds_and_typography(db);
+    test_v7_page_drawings(db);
 
     sqlite3_close(db);
 }
@@ -826,14 +907,14 @@ static void test_upgrade_v3_to_v4(const char *db_path) {
     if (rc != SQLITE_OK) {
         fprintf(stderr, "v3 -> v4 migration error (%d): %s\n", rc, err);
     }
-    CHECK(rc == SQLITE_OK, "v3 -> v6 migration failed");
-    CHECK(k93_db_get_schema_version(db) == 6, "upgraded v3 DB must be schema v6");
+    CHECK(rc == SQLITE_OK, "v3 -> v7 migration failed");
+    CHECK(k93_db_get_schema_version(db) == 7, "upgraded v3 DB must be schema v7");
 
     /* Confirm idempotency */
     err[0] = '\0';
     rc = k93_db_apply_migrations(db, err, sizeof(err));
-    CHECK(rc == SQLITE_OK, "idempotent v3 -> v6 re-migration failed");
-    CHECK(k93_db_get_schema_version(db) == 6, "schema version changed on v3->v6 re-migration");
+    CHECK(rc == SQLITE_OK, "idempotent v3 -> v7 re-migration failed");
+    CHECK(k93_db_get_schema_version(db) == 7, "schema version changed on v3->v7 re-migration");
 
     /* Confirm v3 data survived intact and v4 defaults populated */
     char title[128] = {0};
@@ -848,6 +929,7 @@ static void test_upgrade_v3_to_v4(const char *db_path) {
     test_v4_audio_notes_playback_rate_and_backup(db, NULL, NULL);
     test_v5_collections_fonts_pdf_and_fts(db);
     test_v6_telemetry_opds_and_typography(db);
+    test_v7_page_drawings(db);
     sqlite3_close(db);
 }
 
@@ -971,14 +1053,14 @@ static void test_upgrade_v4_to_v5(const char *db_path) {
     if (rc != SQLITE_OK) {
         fprintf(stderr, "v4 -> v5 migration error (%d): %s\n", rc, err);
     }
-    CHECK(rc == SQLITE_OK, "v4 -> v6 migration failed");
-    CHECK(k93_db_get_schema_version(db) == 6, "upgraded v4 DB must be schema v6");
+    CHECK(rc == SQLITE_OK, "v4 -> v7 migration failed");
+    CHECK(k93_db_get_schema_version(db) == 7, "upgraded v4 DB must be schema v7");
 
     /* Confirm idempotency */
     err[0] = '\0';
     rc = k93_db_apply_migrations(db, err, sizeof(err));
-    CHECK(rc == SQLITE_OK, "idempotent v4 -> v6 re-migration failed");
-    CHECK(k93_db_get_schema_version(db) == 6, "schema version changed on v4->v6 re-migration");
+    CHECK(rc == SQLITE_OK, "idempotent v4 -> v7 re-migration failed");
+    CHECK(k93_db_get_schema_version(db) == 7, "schema version changed on v4->v7 re-migration");
 
     /* Confirm v4 rows preserved intact + v5 FTS4 backfill populated library_fts automatically */
     CHECK(query_int(db, "SELECT COUNT(*) FROM books;") == 2, "v4 books row count lost");
@@ -994,6 +1076,7 @@ static void test_upgrade_v4_to_v5(const char *db_path) {
 
     test_v5_collections_fonts_pdf_and_fts(db);
     test_v6_telemetry_opds_and_typography(db);
+    test_v7_page_drawings(db);
     sqlite3_close(db);
 }
 
@@ -1147,14 +1230,14 @@ static void test_upgrade_v5_to_v6(const char *db_path) {
     if (rc != SQLITE_OK) {
         fprintf(stderr, "v5 -> v6 migration error (%d): %s\n", rc, err);
     }
-    CHECK(rc == SQLITE_OK, "v5 -> v6 migration failed");
-    CHECK(k93_db_get_schema_version(db) == 6, "upgraded v5 DB must be schema v6");
+    CHECK(rc == SQLITE_OK, "v5 -> v7 migration failed");
+    CHECK(k93_db_get_schema_version(db) == 7, "upgraded v5 DB must be schema v7");
 
     /* Confirm idempotency */
     err[0] = '\0';
     rc = k93_db_apply_migrations(db, err, sizeof(err));
-    CHECK(rc == SQLITE_OK, "idempotent v5 -> v6 re-migration failed");
-    CHECK(k93_db_get_schema_version(db) == 6, "schema version changed on v5->v6 re-migration");
+    CHECK(rc == SQLITE_OK, "idempotent v5 -> v7 re-migration failed");
+    CHECK(k93_db_get_schema_version(db) == 7, "schema version changed on v5->v7 re-migration");
 
     /* Confirm v5 rows survived intact and v6 defaults populated on existing book_settings */
     CHECK(query_int(db, "SELECT reading_status FROM books WHERE id=1;") == 2, "v5 book reading_status lost");
@@ -1172,6 +1255,199 @@ static void test_upgrade_v5_to_v6(const char *db_path) {
     CHECK(query_int(db, "SELECT COUNT(*) FROM book_collections WHERE book_id=1;") == 1, "v5 book_collections lost");
 
     test_v6_telemetry_opds_and_typography(db);
+    test_v7_page_drawings(db);
+    sqlite3_close(db);
+}
+
+static void test_upgrade_v6_to_v7(const char *db_path) {
+    sqlite3 *db = NULL;
+    CHECK(sqlite3_open(db_path, &db) == SQLITE_OK && db != NULL, "sqlite3_open (v6->v7) failed");
+
+    /* Construct an authentic v0.9.0 schema v6 database */
+    exec_ok(db,
+            "PRAGMA foreign_keys = ON;"
+            "CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+            "CREATE TABLE books ("
+            "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            "  path TEXT NOT NULL UNIQUE,"
+            "  filename TEXT NOT NULL,"
+            "  title TEXT NOT NULL,"
+            "  author TEXT NOT NULL DEFAULT '',"
+            "  language TEXT NOT NULL DEFAULT '',"
+            "  format INTEGER NOT NULL DEFAULT 0,"
+            "  file_size INTEGER NOT NULL DEFAULT 0,"
+            "  file_mtime REAL NOT NULL DEFAULT 0,"
+            "  partial_md5 TEXT NOT NULL DEFAULT '',"
+            "  cover_path TEXT NOT NULL DEFAULT '',"
+            "  total_pages INTEGER NOT NULL DEFAULT 0,"
+            "  current_page INTEGER NOT NULL DEFAULT 0,"
+            "  current_chapter INTEGER NOT NULL DEFAULT 0,"
+            "  char_offset INTEGER NOT NULL DEFAULT 0,"
+            "  progress REAL NOT NULL DEFAULT 0.0,"
+            "  last_opened REAL NOT NULL DEFAULT 0,"
+            "  added_at REAL NOT NULL DEFAULT 0,"
+            "  duration_sec REAL NOT NULL DEFAULT 0.0,"
+            "  last_position_sec REAL NOT NULL DEFAULT 0.0,"
+            "  playback_rate REAL NOT NULL DEFAULT 1.0,"
+            "  series_name TEXT NOT NULL DEFAULT '',"
+            "  series_index REAL NOT NULL DEFAULT 0.0,"
+            "  reading_status INTEGER NOT NULL DEFAULT 0,"
+            "  tags TEXT NOT NULL DEFAULT '',"
+            "  folder_relpath TEXT NOT NULL DEFAULT ''"
+            ");"
+            "CREATE TABLE bookmarks ("
+            "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            "  book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,"
+            "  page_index INTEGER NOT NULL DEFAULT 0,"
+            "  chapter_index INTEGER NOT NULL DEFAULT 0,"
+            "  char_offset INTEGER NOT NULL DEFAULT 0,"
+            "  label TEXT NOT NULL DEFAULT '',"
+            "  excerpt TEXT NOT NULL DEFAULT '',"
+            "  created_at REAL NOT NULL DEFAULT 0,"
+            "  timestamp_sec REAL NOT NULL DEFAULT -1.0"
+            ");"
+            "CREATE TABLE highlights ("
+            "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            "  book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,"
+            "  chapter_index INTEGER NOT NULL DEFAULT 0,"
+            "  char_offset INTEGER NOT NULL DEFAULT 0,"
+            "  char_length INTEGER NOT NULL DEFAULT 0,"
+            "  page_index INTEGER NOT NULL DEFAULT 0,"
+            "  selected_text TEXT NOT NULL DEFAULT '',"
+            "  note TEXT NOT NULL DEFAULT '',"
+            "  color_hex TEXT NOT NULL DEFAULT '#FFE58F',"
+            "  created_at REAL NOT NULL DEFAULT 0"
+            ");"
+            "CREATE TABLE book_settings ("
+            "  book_id INTEGER PRIMARY KEY REFERENCES books(id) ON DELETE CASCADE,"
+            "  theme_mode INTEGER NOT NULL DEFAULT 0,"
+            "  font_family TEXT NOT NULL DEFAULT 'Literata',"
+            "  font_size REAL NOT NULL DEFAULT 19.0,"
+            "  line_height REAL NOT NULL DEFAULT 1.45,"
+            "  margin_h REAL NOT NULL DEFAULT 44.0,"
+            "  margin_v REAL NOT NULL DEFAULT 36.0,"
+            "  text_alignment INTEGER NOT NULL DEFAULT 1,"
+            "  pdf_crop_mode INTEGER NOT NULL DEFAULT 3,"
+            "  reading_direction INTEGER NOT NULL DEFAULT 0,"
+            "  two_page_spread INTEGER NOT NULL DEFAULT 0,"
+            "  show_footer INTEGER NOT NULL DEFAULT 1,"
+            "  updated_at REAL NOT NULL DEFAULT 0,"
+            "  column_mode INTEGER NOT NULL DEFAULT 0,"
+            "  crop_mode INTEGER NOT NULL DEFAULT 3,"
+            "  odd_crop TEXT NOT NULL DEFAULT '',"
+            "  even_crop TEXT NOT NULL DEFAULT '',"
+            "  article_flow INTEGER NOT NULL DEFAULT 0,"
+            "  zoom_lock INTEGER NOT NULL DEFAULT 0,"
+            "  scan_contrast REAL NOT NULL DEFAULT 1.0,"
+            "  scan_white_clip INTEGER NOT NULL DEFAULT 255,"
+            "  ink_boldness INTEGER NOT NULL DEFAULT 0,"
+            "  hyphenation_enabled INTEGER NOT NULL DEFAULT 1,"
+            "  override_publisher_styles INTEGER NOT NULL DEFAULT 0,"
+            "  paragraph_spacing REAL NOT NULL DEFAULT 0.4,"
+            "  first_line_indent REAL NOT NULL DEFAULT 0.0,"
+            "  paired_audio_book_id INTEGER NOT NULL DEFAULT 0"
+            ");"
+            "CREATE TABLE chapter_cache ("
+            "  book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,"
+            "  file_mtime REAL NOT NULL,"
+            "  file_size INTEGER NOT NULL,"
+            "  font_key TEXT NOT NULL,"
+            "  viewport_key TEXT NOT NULL,"
+            "  chapter_page_counts_json TEXT NOT NULL DEFAULT '[]',"
+            "  total_pages INTEGER NOT NULL DEFAULT 0,"
+            "  toc_json TEXT NOT NULL DEFAULT '[]',"
+            "  updated_at REAL NOT NULL DEFAULT 0,"
+            "  PRIMARY KEY (book_id, file_mtime, file_size, font_key, viewport_key)"
+            ");"
+            "CREATE TABLE dictionary_cache ("
+            "  word TEXT NOT NULL,"
+            "  lang TEXT NOT NULL,"
+            "  phonetic TEXT NOT NULL DEFAULT '',"
+            "  definitions_json TEXT NOT NULL DEFAULT '[]',"
+            "  source TEXT NOT NULL DEFAULT '',"
+            "  updated_at REAL NOT NULL DEFAULT 0,"
+            "  PRIMARY KEY (word, lang)"
+            ");"
+            "CREATE TABLE audio_notes ("
+            "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            "  book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,"
+            "  timestamp_sec REAL NOT NULL DEFAULT 0.0,"
+            "  chapter_index INTEGER NOT NULL DEFAULT 0,"
+            "  chapter_title TEXT NOT NULL DEFAULT '',"
+            "  note TEXT NOT NULL DEFAULT '',"
+            "  created_at REAL NOT NULL DEFAULT 0"
+            ");"
+            "CREATE TABLE collections ("
+            "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            "  name TEXT NOT NULL UNIQUE,"
+            "  created_at REAL NOT NULL DEFAULT 0"
+            ");"
+            "CREATE TABLE book_collections ("
+            "  book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,"
+            "  collection_id INTEGER NOT NULL REFERENCES collections(id) ON DELETE CASCADE,"
+            "  PRIMARY KEY (book_id, collection_id)"
+            ");"
+            "CREATE TABLE custom_fonts ("
+            "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            "  family_name TEXT NOT NULL,"
+            "  style_name TEXT NOT NULL DEFAULT 'Regular',"
+            "  postscript_name TEXT NOT NULL UNIQUE,"
+            "  file_path TEXT NOT NULL UNIQUE,"
+            "  file_size INTEGER NOT NULL DEFAULT 0,"
+            "  added_at REAL NOT NULL DEFAULT 0"
+            ");"
+            "CREATE VIRTUAL TABLE library_fts USING fts4(entity_type, book_id, folded_text, tokenize=simple);"
+            "CREATE VIRTUAL TABLE active_book_fts USING fts4(chapter_idx, folded_body, tokenize=simple);"
+            "CREATE TABLE page_stat_data ("
+            "  book_id INTEGER NOT NULL,"
+            "  page INTEGER NOT NULL,"
+            "  start_ts INTEGER NOT NULL,"
+            "  duration_s INTEGER NOT NULL,"
+            "  total_pages INTEGER NOT NULL DEFAULT 0"
+            ");"
+            "CREATE INDEX idx_page_stat_start_ts ON page_stat_data(start_ts);"
+            "CREATE INDEX idx_page_stat_book_ts ON page_stat_data(book_id, start_ts);"
+            "CREATE TABLE custom_opds_feeds ("
+            "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            "  title TEXT NOT NULL,"
+            "  url TEXT NOT NULL UNIQUE,"
+            "  added_at INTEGER NOT NULL"
+            ");"
+            "INSERT INTO schema_meta(key, value) VALUES('schema_version', '6');"
+            "INSERT INTO books(id, path, filename, title, author, format, partial_md5, progress, reading_status) "
+            "  VALUES(1, '/var/mobile/Documents/K93Reader/v6-study.pdf', 'v6-study.pdf', 'V6 Study PDF', 'Author V6', 2, 'deadbeef0123456789abcdef01234567', 0.42, 1);"
+            "INSERT INTO page_stat_data(book_id, page, start_ts, duration_s, total_pages) "
+            "  VALUES(1, 10, 1781524800, 90, 200);"
+            "INSERT INTO custom_opds_feeds(title, url, added_at) "
+            "  VALUES('Standard Ebooks', 'https://standardebooks.org/feeds/atom/all', 1781524800);"
+            "PRAGMA user_version = 6;");
+
+    CHECK(k93_db_get_schema_version(db) == 6, "pre-upgrade DB must be schema v6");
+
+    char err[512] = {0};
+    int rc = k93_db_apply_migrations(db, err, sizeof(err));
+    if (rc != SQLITE_OK) {
+        fprintf(stderr, "v6 -> v7 migration error (%d): %s\n", rc, err);
+    }
+    CHECK(rc == SQLITE_OK, "v6 -> v7 migration failed");
+    CHECK(k93_db_get_schema_version(db) == 7, "upgraded v6 DB must be schema v7");
+
+    /* Confirm idempotency */
+    err[0] = '\0';
+    rc = k93_db_apply_migrations(db, err, sizeof(err));
+    CHECK(rc == SQLITE_OK, "idempotent v6 -> v7 re-migration failed");
+    CHECK(k93_db_get_schema_version(db) == 7, "schema version changed on v6->v7 re-migration");
+
+    /* Confirm v6 rows survived intact */
+    char title[128] = {0};
+    query_text(db, "SELECT title FROM books WHERE id=1;", title, sizeof(title));
+    CHECK(strcmp(title, "V6 Study PDF") == 0, "v6 book lost during v6->v7 migration");
+    CHECK(query_int(db, "SELECT SUM(duration_s) FROM page_stat_data WHERE book_id=1;") == 90,
+          "v6 page_stat_data lost during v6->v7 migration");
+    CHECK(query_int(db, "SELECT COUNT(*) FROM custom_opds_feeds;") == 1,
+          "v6 custom_opds_feeds lost during v6->v7 migration");
+
+    test_v7_page_drawings(db);
     sqlite3_close(db);
 }
 
@@ -1184,14 +1460,16 @@ int main(int argc, char **argv) {
     const char *upgrade_v5_db = (argc >= 7) ? argv[6] : ":memory:";
     const char *backup_db = (argc >= 8) ? argv[7] : NULL;
     const char *corrupt_db = (argc >= 9) ? argv[8] : NULL;
+    const char *upgrade_v6_db = (argc >= 10) ? argv[9] : ":memory:";
 
-    test_fresh_v0_to_v6(fresh_db, backup_db, corrupt_db);
+    test_fresh_v0_to_v7(fresh_db, backup_db, corrupt_db);
     test_upgrade_v1_to_v3(upgrade_v1_db);
     test_upgrade_v2_to_v3(upgrade_v2_db);
     test_upgrade_v3_to_v4(upgrade_v3_db);
     test_upgrade_v4_to_v5(upgrade_v4_db);
     test_upgrade_v5_to_v6(upgrade_v5_db);
+    test_upgrade_v6_to_v7(upgrade_v6_db);
 
-    printf("PASS: test_sqlite_schema (v0/v1/v2/v3/v4/v5->v6 preservation + page_stat_data + custom_opds_feeds + typography/pairing + FTS4 + sqlite3_backup)\n");
+    printf("PASS: test_sqlite_schema (v0/v1/v2/v3/v4/v5/v6->v7 preservation + page_drawings + page_stat_data + custom_opds_feeds + typography/pairing + FTS4 + sqlite3_backup)\n");
     return 0;
 }

@@ -92,21 +92,21 @@ static uint8_t *read_entire_file(const char *path, size_t *out_len) {
 
 static void test_extract_boundary(void) {
     char b[K93_MULTIPART_MAX_BOUNDARY];
-    CHECK(k93_multipart_extract_boundary(
+    CHECK(k93r_multipart_extract_boundary(
               "multipart/form-data; boundary=----WebKitFormBoundary7MA4YWxkTrZu0gW",
               b, sizeof(b)) == 0,
           "extract unquoted boundary");
     CHECK(strcmp(b, "----WebKitFormBoundary7MA4YWxkTrZu0gW") == 0, "boundary value mismatch");
 
-    CHECK(k93_multipart_extract_boundary(
+    CHECK(k93r_multipart_extract_boundary(
               "multipart/form-data; charset=utf-8; BOUNDARY=\"abc-123_XYZ\"",
               b, sizeof(b)) == 0,
           "extract quoted uppercase boundary");
     CHECK(strcmp(b, "abc-123_XYZ") == 0, "quoted boundary mismatch");
 
-    CHECK(k93_multipart_extract_boundary("application/json", b, sizeof(b)) < 0,
+    CHECK(k93r_multipart_extract_boundary("application/json", b, sizeof(b)) < 0,
           "non-multipart should fail");
-    CHECK(k93_multipart_extract_boundary("multipart/form-data; boundary=", b, sizeof(b)) < 0,
+    CHECK(k93r_multipart_extract_boundary("multipart/form-data; boundary=", b, sizeof(b)) < 0,
           "empty boundary should fail");
     g_tests_passed++;
 }
@@ -200,11 +200,11 @@ static void run_chunked_upload_test(const char *tmp_dir, size_t payload_len, siz
     for (size_t off = 0; off < body_len; off += feed_chunk_size) {
         size_t n = body_len - off;
         if (n > feed_chunk_size) n = feed_chunk_size;
-        st = k93_multipart_feed(p, body + off, n);
+        st = k93r_multipart_feed(p, body + off, n);
         CHECK(st == K93_MP_OK || st == K93_MP_DONE, "feed returned unexpected error");
     }
 
-    st = k93_multipart_finish(p);
+    st = k93r_multipart_finish(p);
     CHECK(st == K93_MP_DONE, "finish must return K93_MP_DONE");
     CHECK(k93_multipart_files_completed(p) == 1, "expected 1 completed file");
     CHECK(k93_multipart_last_file_bytes(p) == payload_len, "last_file_bytes mismatch");
@@ -243,10 +243,10 @@ static void test_truncated_upload_fails_and_cleans_up(const char *tmp_dir) {
     CHECK(p != NULL, "create failed");
 
     /* Feed only first half (missing closing boundary) */
-    k93_mp_status_t st = k93_multipart_feed(p, body, body_len / 2);
+    k93_mp_status_t st = k93r_multipart_feed(p, body, body_len / 2);
     CHECK(st == K93_MP_OK, "half feed should return OK");
 
-    st = k93_multipart_finish(p);
+    st = k93r_multipart_finish(p);
     CHECK(st == K93_MP_ERR_MALFORMED, "truncated finish must return ERR_MALFORMED");
     CHECK(k93_multipart_files_completed(p) == 0, "truncated file must not count as completed");
 
@@ -277,6 +277,21 @@ int main(void) {
 
     /* 65535-byte chunks (1 byte off from 64 KB) */
     run_chunked_upload_test(tmp_dir, 196608, 65535, "boundary64k.bin");
+
+    /* Truncated UTF-8 lead byte at boundary must not survive filename truncation */
+    {
+        char long_utf8[300];
+        memset(long_utf8, 'a', 199);
+        /* 3-byte UTF-8 sequence starting at offset 199 (straddles 200-byte cap) */
+        long_utf8[199] = (char)0xE2;
+        long_utf8[200] = (char)0x82;
+        long_utf8[201] = (char)0xAC;
+        long_utf8[202] = '\0';
+        char sanitized[201];
+        CHECK(k93_multipart_sanitize_filename(long_utf8, sanitized, sizeof(sanitized)) == 0,
+              "long UTF-8 sanitize failed");
+        CHECK(strlen(sanitized) == 199, "orphaned UTF-8 lead byte must be stripped on truncation");
+    }
 
     /* Truncated stream error & cleanup */
     test_truncated_upload_fails_and_cleans_up(tmp_dir);

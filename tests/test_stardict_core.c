@@ -554,9 +554,69 @@ static void test_dictzip_bundle_and_fallbacks(const char *tmp_dir) {
     free(idx_buf);
 }
 
+static void test_malformed_dictzip_and_gzip(const char *tmp_dir) {
+    /* 1. Truncated gzip missing 8-byte CRC/ISIZE trailer must fail */
+    char bad_gz[512], out_raw[512];
+    snprintf(bad_gz, sizeof(bad_gz), "%s/trunc_trailer.gz", tmp_dir);
+    snprintf(out_raw, sizeof(out_raw), "%s/trunc_trailer.out", tmp_dir);
+    write_gzip_file(bad_gz, (const uint8_t *)"hello stardict", 14);
+    struct stat st;
+    CHECK(stat(bad_gz, &st) == 0 && st.st_size > 12, "gzip test file stat failed");
+    FILE *tfp = fopen(bad_gz, "r+b");
+    CHECK(tfp != NULL, "fopen trunc gzip failed");
+    /* Strip last 4 bytes of gzip trailer */
+    uint8_t *buf = (uint8_t *)malloc((size_t)st.st_size);
+    CHECK(buf != NULL, "malloc trunc gzip failed");
+    CHECK(fread(buf, 1, (size_t)st.st_size, tfp) == (size_t)st.st_size, "fread trunc gzip failed");
+    fclose(tfp);
+    tfp = fopen(bad_gz, "wb");
+    CHECK(tfp != NULL, "rewrite trunc gzip failed");
+    CHECK(fwrite(buf, 1, (size_t)st.st_size - 4U, tfp) == (size_t)st.st_size - 4U, "fwrite trunc gzip failed");
+    fclose(tfp);
+    free(buf);
+    CHECK(k93_stardict_gunzip_file(bad_gz, out_raw) != K93_SD_OK,
+          "truncated gzip trailer must fail gunzip");
+
+    /* 2. Duplicate 'RA' DictZip FEXTRA subfields must be rejected cleanly */
+    char dup_ifo[512], dup_idx[512], dup_dz[512];
+    snprintf(dup_ifo, sizeof(dup_ifo), "%s/dup_ra.ifo", tmp_dir);
+    snprintf(dup_idx, sizeof(dup_idx), "%s/dup_ra.idx", tmp_dir);
+    snprintf(dup_dz, sizeof(dup_dz), "%s/dup_ra.dict.dz", tmp_dir);
+
+    FILE *df = fopen(dup_dz, "wb");
+    CHECK(df != NULL, "fopen dup_ra.dict.dz failed");
+    /* Gzip header with FEXTRA containing two 'RA' subfields (12 bytes each = 24 bytes) */
+    uint8_t dup_hdr[] = {
+        0x1f, 0x8b, 0x08, 0x04, 0, 0, 0, 0, 0, 0x03,
+        24, 0, /* XLEN = 24 */
+        'R', 'A', 8, 0, 1, 0, 0x00, 0x04, 1, 0, 4, 0,
+        'R', 'A', 8, 0, 1, 0, 0x00, 0x04, 1, 0, 4, 0,
+        0x03, 0x00, 0, 0, 0, 0, 0, 0, 0, 0
+    };
+    CHECK(fwrite(dup_hdr, 1, sizeof(dup_hdr), df) == sizeof(dup_hdr), "fwrite dup_ra.dict.dz failed");
+    fclose(df);
+
+    FILE *xf = fopen(dup_idx, "wb");
+    CHECK(xf != NULL, "fopen dup_ra.idx failed");
+    CHECK(fwrite("a\0", 1, 2, xf) == 2, "fwrite dup_ra word failed");
+    write_be32(xf, 0);
+    write_be32(xf, 1);
+    fclose(xf);
+
+    FILE *ff = fopen(dup_ifo, "wb");
+    CHECK(ff != NULL, "fopen dup_ra.ifo failed");
+    fprintf(ff, "StarDict's dict ifo file\nversion=2.4.2\nwordcount=1\nidxfilesize=10\nbookname=DupRA\n");
+    fclose(ff);
+
+    k93_stardict_t *bad_dict = NULL;
+    CHECK(k93_stardict_open(dup_ifo, &bad_dict) != K93_SD_OK && bad_dict == NULL,
+          "duplicate RA DictZip header must be rejected cleanly");
+}
+
 int main(int argc, char **argv) {
     const char *tmp_dir = (argc >= 2) ? argv[1] : "/tmp";
     test_ifo_and_strcmp();
     test_dictzip_bundle_and_fallbacks(tmp_dir);
+    test_malformed_dictzip_and_gzip(tmp_dir);
     return 0;
 }

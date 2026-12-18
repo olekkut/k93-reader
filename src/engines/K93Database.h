@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import "K93BookModel.h"
 #import "K93SQLiteSchema.h"
+#import "K93InkCore.h"
 
 FOUNDATION_EXPORT NSString *const K93DefaultDatabasePath;
 
@@ -11,6 +12,31 @@ FOUNDATION_EXPORT NSString *const K93DefaultDatabasePath;
 @property (nonatomic, copy) NSString *definitionsJSON;
 @property (nonatomic, copy) NSString *source;
 @property (nonatomic, assign) double updatedAt;
+@end
+
+@interface K93PageDrawing : NSObject <NSCopying>
+@property (nonatomic, assign) int64_t drawingId;
+@property (nonatomic, assign) int64_t bookId;
+@property (nonatomic, assign) NSInteger pageIndex;
+@property (nonatomic, assign) K93InkToolType tool;
+@property (nonatomic, assign) uint32_t colorARGB;
+@property (nonatomic, assign) CGFloat widthNorm;
+@property (nonatomic, assign) CGFloat bboxMinX;
+@property (nonatomic, assign) CGFloat bboxMinY;
+@property (nonatomic, assign) CGFloat bboxMaxX;
+@property (nonatomic, assign) CGFloat bboxMaxY;
+@property (nonatomic, copy) NSData *pointsBlob;
+@property (nonatomic, assign) double createdAt;
+@property (nonatomic, assign) double updatedAt;
+
+- (NSDictionary *)toJSONDictionary;
++ (instancetype)drawingFromJSONDictionary:(NSDictionary *)dict
+                            defaultBookId:(int64_t)defaultBookId
+                         defaultPageIndex:(NSInteger)defaultPageIndex;
+
+/* Bridges to C99 K93InkStrokeData (fillCStrokeData: heap-allocates outStroke->blob; caller frees via k93_ink_stroke_free_members). */
+- (BOOL)fillCStrokeData:(K93InkStrokeData *)outStroke;
++ (instancetype)drawingFromCStrokeData:(const K93InkStrokeData *)stroke;
 @end
 
 /*
@@ -34,6 +60,7 @@ FOUNDATION_EXPORT NSString *const K93DefaultDatabasePath;
 - (K93Book *)upsertBook:(K93Book *)book;
 - (K93Book *)bookForPath:(NSString *)filePath;
 - (K93Book *)bookForId:(int64_t)bookId;
+- (K93Book *)bookForPartialMD5:(NSString *)partialMD5;
 - (NSArray<K93Book *> *)allBooksSortedBy:(K93SortOrder)sortOrder searchQuery:(NSString *)query;
 - (BOOL)updateProgressForBookId:(int64_t)bookId
                     currentPage:(NSInteger)currentPage
@@ -222,5 +249,31 @@ FOUNDATION_EXPORT NSString *const K93DefaultDatabasePath;
 - (BOOL)resetAllReadingStats;
 - (BOOL)resetReadingStatsForBookId:(int64_t)bookId;
 - (BOOL)deleteReadingStatsForISODate:(NSString *)isoDate;
+
+#pragma mark - Vector Ink Page Drawings (Schema v7 / v1.0.0)
+- (NSArray<K93PageDrawing *> *)drawingsForBookId:(int64_t)bookId pageIndex:(NSInteger)pageIndex;
+- (NSArray<K93PageDrawing *> *)allDrawingsForBookId:(int64_t)bookId;
+- (NSArray<K93PageDrawing *> *)allDrawings;
+- (K93PageDrawing *)drawingForId:(int64_t)drawingId;
+- (K93PageDrawing *)insertDrawing:(K93PageDrawing *)drawing;
+- (K93PageDrawing *)insertDrawingForBookId:(int64_t)bookId
+                                 pageIndex:(NSInteger)pageIndex
+                                      tool:(K93InkToolType)tool
+                                 colorARGB:(uint32_t)colorARGB
+                                 widthNorm:(CGFloat)widthNorm
+                                pointsBlob:(NSData *)pointsBlob;
+- (BOOL)deleteDrawingWithId:(int64_t)drawingId;
+- (BOOL)deleteDrawingWithId:(int64_t)drawingId forBookId:(int64_t)bookId;
+- (BOOL)clearDrawingsForBookId:(int64_t)bookId pageIndex:(NSInteger)pageIndex;
+- (BOOL)clearAllDrawingsForBookId:(int64_t)bookId;
+- (NSInteger)drawingCountForBookId:(int64_t)bookId pageIndex:(NSInteger)pageIndex;
+
+/* JSON serialization/deserialization helpers for backups & Web Server API */
++ (NSData *)serializeDrawingsToJSONData:(NSArray<K93PageDrawing *> *)drawings;
++ (NSString *)serializeDrawingsToJSONString:(NSArray<K93PageDrawing *> *)drawings;
++ (NSArray<K93PageDrawing *> *)deserializeDrawingsFromJSONData:(NSData *)jsonData
+                                                 defaultBookId:(int64_t)defaultBookId;
++ (NSArray<K93PageDrawing *> *)deserializeDrawingsFromJSONString:(NSString *)jsonString
+                                                   defaultBookId:(int64_t)defaultBookId;
 
 @end

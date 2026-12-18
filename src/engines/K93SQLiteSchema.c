@@ -563,6 +563,26 @@ static const char *k93_migration_v6_finalize_sql =
     "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version', '6');"
     "PRAGMA user_version = 6;";
 
+static const char *k93_migration_v7_sql =
+    "CREATE TABLE IF NOT EXISTS page_drawings ("
+    "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+    "  book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,"
+    "  page_index INTEGER NOT NULL DEFAULT 0,"
+    "  tool INTEGER NOT NULL DEFAULT 0,"
+    "  color_argb INTEGER NOT NULL DEFAULT 4279308561,"
+    "  width_norm REAL NOT NULL DEFAULT 0.0035,"
+    "  bbox_min_x REAL NOT NULL DEFAULT 0.0,"
+    "  bbox_min_y REAL NOT NULL DEFAULT 0.0,"
+    "  bbox_max_x REAL NOT NULL DEFAULT 1.0,"
+    "  bbox_max_y REAL NOT NULL DEFAULT 1.0,"
+    "  points_blob BLOB NOT NULL,"
+    "  created_at REAL NOT NULL DEFAULT 0,"
+    "  updated_at REAL NOT NULL DEFAULT 0"
+    ");"
+    "CREATE INDEX IF NOT EXISTS idx_page_drawings_book_page ON page_drawings(book_id, page_index);"
+    "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version', '7');"
+    "PRAGMA user_version = 7;";
+
 static int k93_backfill_library_fts_v5(sqlite3 *db, char *err_buf, size_t err_cap) {
     int rc = k93_exec_sql(db, "DELETE FROM library_fts;", err_buf, err_cap);
     if (rc != SQLITE_OK) return rc;
@@ -581,77 +601,129 @@ static int k93_backfill_library_fts_v5(sqlite3 *db, char *err_buf, size_t err_ca
 
     /* 1. Backfill books */
     sqlite3_stmt *sel = NULL;
-    if (sqlite3_prepare_v2(db,
-                           "SELECT id, title, author, series_name, tags, filename FROM books;",
-                           -1, &sel, NULL) == SQLITE_OK) {
-        while (sqlite3_step(sel) == SQLITE_ROW) {
-            sqlite3_int64 book_id = sqlite3_column_int64(sel, 0);
-            const char *title = (const char *)sqlite3_column_text(sel, 1);
-            const char *author = (const char *)sqlite3_column_text(sel, 2);
-            const char *series = (const char *)sqlite3_column_text(sel, 3);
-            const char *tags = (const char *)sqlite3_column_text(sel, 4);
-            const char *fname = (const char *)sqlite3_column_text(sel, 5);
-            snprintf(raw_buf, sizeof(raw_buf), "%s %s %s %s %s",
-                     title ? title : "", author ? author : "",
-                     series ? series : "", tags ? tags : "", fname ? fname : "");
-            if (k93_fold_utf8(raw_buf, fold_buf, sizeof(fold_buf)) > 0) {
-                sqlite3_reset(ins);
-                sqlite3_bind_text(ins, 1, "book", -1, SQLITE_STATIC);
-                sqlite3_bind_int64(ins, 2, book_id);
-                sqlite3_bind_text(ins, 3, fold_buf, -1, SQLITE_TRANSIENT);
-                (void)sqlite3_step(ins);
+    rc = sqlite3_prepare_v2(db,
+                            "SELECT id, title, author, series_name, tags, filename FROM books;",
+                            -1, &sel, NULL);
+    if (rc != SQLITE_OK) {
+        k93_set_err(err_buf, err_cap, sqlite3_errmsg(db));
+        sqlite3_finalize(ins);
+        return rc;
+    }
+    int step_rc = SQLITE_OK;
+    while ((step_rc = sqlite3_step(sel)) == SQLITE_ROW) {
+        sqlite3_int64 book_id = sqlite3_column_int64(sel, 0);
+        const char *title = (const char *)sqlite3_column_text(sel, 1);
+        const char *author = (const char *)sqlite3_column_text(sel, 2);
+        const char *series = (const char *)sqlite3_column_text(sel, 3);
+        const char *tags = (const char *)sqlite3_column_text(sel, 4);
+        const char *fname = (const char *)sqlite3_column_text(sel, 5);
+        snprintf(raw_buf, sizeof(raw_buf), "%s %s %s %s %s",
+                 title ? title : "", author ? author : "",
+                 series ? series : "", tags ? tags : "", fname ? fname : "");
+        if (k93_fold_utf8(raw_buf, fold_buf, sizeof(fold_buf)) > 0) {
+            sqlite3_reset(ins);
+            sqlite3_bind_text(ins, 1, "book", -1, SQLITE_STATIC);
+            sqlite3_bind_int64(ins, 2, book_id);
+            sqlite3_bind_text(ins, 3, fold_buf, -1, SQLITE_TRANSIENT);
+            int irc = sqlite3_step(ins);
+            if (irc != SQLITE_DONE) {
+                k93_set_err(err_buf, err_cap, sqlite3_errmsg(db));
+                sqlite3_finalize(sel);
+                sqlite3_finalize(ins);
+                return irc;
             }
         }
-        sqlite3_finalize(sel);
+    }
+    sqlite3_finalize(sel);
+    if (step_rc != SQLITE_DONE) {
+        k93_set_err(err_buf, err_cap, sqlite3_errmsg(db));
+        sqlite3_finalize(ins);
+        return step_rc;
     }
 
     /* 2. Backfill highlights & notes */
     sel = NULL;
-    if (sqlite3_prepare_v2(db,
-                           "SELECT book_id, selected_text, note FROM highlights;",
-                           -1, &sel, NULL) == SQLITE_OK) {
-        while (sqlite3_step(sel) == SQLITE_ROW) {
-            sqlite3_int64 book_id = sqlite3_column_int64(sel, 0);
-            const char *sel_txt = (const char *)sqlite3_column_text(sel, 1);
-            const char *note_txt = (const char *)sqlite3_column_text(sel, 2);
-            if (sel_txt && k93_fold_utf8(sel_txt, fold_buf, sizeof(fold_buf)) > 0) {
-                sqlite3_reset(ins);
-                sqlite3_bind_text(ins, 1, "highlight", -1, SQLITE_STATIC);
-                sqlite3_bind_int64(ins, 2, book_id);
-                sqlite3_bind_text(ins, 3, fold_buf, -1, SQLITE_TRANSIENT);
-                (void)sqlite3_step(ins);
-            }
-            if (note_txt && k93_fold_utf8(note_txt, fold_buf, sizeof(fold_buf)) > 0) {
-                sqlite3_reset(ins);
-                sqlite3_bind_text(ins, 1, "note", -1, SQLITE_STATIC);
-                sqlite3_bind_int64(ins, 2, book_id);
-                sqlite3_bind_text(ins, 3, fold_buf, -1, SQLITE_TRANSIENT);
-                (void)sqlite3_step(ins);
+    rc = sqlite3_prepare_v2(db,
+                            "SELECT book_id, selected_text, note FROM highlights;",
+                            -1, &sel, NULL);
+    if (rc != SQLITE_OK) {
+        k93_set_err(err_buf, err_cap, sqlite3_errmsg(db));
+        sqlite3_finalize(ins);
+        return rc;
+    }
+    while ((step_rc = sqlite3_step(sel)) == SQLITE_ROW) {
+        sqlite3_int64 book_id = sqlite3_column_int64(sel, 0);
+        const char *sel_txt = (const char *)sqlite3_column_text(sel, 1);
+        const char *note_txt = (const char *)sqlite3_column_text(sel, 2);
+        if (sel_txt && k93_fold_utf8(sel_txt, fold_buf, sizeof(fold_buf)) > 0) {
+            sqlite3_reset(ins);
+            sqlite3_bind_text(ins, 1, "highlight", -1, SQLITE_STATIC);
+            sqlite3_bind_int64(ins, 2, book_id);
+            sqlite3_bind_text(ins, 3, fold_buf, -1, SQLITE_TRANSIENT);
+            int irc = sqlite3_step(ins);
+            if (irc != SQLITE_DONE) {
+                k93_set_err(err_buf, err_cap, sqlite3_errmsg(db));
+                sqlite3_finalize(sel);
+                sqlite3_finalize(ins);
+                return irc;
             }
         }
-        sqlite3_finalize(sel);
+        if (note_txt && k93_fold_utf8(note_txt, fold_buf, sizeof(fold_buf)) > 0) {
+            sqlite3_reset(ins);
+            sqlite3_bind_text(ins, 1, "note", -1, SQLITE_STATIC);
+            sqlite3_bind_int64(ins, 2, book_id);
+            sqlite3_bind_text(ins, 3, fold_buf, -1, SQLITE_TRANSIENT);
+            int irc = sqlite3_step(ins);
+            if (irc != SQLITE_DONE) {
+                k93_set_err(err_buf, err_cap, sqlite3_errmsg(db));
+                sqlite3_finalize(sel);
+                sqlite3_finalize(ins);
+                return irc;
+            }
+        }
+    }
+    sqlite3_finalize(sel);
+    if (step_rc != SQLITE_DONE) {
+        k93_set_err(err_buf, err_cap, sqlite3_errmsg(db));
+        sqlite3_finalize(ins);
+        return step_rc;
     }
 
     /* 3. Backfill audio_notes */
     sel = NULL;
-    if (sqlite3_prepare_v2(db,
-                           "SELECT book_id, chapter_title, note FROM audio_notes;",
-                           -1, &sel, NULL) == SQLITE_OK) {
-        while (sqlite3_step(sel) == SQLITE_ROW) {
-            sqlite3_int64 book_id = sqlite3_column_int64(sel, 0);
-            const char *chap = (const char *)sqlite3_column_text(sel, 1);
-            const char *note_txt = (const char *)sqlite3_column_text(sel, 2);
-            snprintf(raw_buf, sizeof(raw_buf), "%s %s",
-                     chap ? chap : "", note_txt ? note_txt : "");
-            if (k93_fold_utf8(raw_buf, fold_buf, sizeof(fold_buf)) > 0) {
-                sqlite3_reset(ins);
-                sqlite3_bind_text(ins, 1, "audio_note", -1, SQLITE_STATIC);
-                sqlite3_bind_int64(ins, 2, book_id);
-                sqlite3_bind_text(ins, 3, fold_buf, -1, SQLITE_TRANSIENT);
-                (void)sqlite3_step(ins);
+    rc = sqlite3_prepare_v2(db,
+                            "SELECT book_id, chapter_title, note FROM audio_notes;",
+                            -1, &sel, NULL);
+    if (rc != SQLITE_OK) {
+        k93_set_err(err_buf, err_cap, sqlite3_errmsg(db));
+        sqlite3_finalize(ins);
+        return rc;
+    }
+    while ((step_rc = sqlite3_step(sel)) == SQLITE_ROW) {
+        sqlite3_int64 book_id = sqlite3_column_int64(sel, 0);
+        const char *chap = (const char *)sqlite3_column_text(sel, 1);
+        const char *note_txt = (const char *)sqlite3_column_text(sel, 2);
+        snprintf(raw_buf, sizeof(raw_buf), "%s %s",
+                 chap ? chap : "", note_txt ? note_txt : "");
+        if (k93_fold_utf8(raw_buf, fold_buf, sizeof(fold_buf)) > 0) {
+            sqlite3_reset(ins);
+            sqlite3_bind_text(ins, 1, "audio_note", -1, SQLITE_STATIC);
+            sqlite3_bind_int64(ins, 2, book_id);
+            sqlite3_bind_text(ins, 3, fold_buf, -1, SQLITE_TRANSIENT);
+            int irc = sqlite3_step(ins);
+            if (irc != SQLITE_DONE) {
+                k93_set_err(err_buf, err_cap, sqlite3_errmsg(db));
+                sqlite3_finalize(sel);
+                sqlite3_finalize(ins);
+                return irc;
             }
         }
-        sqlite3_finalize(sel);
+    }
+    sqlite3_finalize(sel);
+    if (step_rc != SQLITE_DONE) {
+        k93_set_err(err_buf, err_cap, sqlite3_errmsg(db));
+        sqlite3_finalize(ins);
+        return step_rc;
     }
 
     sqlite3_finalize(ins);
@@ -929,6 +1001,23 @@ int k93_db_apply_migrations(sqlite3 *db, char *err_buf, size_t err_cap) {
         }
     }
 
+    if (version < 7) {
+        rc = k93_exec_sql(db, "BEGIN IMMEDIATE;", err_buf, err_cap);
+        if (rc != SQLITE_OK) return rc;
+
+        rc = k93_exec_sql(db, k93_migration_v7_sql, err_buf, err_cap);
+        if (rc != SQLITE_OK) {
+            (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+            return rc;
+        }
+
+        rc = k93_exec_sql(db, "COMMIT;", err_buf, err_cap);
+        if (rc != SQLITE_OK) {
+            (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+            return rc;
+        }
+    }
+
     return SQLITE_OK;
 }
 
@@ -1018,6 +1107,9 @@ int k93_db_backup_file(sqlite3 *src_db, const char *dest_path, char *err_buf, si
 }
 
 int k93_db_verify_integrity(const char *sqlite_path, char *err_buf, size_t err_cap) {
+    if (err_buf && err_cap > 0) {
+        err_buf[0] = '\0';
+    }
     if (sqlite_path == NULL || sqlite_path[0] == '\0') {
         k93_set_err(err_buf, err_cap, "sqlite_path is empty");
         return SQLITE_MISUSE;
@@ -1593,7 +1685,8 @@ int k93_db_query_daily_reading_stats(sqlite3 *db,
         k93_set_err(err_buf, err_cap, sqlite3_errmsg(db));
         return rc;
     }
-    sqlite3_bind_int(stmt, 1, (int)limit);
+    sqlite3_int64 limit64 = (limit > (size_t)INT32_MAX) ? (sqlite3_int64)INT32_MAX : (sqlite3_int64)limit;
+    sqlite3_bind_int64(stmt, 1, limit64);
     size_t count = 0;
     while (sqlite3_step(stmt) == SQLITE_ROW && count < limit) {
         K93DailyStatBucket *b = &out_buckets[count++];

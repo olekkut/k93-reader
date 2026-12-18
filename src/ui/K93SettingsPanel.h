@@ -9,17 +9,22 @@
 NS_ASSUME_NONNULL_BEGIN
 
 /*
- * Primary Reader Sheet: Themes & Settings (Blueprint Section 2.4 & 3.1).
+ * Primary Reader Sheet: Themes & Settings (v1.0.0).
  * 542 x 268 px bottom floating specular glass card, centered 16 px above bottom edge,
- * backed by a one-shot K93FrostedBackdrop freed immediately on dismiss or rotation.
+ * with clearScrim = YES (0% dim, 100% sharp unblurred book page behind the card) and
+ * clipped card-only frosted backdrop freed immediately on dismiss or rotation.
  *
  * Row 1 (44 px): [ A- | A+ ] stepper (or [ Fit Width | Fit Page ] on PDF/DjVu/CBZ),
- *                quick pills [ Scroll ] & [ Night ], circular Close button.
+ *                quick pills [ Scroll ] & [ Line Guide ], circular Close button.
  * Row 2 (36 px): Full-width brightness slider (UIScreen.mainScreen.brightness) + sun glyphs.
  * Row 3 (68 px): Five integer-snapped 94 x 68 px visual Aa theme preview cards.
- * Row 4 (44 px): [ Line Guide: Off/Low/Med/High ] trigger + wide [ Customize ] button.
+ * Row 4 (44 px): Wide [ Customize ] button.
  */
 @interface K93SettingsPanel : K93OverlayViewController
+
+@property (nonatomic, strong, readonly) UIButton *scrollToggleButton;
+@property (nonatomic, strong, readonly) UIButton *lineGuideButton;
+@property (nonatomic, strong, readonly) UIButton *customizeButton;
 
 @property (nonatomic, copy, nullable) K93SettingsChangedBlock onSettingsChanged;
 

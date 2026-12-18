@@ -1,20 +1,22 @@
 #!/usr/bin/env python3
 """
-Host x86_64 Unit Test Suite for K93Reader v0.9.0 (Gate 2 Verification).
+Host x86_64 Unit Test Suite for K93Reader v1.1.0 (Gate 2 Verification).
 
 Compiles and runs all portable C modules under `-std=c99 -Wall -Wextra -Werror`
-(serialized with `flock /tmp/k93-reader-build.lock`), tests synthetic fixtures for
+(serialized with `flock /tmp/k93-kit-build.lock`), tests synthetic fixtures for
 every format (FB2, FB2.ZIP, MOBI PalmDOC + HuffCDIC + DRM, RTF Win1251 + 2.5MB \\pict,
-HTML, DOCX, TextEncoding, EPUB, CBZ, partialMD5, multipart, SQLite3 v0/v1/v2/v3/v4/v5->v6,
-Mozilla Root CA bundle integrity, K93CenterHTML+JS size/zero-CDN/zero-box-shadow, Center
-security/exports, K93ArticleFlow, K93SFNTValidator, k93_fold_utf8 + FTS4 MATCH,
-K93StarDictCore DictZip/Stride-64, K93ReadingStats 120s dwell/50-turn ring/90-day streaks +
-selective day/book/all reset, K93TapZoneConfig 4 profiles, PDF manual crop regression, and
-per-language (word, lang) dictionary_cache isolation), enforces all 7 v0.8.0 automated static
-gates (Anti-Slop Unicode, Zero-Blur UIVisualEffectView, Zero Drop Shadows, Static non-fvar
-OFL Fonts, Privacy, CATiledLayer teardown safety, K93CenterHTML+JS), and automatically
-exercises any real test books present in `$K93_REAL_BOOKS_DIR (optional)` (read-only,
-never copied).
+HTML, DOCX, TextEncoding, EPUB, CBZ, partialMD5, multipart, SQLite3 v0..v6->v7,
+Mozilla Root CA bundle integrity + PEM validator, K93CenterHTML+JS Web Server + Browser Reader,
+Center security/exports, K93ArticleFlow, K93SFNTValidator, k93_fold_utf8 + FTS4 MATCH,
+K93StarDictCore DictZip/Stride-64, K93ReadingStats, K93TapZoneConfig, PDF manual crop,
+per-language dictionary_cache isolation, K93InkCore vector ink, K93DiscoverCore multi-source
+catalogs + magic-byte validation, K93KOReaderServer local OPDS + kosync, and K93ApplianceKit
+v2.0.0 Telemetry JSONL persistence/redaction/HTTP pull + SecretStore AES-256-GCM migration),
+enforces all 10 automated static & portability gates (Anti-Slop Unicode, Zero-Blur
+UIVisualEffectView, Zero Drop Shadows, CATiledLayer teardown safety, Static non-fvar OFL
+Fonts, Privacy, K93CenterHTML+JS, Zero UIAlertController/iOS 8 API, K93WheelRollerView/Zero
+UIPickerView, and Cross-Platform Pure-C99 Boundary Gate), and automatically exercises any
+real test books present in `$HOME/k93a-private/real-books-test/` (read-only, never copied).
 """
 
 import base64
@@ -31,10 +33,11 @@ from pathlib import Path
 
 HOME = Path.home()
 REPO = Path(__file__).resolve().parent.parent
-SAMPLES = Path(os.environ.get("K93_SAMPLES_DIR", str(ROOT / "build/sample-books")))
-REAL_BOOKS = Path(os.environ.get("K93_REAL_BOOKS_DIR", str(ROOT / "build/corpus")))
-DJVU_HOST = Path(os.environ.get("K93_DJVU_HOST_DIR", str(HOME / "local-private/tools/djvulibre-host")))
-BUILD_LOCK = "/tmp/k93-reader-build.lock"
+SAMPLES = Path(os.environ.get("K93_SAMPLES_DIR", str(HOME / "k93a-out/phase6-reader/sample-books")))
+REAL_BOOKS = Path(os.environ.get("K93_REAL_BOOKS_DIR", str(HOME / "k93a-private/real-books-test")))
+DJVU_HOST = Path(os.environ.get("K93_DJVU_HOST_DIR", str(HOME / "k93a-private/tools/djvulibre-host")))
+K93_KIT_DIR = Path(os.environ.get("K93_KIT_DIR", str(REPO.parent / "k93-appliance-kit")))
+BUILD_LOCK = "/tmp/k93-kit-build.lock"
 
 ANTI_SLOP_DIRS = ("src/ui", "src/net", "src/app", "src/core")
 ANTI_SLOP_EXTS = {".h", ".m", ".c", ".mm"}
@@ -185,7 +188,7 @@ def verify_sqlite_schema_py(db_path: Path, label: str = "fresh"):
     conn = sqlite3.connect(str(db_path))
     cur = conn.cursor()
     user_ver = cur.execute("PRAGMA user_version").fetchone()[0]
-    assert user_ver == 6, f"Expected PRAGMA user_version == 6, got {user_ver}"
+    assert user_ver == 7, f"Expected PRAGMA user_version == 7, got {user_ver}"
 
     tables = {
         row[0]
@@ -208,6 +211,7 @@ def verify_sqlite_schema_py(db_path: Path, label: str = "fresh"):
         "dictionary_cache",
         "highlights",
         "library_fts",
+        "page_drawings",
         "page_stat_data",
         "schema_meta",
     }
@@ -256,12 +260,22 @@ def verify_sqlite_schema_py(db_path: Path, label: str = "fresh"):
         f"Missing custom_opds_feeds columns in {label}: {expected_opds_cols - opds_cols}"
     )
 
+    pd_cols = {row[1] for row in cur.execute("PRAGMA table_info(page_drawings)").fetchall()}
+    expected_pd_cols = {
+        "id", "book_id", "page_index", "tool", "color_argb", "width_norm",
+        "bbox_min_x", "bbox_min_y", "bbox_max_x", "bbox_max_y",
+        "points_blob", "created_at", "updated_at",
+    }
+    assert expected_pd_cols.issubset(pd_cols), (
+        f"Missing page_drawings columns in {label}: {expected_pd_cols - pd_cols}"
+    )
+
     integ = cur.execute("PRAGMA integrity_check").fetchone()[0]
     assert integ == "ok", f"SQLite integrity_check failed: {integ}"
     conn.close()
     print(
         f"PASS: sqlite3 schema inspection ({label}: v{user_ver}, {len(tables)} tables, "
-        f"v6 page_stat_data + custom_opds_feeds + typography/pairing + FTS4 present, integrity=ok)"
+        f"v7 page_drawings + page_stat_data + custom_opds_feeds + typography/pairing + FTS4 present, integrity=ok)"
     )
 
 
@@ -356,9 +370,9 @@ def verify_zero_blur_gate(repo_root: Path = REPO) -> int:
     blur_re = re.compile(r"\b(?:UIVisualEffectView|UIBlurEffect|UIBlurEffectStyle)\b")
     violations = []
     files_scanned = 0
-    ui_dir = repo_root / "src/ui"
-    if ui_dir.is_dir():
-        for path in sorted(ui_dir.rglob("*")):
+    src_dir = repo_root / "src"
+    if src_dir.is_dir():
+        for path in sorted(src_dir.rglob("*")):
             if not path.is_file() or path.suffix.lower() not in ANTI_SLOP_EXTS:
                 continue
             files_scanned += 1
@@ -374,14 +388,14 @@ def verify_zero_blur_gate(repo_root: Path = REPO) -> int:
     if violations:
         print(
             f"FAIL: Zero-Blur Gate found {len(violations)} UIVisualEffectView/UIBlurEffect occurrence(s) "
-            f"across {files_scanned} files in src/ui/:",
+            f"across {files_scanned} files in src/:",
             file=sys.stderr,
         )
         for v in violations:
             print(f"  {v}", file=sys.stderr)
         sys.exit(1)
 
-    print(f"PASS: Zero-Blur Gate (0 UIVisualEffectView/UIBlurEffect uses across {files_scanned} files in src/ui/)")
+    print(f"PASS: Zero-Blur Gate (0 UIVisualEffectView/UIBlurEffect uses across {files_scanned} files in src/)")
     return files_scanned
 
 
@@ -578,7 +592,7 @@ def verify_privacy_gate(repo_root: Path = REPO) -> int:
             for lineno, line in enumerate(text.splitlines(), 1):
                 if user_home_str in line:
                     violations.append(f"{rel_path}:{lineno}: private home path leaked")
-                if rel_root == "src" and "local-private" in line:
+                if rel_root == "src" and "k93a-private" in line:
                     violations.append(f"{rel_path}:{lineno}: private directory reference in src/")
                 for bname in forbidden_book_names:
                     if bname in line:
@@ -615,7 +629,9 @@ def verify_center_html_gate(repo_root: Path = REPO, tmp_dir: Path | None = None)
 
 
 def verify_zero_alert_ios8_api_gate(repo_root: Path = REPO) -> int:
-    forbidden_re = re.compile(r"\b(?:UIAlertController|kCGImageSourceSubsampleFactor)\b")
+    forbidden_re = re.compile(
+        r"\b(?:UIAlertController|kCGImageSourceSubsampleFactor|loadViewIfNeeded|viewIfLoaded)\b"
+    )
     violations = []
     files_scanned = 0
     src_dir = repo_root / "src"
@@ -644,10 +660,183 @@ def verify_zero_alert_ios8_api_gate(repo_root: Path = REPO) -> int:
         sys.exit(1)
 
     print(
-        f"PASS: Zero UIAlertController & iOS 8 API Gate (0 UIAlertController and "
-        f"0 kCGImageSourceSubsampleFactor uses across {files_scanned} files in src/)"
+        f"PASS: Zero UIAlertController & iOS 8 API Gate (0 UIAlertController/loadViewIfNeeded/"
+        f"viewIfLoaded/kCGImageSourceSubsampleFactor uses across {files_scanned} files in src/)"
     )
     return files_scanned
+
+
+def verify_wheel_roller_gate(repo_root: Path = REPO) -> int:
+    forbidden_re = re.compile(r"\b(?:UIPickerView|K93ThemedWheelPickerView)\b")
+    violations = []
+    files_scanned = 0
+    src_dir = repo_root / "src"
+    if src_dir.is_dir():
+        for path in sorted(src_dir.rglob("*")):
+            if not path.is_file() or path.suffix.lower() not in ANTI_SLOP_EXTS:
+                continue
+            files_scanned += 1
+            text = path.read_text(encoding="utf-8")
+            rel_path = path.relative_to(repo_root)
+            for lineno, line in enumerate(text.splitlines(), 1):
+                m = forbidden_re.search(line)
+                if m:
+                    violations.append(
+                        f"{rel_path}:{lineno}: forbidden picker symbol {m.group(0)!r} in {line.strip()[:120]}"
+                    )
+
+    hdr = repo_root / "src/ui/K93OverlayViewController.h"
+    imp = repo_root / "src/ui/K93OverlayViewController.m"
+    if not hdr.is_file() or not imp.is_file():
+        violations.append("Missing src/ui/K93OverlayViewController.{h,m}")
+    else:
+        hdr_txt = hdr.read_text(encoding="utf-8")
+        imp_txt = imp.read_text(encoding="utf-8")
+        if "@interface K93WheelRollerView : UIView" not in hdr_txt:
+            violations.append("src/ui/K93OverlayViewController.h missing @interface K93WheelRollerView : UIView")
+        if "K93WheelRollerView *pickerView" not in hdr_txt:
+            violations.append("src/ui/K93OverlayViewController.h missing K93WheelRollerView *pickerView property")
+        for req_sym in (
+            "@implementation K93WheelRollerView",
+            "pickerSelectionHighlightView",
+            "UIScrollViewDecelerationRateFast",
+            "scrollViewWillEndDragging:",
+            "scrollViewDidScroll:",
+            "didSelectRowAtIndexPath:",
+        ):
+            if req_sym not in imp_txt:
+                violations.append(f"src/ui/K93OverlayViewController.m missing required K93WheelRollerView token {req_sym!r}")
+
+    if violations:
+        print(
+            f"FAIL: K93WheelRollerView & Zero UIPickerView Gate found {len(violations)} violation(s) "
+            f"across {files_scanned} files in src/:",
+            file=sys.stderr,
+        )
+        for v in violations:
+            print(f"  {v}", file=sys.stderr)
+        sys.exit(1)
+
+    print(
+        f"PASS: K93WheelRollerView & Zero UIPickerView Gate (0 UIPickerView/K93ThemedWheelPickerView uses "
+        f"across {files_scanned} files in src/, K93WheelRollerView verified)"
+    )
+    return files_scanned
+
+
+def verify_pure_c99_boundary_gate(repo_root: Path = REPO, tmp_dir: Path | None = None) -> int:
+    """
+    Cross-Platform Pure-C99 Boundary Gate:
+    Verifies every `.c` core module in `src/core/`, `src/engines/`, and `src/net/`
+    (plus its paired `.h` header) contains zero Apple/UIKit/ObjC headers or syntax,
+    and compiles standalone on Linux x86_64 Clang (and GCC when installed) with
+    `-std=c99 -Wall -Wextra -Werror`.
+    """
+    apple_hdr_re = re.compile(
+        r"^\s*#\s*(?:import\b|include\s*[<\"](?:"
+        r"UIKit|Foundation|CoreFoundation|CoreGraphics|CoreText|QuartzCore|"
+        r"ImageIO|AVFoundation|CFNetwork|Security|Accelerate|MobileCoreServices|"
+        r"MediaPlayer|CommonCrypto|objc|mach|TargetConditionals"
+        r")[/>.\"])",
+        re.IGNORECASE,
+    )
+    objc_kw_re = re.compile(r"^\s*@(?:interface|implementation|protocol|property|class)\b")
+
+    c_dirs = ("src/core", "src/engines", "src/net", "src/ui")
+    c_files: list[Path] = []
+    for rel_dir in c_dirs:
+        base = repo_root / rel_dir
+        if base.is_dir():
+            c_files.extend(sorted(p for p in base.glob("*.c") if p.is_file()))
+
+    if not c_files:
+        print("FAIL: Pure-C99 Boundary Gate found 0 .c files in src/{core,engines,net}/", file=sys.stderr)
+        sys.exit(1)
+
+    violations: list[str] = []
+    for c_path in c_files:
+        check_paths = [c_path]
+        h_path = c_path.with_suffix(".h")
+        if h_path.is_file():
+            check_paths.append(h_path)
+        for path in check_paths:
+            rel = path.relative_to(repo_root)
+            for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                if apple_hdr_re.search(line):
+                    violations.append(f"{rel}:{lineno}: forbidden Apple/ObjC include: {line.strip()[:120]}")
+                elif objc_kw_re.search(line):
+                    violations.append(f"{rel}:{lineno}: forbidden Objective-C directive: {line.strip()[:120]}")
+
+    if violations:
+        print(
+            f"FAIL: Cross-Platform Pure-C99 Boundary Gate found {len(violations)} Apple/ObjC violation(s):",
+            file=sys.stderr,
+        )
+        for v in violations:
+            print(f"  {v}", file=sys.stderr)
+        sys.exit(1)
+
+    cleanup_dir = None
+    if tmp_dir is None:
+        cleanup_dir = Path(tempfile.mkdtemp(prefix="k93-c99-gate-"))
+        tmp_dir = cleanup_dir
+
+    inc_flags = [
+        "-I", str(repo_root / "src/core"),
+        "-I", str(repo_root / "src/engines"),
+        "-I", str(repo_root / "src/net"),
+        "-I", str(repo_root / "src/ui"),
+        "-I", str(repo_root / "third_party/miniz"),
+        "-I", str(repo_root / "tests/include"),
+    ]
+    compilers_checked: list[str] = []
+    try:
+        clang_path = shutil.which("clang")
+        gcc_path = shutil.which("gcc")
+        if not clang_path and not gcc_path:
+            print("FAIL: Pure-C99 Boundary Gate requires clang or gcc on PATH", file=sys.stderr)
+            sys.exit(1)
+
+        if clang_path:
+            for c_path in c_files:
+                out_obj = tmp_dir / f"c99_clang_{c_path.stem}.o"
+                cmd = _flock_prefix() + [
+                    clang_path,
+                    "-std=c99",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-O2",
+                ] + inc_flags + ["-c", str(c_path), "-o", str(out_obj)]
+                run_cmd(cmd)
+            compilers_checked.append("clang")
+
+        if gcc_path:
+            for c_path in c_files:
+                out_obj = tmp_dir / f"c99_gcc_{c_path.stem}.o"
+                cmd = _flock_prefix() + [
+                    gcc_path,
+                    "-std=c99",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-Wno-unknown-pragmas",
+                    "-Wno-stringop-truncation",
+                    "-Wno-type-limits",
+                    "-O2",
+                ] + inc_flags + ["-c", str(c_path), "-o", str(out_obj)]
+                run_cmd(cmd)
+            compilers_checked.append("gcc")
+    finally:
+        if cleanup_dir is not None:
+            shutil.rmtree(cleanup_dir, ignore_errors=True)
+
+    print(
+        f"PASS: Cross-Platform Pure-C99 Boundary Gate ({len(c_files)} .c modules in "
+        f"src/{{core,engines,net}}/ compiled standalone with {'+'.join(compilers_checked)} "
+        f"-std=c99 -Wall -Wextra -Werror, 0 Apple/UIKit headers)"
+    )
+    return len(c_files)
 
 
 def discover_real_books() -> dict[str, list[Path]]:
@@ -676,6 +865,9 @@ def main():
     if "--anti-slop-only" in sys.argv[1:]:
         verify_anti_slop_gate(REPO)
         return
+    if "--c99-gate-only" in sys.argv[1:]:
+        verify_pure_c99_boundary_gate(REPO)
+        return
     if "--gates-only" in sys.argv[1:]:
         verify_anti_slop_gate(REPO)
         verify_zero_blur_gate(REPO)
@@ -685,7 +877,9 @@ def main():
         verify_privacy_gate(REPO)
         verify_center_html_gate(REPO)
         verify_zero_alert_ios8_api_gate(REPO)
-        print("=== ALL STATIC GATES PASSED (8/8) ===")
+        verify_wheel_roller_gate(REPO)
+        verify_pure_c99_boundary_gate(REPO)
+        print("=== ALL STATIC & PORTABILITY GATES PASSED (10/10) ===")
         return
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="k93-host-tests-"))
@@ -761,7 +955,7 @@ def main():
         print(run_cmd([str(epub_bin), str(SAMPLES / "sample-guide.epub")]).stdout.strip())
         suites_passed += 1
 
-        # 5. SQLite3 schema & migrations (v0/v1/v2/v3/v4/v5->v6 + PRAGMA cache_size=-1024 + FTS4 + hot backup/integrity)
+        # 5. SQLite3 schema & migrations (v0/v1/v2/v3/v4/v5/v6->v7 + page_drawings + PRAGMA cache_size=-1024 + FTS4 + hot backup/integrity)
         sqlite_lib = "/usr/lib/x86_64-linux-gnu/libsqlite3.so.0"
         if not os.path.exists(sqlite_lib):
             raise FileNotFoundError(f"Missing {sqlite_lib}")
@@ -778,6 +972,7 @@ def main():
         test_db_v3 = tmp_dir / "test_library_v3_upgrade.sqlite"
         test_db_v4 = tmp_dir / "test_library_v4_upgrade.sqlite"
         test_db_v5 = tmp_dir / "test_library_v5_upgrade.sqlite"
+        test_db_v6 = tmp_dir / "test_library_v6_upgrade.sqlite"
         test_db_backup = tmp_dir / "test_library_hot_backup.sqlite"
         test_db_corrupt = tmp_dir / "test_library_corrupt.sqlite"
         print(run_cmd([
@@ -790,13 +985,15 @@ def main():
             str(test_db_v5),
             str(test_db_backup),
             str(test_db_corrupt),
+            str(test_db_v6),
         ]).stdout.strip())
-        verify_sqlite_schema_py(test_db_fresh, "v0->v6")
-        verify_sqlite_schema_py(test_db_v1, "v1->v6")
-        verify_sqlite_schema_py(test_db_v2, "v2->v6")
-        verify_sqlite_schema_py(test_db_v3, "v3->v6")
-        verify_sqlite_schema_py(test_db_v4, "v4->v6")
-        verify_sqlite_schema_py(test_db_v5, "v5->v6")
+        verify_sqlite_schema_py(test_db_fresh, "v0->v7")
+        verify_sqlite_schema_py(test_db_v1, "v1->v7")
+        verify_sqlite_schema_py(test_db_v2, "v2->v7")
+        verify_sqlite_schema_py(test_db_v3, "v3->v7")
+        verify_sqlite_schema_py(test_db_v4, "v4->v7")
+        verify_sqlite_schema_py(test_db_v5, "v5->v7")
+        verify_sqlite_schema_py(test_db_v6, "v6->v7")
         verify_sqlite_schema_py(test_db_backup, "hot-backup")
         suites_passed += 1
 
@@ -1057,7 +1254,93 @@ def main():
         print(run_cmd([str(stage_bin)]).stdout.strip())
         suites_passed += 1
 
-        # 12. Automated v0.9.0 Static Gates (8/8: Anti-Slop, Zero-Blur, Zero Drop Shadows, CATiledLayer, Static Fonts, Privacy, K93CenterHTML, Zero UIAlertController/iOS 8 API)
+        # 11n. K93InkCore (Pure C99 Vector Ink: K93INK01 BLOB codec, adaptive RDP, AABB segment eraser, 25-step Undo/Redo, JSON)
+        ink_bin = tmp_dir / "test_ink_core"
+        compile_c(
+            ink_bin,
+            [REPO / "tests/test_ink_core.c", REPO / "src/engines/K93InkCore.c"],
+            [REPO / "src/engines"],
+            extra_libs=["-lm"],
+        )
+        print(run_cmd([str(ink_bin)]).stdout.strip())
+        suites_passed += 1
+
+        # 11o. K93DiscoverCore (Pure C99 Multi-Source Catalog Parsers + OpenSearch + Magic-Byte Validator)
+        disc_bin = tmp_dir / "test_discover_core"
+        compile_c(
+            disc_bin,
+            [REPO / "tests/test_discover_core.c", REPO / "src/net/K93DiscoverCore.c"],
+            [REPO / "src/net"],
+        )
+        print(run_cmd([str(disc_bin)]).stdout.strip())
+        suites_passed += 1
+
+        # 11p. K93KOReaderServer (Pure C99 Local OPDS 1.2 Atom + kosync REST protocol)
+        ko_bin = tmp_dir / "test_koreader_server"
+        compile_c(
+            ko_bin,
+            [REPO / "tests/test_koreader_server.c", REPO / "src/net/K93KOReaderServer.c"],
+            [REPO / "src/net"],
+        )
+        print(run_cmd([str(ko_bin)]).stdout.strip())
+        suites_passed += 1
+
+        # 11q. K93Reader v1.1.0 Telemetry JSONL Persistence/Redaction/HTTP Pull + SecretStore AES-256-GCM Migration
+        kit_tel_c = K93_KIT_DIR / "src/core/K93TelemetryCore.c"
+        kit_cry_c = K93_KIT_DIR / "src/core/K93Crypto.c"
+        if not kit_tel_c.is_file() or not kit_cry_c.is_file():
+            print(
+                f"FAIL: Missing K93ApplianceKit v2.0.0 C99 cores under {K93_KIT_DIR}/src/core/",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        tel_sec_bin = tmp_dir / "test_reader_telemetry_secrets"
+        tel_sec_tmp = tmp_dir / "telemetry_secrets_clang"
+        tel_sec_tmp.mkdir(parents=True, exist_ok=True)
+        compile_c(
+            tel_sec_bin,
+            [
+                REPO / "tests/test_reader_telemetry_secrets.c",
+                REPO / "src/net/K93SecretKeyHelper.c",
+                kit_tel_c,
+                kit_cry_c,
+            ],
+            [REPO / "src/net", K93_KIT_DIR / "src", K93_KIT_DIR / "include"],
+            extra_flags=["-DHAVE_MBEDTLS=0"],
+            extra_libs=["-lpthread", "-lm"],
+        )
+        print(run_cmd([str(tel_sec_bin), str(tel_sec_tmp)]).stdout.strip())
+        gcc_bin = shutil.which("gcc")
+        if gcc_bin:
+            tel_sec_gcc = tmp_dir / "test_reader_telemetry_secrets_gcc"
+            tel_sec_tmp_gcc = tmp_dir / "telemetry_secrets_gcc"
+            tel_sec_tmp_gcc.mkdir(parents=True, exist_ok=True)
+            run_cmd(_flock_prefix() + [
+                gcc_bin,
+                "-std=c99",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-Wno-unknown-pragmas",
+                "-Wno-stringop-truncation",
+                "-O2",
+                "-DHAVE_MBEDTLS=0",
+                "-I", str(REPO / "src/net"),
+                "-I", str(K93_KIT_DIR / "src"),
+                "-I", str(K93_KIT_DIR / "include"),
+                str(REPO / "tests/test_reader_telemetry_secrets.c"),
+                str(REPO / "src/net/K93SecretKeyHelper.c"),
+                str(kit_tel_c),
+                str(kit_cry_c),
+                "-o", str(tel_sec_gcc),
+                "-lpthread",
+                "-lm",
+            ])
+            run_cmd([str(tel_sec_gcc), str(tel_sec_tmp_gcc)])
+            print("PASS: K93Reader v1.1.0 Telemetry + SecretStore GCC C99 cross-check (0 warnings)")
+        suites_passed += 1
+
+        # 12. Automated v1.1.0 Static & Portability Gates (10/10: Anti-Slop, Zero-Blur, Zero Drop Shadows, CATiledLayer, Static Fonts, Privacy, K93CenterHTML, Zero UIAlertController/iOS 8 API, K93WheelRollerView/Zero UIPickerView, Pure-C99 Boundary)
         gates_passed = 0
 
         verify_anti_slop_gate(REPO)
@@ -1089,6 +1372,14 @@ def main():
         gates_passed += 1
 
         verify_zero_alert_ios8_api_gate(REPO)
+        suites_passed += 1
+        gates_passed += 1
+
+        verify_wheel_roller_gate(REPO)
+        suites_passed += 1
+        gates_passed += 1
+
+        verify_pure_c99_boundary_gate(REPO, tmp_dir)
         suites_passed += 1
         gates_passed += 1
 

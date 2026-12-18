@@ -1,4 +1,5 @@
 #import <Foundation/Foundation.h>
+#import "runtime/K93SecretStore.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -14,6 +15,13 @@ NS_ASSUME_NONNULL_BEGIN
 
 + (instancetype)sharedClient;
 
+/* Isolated initializer for unit/self-tests (defaults to sharedStore & standardUserDefaults). */
+- (instancetype)initWithSecretStore:(nullable K93SecretStore *)secretStore
+                       userDefaults:(nullable NSUserDefaults *)userDefaults;
+
+/* Explicit non-destructive migration of legacy NSUserDefaults passwordMD5 into K93SecretStore. */
+- (BOOL)migrateLegacyCredentialsIfNeeded;
+
 @property (nonatomic, copy) NSString *serverURL; /* e.g. https://sync.koreader.rocks or http://192.168.1.10:17200 */
 @property (nonatomic, copy) NSString *username;
 @property (nonatomic, copy, readonly) NSString *passwordMD5;
@@ -22,7 +30,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy, readonly, nullable) NSString *lastSyncStatusMessage;
 @property (nonatomic, strong, readonly, nullable) NSDate *lastSyncDate;
 
-/* Stores server URL, username, and hashes plainPassword via MD5 (if non-empty) into NSUserDefaults. */
+/* Stores server URL, username, and hashes plainPassword via MD5 (if non-empty) into K93SecretStore. */
 - (void)configureServerURL:(NSString *)serverURL
                   username:(NSString *)username
              plainPassword:(nullable NSString *)plainPassword;

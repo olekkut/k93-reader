@@ -837,9 +837,12 @@ static K93TOCItem *K93TOCFromDict(NSDictionary *d) {
     K93TOCItem *item = [[K93TOCItem alloc] init];
     item.title = [d[@"t"] isKindOfClass:[NSString class]] ? d[@"t"] : @"";
     item.href = [d[@"h"] isKindOfClass:[NSString class]] ? d[@"h"] : @"";
-    item.chapterIndex = [d[@"c"] integerValue];
-    item.pageIndex = [d[@"p"] integerValue];
-    item.level = [d[@"l"] integerValue];
+    id rawC = d[@"c"];
+    id rawP = d[@"p"];
+    id rawL = d[@"l"];
+    item.chapterIndex = ([rawC isKindOfClass:[NSNumber class]] || [rawC isKindOfClass:[NSString class]]) ? [rawC integerValue] : 0;
+    item.pageIndex = ([rawP isKindOfClass:[NSNumber class]] || [rawP isKindOfClass:[NSString class]]) ? [rawP integerValue] : -1;
+    item.level = ([rawL isKindOfClass:[NSNumber class]] || [rawL isKindOfClass:[NSString class]]) ? [rawL integerValue] : 0;
     NSArray *kids = [d[@"k"] isKindOfClass:[NSArray class]] ? d[@"k"] : nil;
     if (kids.count > 0) {
         NSMutableArray<K93TOCItem *> *arr = [NSMutableArray arrayWithCapacity:kids.count];

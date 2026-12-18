@@ -1,6 +1,7 @@
 #import "K93Theme.h"
 
 NSString * const K93ThemeDidChangeNotification = @"K93ThemeDidChangeNotification";
+NSString * const K93ThemeModeUserDefaultsKey   = @"K93GlobalThemeMode";
 static NSString * const kK93GlobalThemeDefaultsKey = @"K93GlobalThemeMode";
 
 static UIColor *k93_hex(uint32_t rgb, CGFloat alpha) {
@@ -45,14 +46,27 @@ static UIColor *k93_rgba(K93RGBA c) {
 @property (nonatomic, strong, readwrite) UIColor *frostedBackdropTintColor;
 @property (nonatomic, assign, readwrite) K93RGB8 lineGuideMaskRGB;
 
+@property (nonatomic, strong, readwrite) UIColor *successColor;
+@property (nonatomic, strong, readwrite) UIColor *warningColor;
+@property (nonatomic, strong, readwrite) UIColor *dangerColor;
+@property (nonatomic, strong, readwrite) UIColor *infoColor;
+@property (nonatomic, strong, readwrite) UIColor *codeTextColor;
+@property (nonatomic, strong, readwrite) UIColor *gridLineColor;
+@property (nonatomic, strong, readwrite) UIColor *chartLine1Color;
+@property (nonatomic, strong, readwrite) UIColor *chartLine2Color;
+
 @property (nonatomic, strong, readwrite) UIColor *backgroundColor;
 @property (nonatomic, strong, readwrite) UIColor *surfaceColor;
+@property (nonatomic, strong, readwrite) UIColor *cardColor;
 @property (nonatomic, strong, readwrite) UIColor *textColor;
 @property (nonatomic, strong, readwrite) UIColor *secondaryTextColor;
 @property (nonatomic, strong, readwrite) UIColor *borderColor;
 @property (nonatomic, strong, readwrite) UIColor *chromeBackgroundColor;
 @property (nonatomic, strong, readwrite) UIColor *codeBackgroundColor;
 @property (nonatomic, strong, readwrite) UIColor *highlightColor;
+@property (nonatomic, strong, readwrite) UIColor *chipBackgroundColor;
+@property (nonatomic, strong, readwrite) UIColor *chipSelectedColor;
+@property (nonatomic, strong, readwrite) UIColor *chipSelectedTextColor;
 
 @property (nonatomic, strong, readwrite) UIColor *libraryBackgroundColor;
 @property (nonatomic, strong, readwrite) UIColor *libraryCardColor;
@@ -110,6 +124,16 @@ static K93Theme *k93_makeTheme(K93ThemeMode mode,
     t.frostedBackdropTintColor = k93_hex(spec->canvas_rgb, frostTintAlpha);
     t.lineGuideMaskRGB = spec->line_guide_mask_rgb;
 
+    /* Universal K93ApplianceKit v2.0.0 semantic tokens */
+    t.successColor = k93_hex(spec->successRGB, 1.0);
+    t.warningColor = k93_hex(spec->warningRGB, 1.0);
+    t.dangerColor = k93_hex(spec->dangerRGB, 1.0);
+    t.infoColor = k93_hex(spec->infoRGB, 1.0);
+    t.codeTextColor = k93_hex(spec->codeTextRGB, 1.0);
+    t.gridLineColor = k93_hex(spec->gridLineRGB, 1.0);
+    t.chartLine1Color = k93_hex(spec->chartLine1RGB, 1.0);
+    t.chartLine2Color = k93_hex(spec->chartLine2RGB, 1.0);
+
     NSArray<UIColor *> *hls = @[
         k93_hex(hlHex[0], 1.0),
         k93_hex(hlHex[1], 1.0),
@@ -119,9 +143,10 @@ static K93Theme *k93_makeTheme(K93ThemeMode mode,
     t.highlightColors = hls;
     t.highlightColorHexes = hlHexStrings;
 
-    /* Backwards-compatible aliases */
+    /* Backwards-compatible & K93ApplianceKit-compatible aliases */
     t.backgroundColor = t.canvasColor;
     t.surfaceColor = t.elevatedColor;
+    t.cardColor = t.elevatedColor;
     t.textColor = t.inkColor;
     t.secondaryTextColor = t.mutedColor;
     t.borderColor = t.hairlineColor;
@@ -134,6 +159,9 @@ static K93Theme *k93_makeTheme(K93ThemeMode mode,
     t.libraryChipBackgroundColor = k93_hex(chipBgHex, 1.0);
     t.libraryChipSelectedColor = t.accentOnGlassColor;
     t.libraryChipSelectedTextColor = t.onAccentButtonColor;
+    t.chipBackgroundColor = t.libraryChipBackgroundColor;
+    t.chipSelectedColor = t.libraryChipSelectedColor;
+    t.chipSelectedTextColor = t.libraryChipSelectedTextColor;
     t.progressTrackColor = t.hairlineColor;
 
     t.isDark = (spec->is_dark != 0);
@@ -205,6 +233,18 @@ static K93Theme *k93_makeTheme(K93ThemeMode mode,
         [self themeForMode:K93ThemeModeNight],
         [self themeForMode:K93ThemeModeWarmNight]
     ];
+}
+
++ (K93ThemeMode)savedThemeMode {
+    return [self savedGlobalThemeMode];
+}
+
++ (void)setSavedThemeMode:(K93ThemeMode)mode {
+    [self setSavedGlobalThemeMode:mode];
+}
+
++ (instancetype)currentTheme {
+    return [self currentGlobalTheme];
 }
 
 + (K93ThemeMode)savedGlobalThemeMode {

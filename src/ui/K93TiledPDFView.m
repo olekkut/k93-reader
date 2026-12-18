@@ -1,4 +1,5 @@
 #import "K93TiledPDFView.h"
+#import "K93ReaderTelemetry.h"
 #import <math.h>
 #import <stdlib.h>
 #import <string.h>
@@ -262,6 +263,7 @@
         return;
     }
 
+    double tileT0 = CACurrentMediaTime();
     __weak typeof(self) weakSelf = self;
     [doc drawPage:pageIdx
          cropRect:crop
@@ -278,6 +280,10 @@
           [strongSelf->_stateLock unlock];
           return cancelled;
       }];
+    double tileMs = (CACurrentMediaTime() - tileT0) * 1000.0;
+    [K93ReaderTelemetry recordPageRenderFormat:@"PDF"
+                                     pageIndex:pageIdx
+                                    durationMs:tileMs];
 }
 
 #pragma mark - Sharp 4x Vector Zoom Self-Test

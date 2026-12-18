@@ -63,7 +63,7 @@ static void test_declared_charset_extraction(void) {
           "HTML5 meta charset extraction failed");
     CHECK(k93_codepage_from_charset_name(cs) == K93CodepageUTF8, "HTML5 charset != UTF-8");
 
-    /* Real-world multiline HTML4 meta (content before http-equiv, matching real-world HTML4 files) */
+    /* Real-world multiline HTML4 meta (content before http-equiv, matching real-books-test) */
     const char *html4_ml =
         "<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\">\r\n"
         "<html>\r\n<head>\r\n"

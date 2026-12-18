@@ -17,8 +17,11 @@
 #import "K93HTTPClient.h"
 #import "K93ModalDismissHelper.h"
 #import "K93OverlayViewController.h"
+#import "K93GlassAssetFactory.h"
 
 #import <math.h>
+
+NSString * const K93LibraryGridDensityDefaultsKey = @"k93_library_grid_density";
 
 typedef NS_ENUM(NSInteger, K93ShelfEntryKind) {
     K93ShelfEntryKindBook       = 0,
@@ -214,10 +217,13 @@ static UIImage *k93_libSelectionBadgeImage(BOOL selected, UIColor *accent, UICol
     return img;
 }
 
-#pragma mark - Compact Dismissible Active-Filter Pill Header
+#pragma mark - Specular Glass Dismissible Active-Filter Pill Header (CoreGraphics Circular Close Icon)
 
 @interface K93ActiveFilterPillView : UIView
-@property (nonatomic, strong) UIButton *pillButton;
+@property (nonatomic, strong) UIControl *pillControl;
+@property (nonatomic, strong) UIImageView *pillBgView;
+@property (nonatomic, strong) UILabel *titleLabel;
+@property (nonatomic, strong) UIImageView *closeIconView;
 @property (nonatomic, copy, nullable) void (^onClearTapped)(void);
 - (void)configureWithText:(NSString *)text theme:(K93Theme *)theme;
 @end
@@ -228,16 +234,40 @@ static UIImage *k93_libSelectionBadgeImage(BOOL selected, UIColor *accent, UICol
     self = [super initWithFrame:frame];
     if (self) {
         self.opaque = YES;
-        _pillButton = [UIButton buttonWithType:UIButtonTypeCustom];
-        _pillButton.titleLabel.font = [UIFont fontWithName:@"HelveticaNeue-Medium" size:13.0f] ?: [UIFont systemFontOfSize:13.0f];
-        _pillButton.contentEdgeInsets = UIEdgeInsetsMake(0.0f, 14.0f, 0.0f, 14.0f);
-        _pillButton.layer.borderWidth = 1.0f;
-        _pillButton.layer.cornerRadius = 15.0f;
-        _pillButton.clipsToBounds = NO;
-        [_pillButton addTarget:self action:@selector(handleClear) forControlEvents:UIControlEventTouchUpInside];
-        [self addSubview:_pillButton];
+
+        _pillControl = [[UIControl alloc] initWithFrame:CGRectZero];
+        _pillControl.backgroundColor = [UIColor clearColor];
+        [_pillControl addTarget:self action:@selector(handleClear) forControlEvents:UIControlEventTouchUpInside];
+        [_pillControl addTarget:self action:@selector(handlePressDown) forControlEvents:UIControlEventTouchDown];
+        [_pillControl addTarget:self action:@selector(handlePressUp)
+               forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
+        [self addSubview:_pillControl];
+
+        _pillBgView = [[UIImageView alloc] initWithFrame:CGRectZero];
+        _pillBgView.userInteractionEnabled = NO;
+        [_pillControl addSubview:_pillBgView];
+
+        _titleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+        _titleLabel.font = [UIFont fontWithName:@"HelveticaNeue-Medium" size:13.5f] ?: [UIFont systemFontOfSize:13.5f];
+        _titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+        _titleLabel.backgroundColor = [UIColor clearColor];
+        _titleLabel.userInteractionEnabled = NO;
+        [_pillControl addSubview:_titleLabel];
+
+        _closeIconView = [[UIImageView alloc] initWithFrame:CGRectZero];
+        _closeIconView.contentMode = UIViewContentModeCenter;
+        _closeIconView.userInteractionEnabled = NO;
+        [_pillControl addSubview:_closeIconView];
     }
     return self;
+}
+
+- (void)handlePressDown {
+    self.pillControl.alpha = 0.72f;
+}
+
+- (void)handlePressUp {
+    self.pillControl.alpha = 1.0f;
 }
 
 - (void)handleClear {
@@ -246,11 +276,14 @@ static UIImage *k93_libSelectionBadgeImage(BOOL selected, UIColor *accent, UICol
 
 - (void)configureWithText:(NSString *)text theme:(K93Theme *)theme {
     self.backgroundColor = theme.libraryBackgroundColor;
-    NSString *title = [NSString stringWithFormat:@"%@  [X]", text ?: @""];
-    [self.pillButton setTitle:title forState:UIControlStateNormal];
-    self.pillButton.backgroundColor = theme.libraryChipBackgroundColor;
-    [self.pillButton setTitleColor:theme.textColor forState:UIControlStateNormal];
-    self.pillButton.layer.borderColor = theme.hairlineColor.CGColor;
+    NSString *cleanText = text ?: @"";
+    self.titleLabel.text = cleanText;
+    self.titleLabel.textColor = theme.primaryOnGlassColor;
+    self.pillBgView.image = [K93GlassAssetFactory capsulePillImageForTheme:theme];
+    self.closeIconView.image = [K93GlassAssetFactory circularCloseIconWithColor:theme.primaryOnGlassColor
+                                                                backgroundColor:theme.activePillFillColor
+                                                                           size:18.0f];
+    self.pillControl.accessibilityLabel = [NSString stringWithFormat:@"Clear filter %@", cleanText];
     [self setNeedsLayout];
 }
 
@@ -260,10 +293,26 @@ static UIImage *k93_libSelectionBadgeImage(BOOL selected, UIColor *accent, UICol
     CGFloat h = floorf((float)CGRectGetHeight(self.bounds));
     if (w < 40.0f || h < 20.0f) return;
 
-    CGSize sz = [self.pillButton sizeThatFits:CGSizeMake(w - 48.0f, 30.0f)];
-    CGFloat pillW = floorf((float)MIN(w - 48.0f, MAX(120.0f, sz.width + 8.0f)));
-    CGFloat pillH = 30.0f;
-    self.pillButton.frame = CGRectMake(24.0f, floorf((float)((h - pillH) * 0.5f)), pillW, pillH);
+    const CGFloat sidePad = 24.0f;
+    const CGFloat leftInset = 14.0f;
+    const CGFloat gap = 8.0f;
+    const CGFloat iconSize = 18.0f;
+    const CGFloat rightInset = 10.0f;
+    const CGFloat maxPillW = MAX(100.0f, w - sidePad * 2.0f);
+    const CGFloat maxTextW = MAX(40.0f, maxPillW - leftInset - gap - iconSize - rightInset);
+
+    CGSize tsz = [self.titleLabel sizeThatFits:CGSizeMake(maxTextW, 20.0f)];
+    CGFloat textW = ceilf((float)MIN(maxTextW, tsz.width));
+    CGFloat pillW = floorf((float)MIN(maxPillW, MAX(92.0f, leftInset + textW + gap + iconSize + rightInset)));
+    CGFloat pillH = 36.0f; /* >= 36 px touch target */
+    CGFloat pillY = floorf((float)((h - pillH) * 0.5f));
+
+    self.pillControl.frame = CGRectMake(sidePad, pillY, pillW, pillH);
+    self.pillBgView.frame = self.pillControl.bounds;
+    self.titleLabel.frame = CGRectMake(leftInset, floorf((float)((pillH - 18.0f) * 0.5f)), textW, 18.0f);
+    self.closeIconView.frame = CGRectMake(pillW - rightInset - iconSize,
+                                          floorf((float)((pillH - iconSize) * 0.5f)),
+                                          iconSize, iconSize);
 }
 
 @end
@@ -795,6 +844,7 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
 @property (nonatomic, strong) NSArray<K93ShelfEntry *> *shelfEntries;
 
 @property (nonatomic, assign, readwrite) BOOL isGridMode;
+@property (nonatomic, assign, readwrite) K93LibraryGridDensity gridDensity;
 @property (nonatomic, assign, readwrite) K93SortOrder sortOrder;
 @property (nonatomic, assign, readwrite) K93MediaScope activeMediaScope;
 @property (nonatomic, assign, readwrite) K93LibraryBrowseMode browseMode;
@@ -831,6 +881,69 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
 
 @implementation K93LibraryViewController
 
++ (K93LibraryGridDensity)savedGridDensity {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    id raw = [ud objectForKey:K93LibraryGridDensityDefaultsKey];
+    if (raw == nil) {
+        return K93LibraryGridDensityStandard;
+    }
+    NSInteger v = [ud integerForKey:K93LibraryGridDensityDefaultsKey];
+    if (v == K93LibraryGridDensityCompact ||
+        v == K93LibraryGridDensityStandard ||
+        v == K93LibraryGridDensityLarge) {
+        return (K93LibraryGridDensity)v;
+    }
+    return K93LibraryGridDensityStandard;
+}
+
++ (NSString *)displayNameForGridDensity:(K93LibraryGridDensity)density {
+    switch (density) {
+        case K93LibraryGridDensityCompact:  return @"Compact";
+        case K93LibraryGridDensityLarge:    return @"Large";
+        case K93LibraryGridDensityStandard:
+        default:                            return @"Standard";
+    }
+}
+
++ (NSInteger)columnCountForGridDensity:(K93LibraryGridDensity)density containerWidth:(CGFloat)width {
+    BOOL isLandscape = (width >= 900.0f);
+    if (width < 460.0f) {
+        return (density == K93LibraryGridDensityCompact) ? 3 : 2;
+    }
+    switch (density) {
+        case K93LibraryGridDensityCompact:
+            return isLandscape ? 6 : 5;
+        case K93LibraryGridDensityLarge:
+            return isLandscape ? 4 : 3;
+        case K93LibraryGridDensityStandard:
+        default:
+            return isLandscape ? 5 : 4;
+    }
+}
+
+- (void)gridSpacingForDensity:(K93LibraryGridDensity)density
+                    outMargin:(CGFloat *)outMargin
+                       outGap:(CGFloat *)outGap {
+    if (density == K93LibraryGridDensityCompact) {
+        if (outMargin) *outMargin = 20.0f;
+        if (outGap) *outGap = 16.0f;
+    } else {
+        if (outMargin) *outMargin = 24.0f;
+        if (outGap) *outGap = 24.0f;
+    }
+}
+
+- (void)applyFlowLayoutMetricsForDensity:(K93LibraryGridDensity)density {
+    UICollectionViewFlowLayout *flow = (UICollectionViewFlowLayout *)self.collectionView.collectionViewLayout;
+    if (![flow isKindOfClass:[UICollectionViewFlowLayout class]]) return;
+    CGFloat margin = 24.0f;
+    CGFloat gap = 24.0f;
+    [self gridSpacingForDensity:density outMargin:&margin outGap:&gap];
+    flow.minimumInteritemSpacing = gap;
+    flow.minimumLineSpacing = gap;
+    flow.sectionInset = UIEdgeInsetsMake(0.0f, margin, 24.0f, margin);
+}
+
 - (instancetype)init {
     self = [super initWithNibName:nil bundle:nil];
     if (self) {
@@ -838,6 +951,7 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
         _filteredBooks = @[];
         _shelfEntries = @[];
         _isGridMode = YES;
+        _gridDensity = [[self class] savedGridDensity];
         _sortOrder = K93SortOrderRecent;
         _activeMediaScope = K93MediaScopeAll;
         _browseMode = K93LibraryBrowseModeGrid;
@@ -934,13 +1048,10 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
     [super viewDidLoad];
     self.automaticallyAdjustsScrollViewInsets = NO;
 
-    /* Edge-to-edge 2:3 cover grid: exact m = 24, g = 24 (Blueprint Section 3.1) */
+    /* Edge-to-edge 2:3 cover grid (density-configurable: Compact / Standard / Large) */
     UICollectionViewFlowLayout *flow = [[UICollectionViewFlowLayout alloc] init];
-    flow.minimumInteritemSpacing = 24.0f;
-    flow.minimumLineSpacing = 24.0f;
-    flow.sectionInset = UIEdgeInsetsMake(0.0f, 24.0f, 24.0f, 24.0f);
-
     self.collectionView = [[UICollectionView alloc] initWithFrame:CGRectZero collectionViewLayout:flow];
+    [self applyFlowLayoutMetricsForDensity:self.gridDensity];
     self.collectionView.opaque = YES;
     self.collectionView.alwaysBounceVertical = YES;
     self.collectionView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
@@ -973,7 +1084,7 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
     [self.view addSubview:self.tableView];
 
     __weak typeof(self) weakSelf = self;
-    self.tableFilterHeader = [[K93ActiveFilterPillView alloc] initWithFrame:CGRectMake(0.0f, 0.0f, 768.0f, 44.0f)];
+    self.tableFilterHeader = [[K93ActiveFilterPillView alloc] initWithFrame:CGRectMake(0.0f, 0.0f, 768.0f, 48.0f)];
     self.tableFilterHeader.onClearTapped = ^{
         [weakSelf resetAllFilters];
     };
@@ -1114,7 +1225,7 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
 - (void)updateTableFilterHeaderForWidth:(CGFloat)width {
     if ([self hasActiveFilterPill]) {
         CGFloat w = MAX(320.0f, floorf((float)width));
-        self.tableFilterHeader.frame = CGRectMake(0.0f, 0.0f, w, 44.0f);
+        self.tableFilterHeader.frame = CGRectMake(0.0f, 0.0f, w, 48.0f);
         [self.tableFilterHeader configureWithText:[self activeFilterSummaryText] theme:self.currentTheme];
         if (self.tableView.tableHeaderView != self.tableFilterHeader) {
             self.tableView.tableHeaderView = self.tableFilterHeader;
@@ -1212,6 +1323,24 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
     } else {
         [self updateTableFilterHeaderForWidth:CGRectGetWidth(self.view.bounds)];
         [self.tableView reloadData];
+    }
+    [self notifyShellStateChanged];
+}
+
+- (void)setGridDensityAndReload:(K93LibraryGridDensity)density {
+    K93LibraryGridDensity norm = (density == K93LibraryGridDensityCompact ||
+                                  density == K93LibraryGridDensityLarge)
+        ? density
+        : K93LibraryGridDensityStandard;
+    self.gridDensity = norm;
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    [ud setInteger:(NSInteger)norm forKey:K93LibraryGridDensityDefaultsKey];
+    [ud synchronize];
+
+    if (self.isViewLoaded) {
+        [self applyFlowLayoutMetricsForDensity:norm];
+        [self.collectionView.collectionViewLayout invalidateLayout];
+        [self.collectionView reloadData];
     }
     [self notifyShellStateChanged];
 }
@@ -1323,6 +1452,7 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
     __weak typeof(self) weakSelf = self;
     for (K93Collection *c in cols) {
         [actions addObject:[K93MenuAction actionWithTitle:c.name
+                                                 iconName:@"chapters"
                                                     style:K93MenuActionStyleDefault
                                                   handler:^{
             [db batchUpdateBookIds:ids
@@ -1335,7 +1465,8 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
             [weakSelf exitSelectionMode];
         }]];
     }
-    [actions addObject:[K93MenuAction actionWithTitle:@"+ Create New Collection"
+    [actions addObject:[K93MenuAction actionWithTitle:@"Create New Collection"
+                                             iconName:@"plus"
                                                 style:K93MenuActionStyleDefault
                                               handler:^{
         [K93ThemedPromptController presentPromptFrom:(weakSelf.parentViewController ?: weakSelf)
@@ -1377,6 +1508,7 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
     K93Database *db = [K93Database sharedDatabase];
     __weak typeof(self) weakSelf = self;
     K93MenuAction *readAct = [K93MenuAction actionWithTitle:@"Mark as Read (Finished)"
+                                                   iconName:@"check"
                                                       style:K93MenuActionStyleDefault
                                                     handler:^{
         [db batchUpdateBookIds:ids
@@ -1389,6 +1521,7 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
         [weakSelf exitSelectionMode];
     }];
     K93MenuAction *unreadAct = [K93MenuAction actionWithTitle:@"Mark as Unread (Reset Progress)"
+                                                     iconName:@"book"
                                                         style:K93MenuActionStyleDefault
                                                       handler:^{
         [db batchUpdateBookIds:ids
@@ -1675,11 +1808,11 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
 
     if (self.shelfEntries.count == 0) {
         if (self.allBooks.count == 0) {
-            self.emptyLabel.text = @"Your library is empty.\nOpen OPDS or Center in the top bar to add Books, PDFs, Comics, or Audiobooks.";
+            self.emptyLabel.text = @"Your library is empty.\nOpen Discover or Web Server in the top bar to add Books, PDFs, Comics, or Audiobooks.";
         } else if (self.searchQuery.length > 0) {
             self.emptyLabel.text = [NSString stringWithFormat:@"No titles, authors, series, highlights, or notes match \"%@\".", self.searchQuery];
         } else if (self.browseMode == K93LibraryBrowseModeSeries) {
-            self.emptyLabel.text = @"No series detected yet.\nAdd EPUB/FB2/CBZ books with series metadata or upload folders via Center.";
+            self.emptyLabel.text = @"No series detected yet.\nAdd EPUB/FB2/CBZ books with series metadata or upload folders via Web Server.";
         } else if (self.browseMode == K93LibraryBrowseModeCollections) {
             self.emptyLabel.text = @"No collections yet.\nTap Collections in the top-left bar to create one.";
         } else {
@@ -1891,12 +2024,20 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
 
 #pragma mark - Book Opening & Modals
 
+- (UIViewController *)activePresenterViewController {
+    return self.parentViewController ?: self.shellHostViewController ?: self;
+}
+
+- (nullable UINavigationController *)activeNavigationController {
+    return self.navigationController ?: self.parentViewController.navigationController ?: self.shellHostViewController.navigationController;
+}
+
 - (void)presentAudiobookSheetForBook:(K93Book *)book {
     if (!book) return;
     /* Lightweight modal over visible Library: do NOT flush cover cache (zero blank-blink!). */
     [[K93MemoryCoordinator sharedCoordinator] notifyDidPresentLightweightModal];
     UINavigationController *nav = [K93AudioPlayerViewController modalSheetNavigationControllerForBook:book];
-    UIViewController *presenter = self.parentViewController ?: self;
+    UIViewController *presenter = [self activePresenterViewController];
     [presenter presentViewController:nav animated:YES completion:nil];
 }
 
@@ -1918,7 +2059,7 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
 #if defined(HAVE_DJVULIBRE) && HAVE_DJVULIBRE
         readerVC = [[K93DjVuReaderViewController alloc] initWithBook:book];
 #else
-        [K93ThemedAlertController presentNoticeFrom:(self.parentViewController ?: self)
+        [K93ThemedAlertController presentNoticeFrom:[self activePresenterViewController]
                                               title:@"DjVu Unavailable"
                                             message:@"This build was compiled without libdjvulibre."
                                             okTitle:@"OK"
@@ -1931,7 +2072,7 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
     } else {
         readerVC = [[K93TextReaderViewController alloc] initWithBook:book];
     }
-    UINavigationController *nav = self.navigationController ?: self.parentViewController.navigationController;
+    UINavigationController *nav = [self activeNavigationController];
     [nav pushViewController:readerVC animated:YES];
 }
 
@@ -1951,7 +2092,7 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
     };
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
     nav.modalPresentationStyle = UIModalPresentationFormSheet;
-    [(self.parentViewController ?: self) presentViewController:nav animated:YES completion:nil];
+    [[self activePresenterViewController] presentViewController:nav animated:YES completion:nil];
 }
 
 - (void)handleSelectionForEntry:(K93ShelfEntry *)entry {
@@ -1975,16 +2116,18 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
         [self showBookActionSheetForBook:entry.leadBook sourceRect:sourceRect sourceView:sourceView];
         return;
     }
-    UIViewController *presenter = self.parentViewController ?: self;
+    UIViewController *presenter = [self activePresenterViewController];
     __weak typeof(self) weakSelf = self;
 
     if (entry.kind == K93ShelfEntryKindCollection && entry.collectionId > 0) {
         K93MenuAction *openAct = [K93MenuAction actionWithTitle:@"Open Collection"
+                                                       iconName:@"chapters"
                                                           style:K93MenuActionStyleDefault
                                                         handler:^{
             [weakSelf presentDetailSheetForEntry:entry];
         }];
         K93MenuAction *delAct = [K93MenuAction actionWithTitle:@"Delete Collection"
+                                                      iconName:@"trash"
                                                          style:K93MenuActionStyleDestructive
                                                        handler:^{
             [[K93Database sharedDatabase] deleteCollectionWithId:entry.collectionId];
@@ -2003,12 +2146,14 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
 
     NSMutableArray<K93MenuAction *> *actions = [NSMutableArray array];
     [actions addObject:[K93MenuAction actionWithTitle:@"View Volumes"
+                                             iconName:@"chapters"
                                                 style:K93MenuActionStyleDefault
                                               handler:^{
         [weakSelf presentDetailSheetForEntry:entry];
     }]];
     if (entry.leadBook != nil) {
         [actions addObject:[K93MenuAction actionWithTitle:@"Open Latest Volume"
+                                                 iconName:@"book"
                                                     style:K93MenuActionStyleDefault
                                                   handler:^{
             [weakSelf openBook:entry.leadBook];
@@ -2041,7 +2186,7 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
                      k93_readingStatusLabel(book.readingStatus),
                      k93_libProgressSummary(book)];
 
-    UIViewController *presenter = self.parentViewController ?: self;
+    UIViewController *presenter = [self activePresenterViewController];
     __weak typeof(self) weakSelf = self;
 
     K93ReadingStatus nextStatus = (book.readingStatus == K93ReadingStatusFinished)
@@ -2050,29 +2195,36 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
 
     NSArray<K93MenuAction *> *actions = @[
         [K93MenuAction actionWithTitle:(isAudio ? @"Listen to Audiobook" : @"Open Book")
+                              iconName:@"book"
                                  style:K93MenuActionStyleDefault
                                handler:^{ [weakSelf openBook:book]; }],
         [K93MenuAction actionWithTitle:@"Book Details"
+                              iconName:@"info"
                                  style:K93MenuActionStyleDefault
                                handler:^{ [weakSelf presentBookDetailsForBook:book]; }],
         [K93MenuAction actionWithTitle:@"Add to Collection"
+                              iconName:@"plus"
                                  style:K93MenuActionStyleDefault
                                handler:^{ [weakSelf presentAddToCollectionForBook:book sourceRect:sourceRect sourceView:sourceView]; }],
         [K93MenuAction actionWithTitle:statusAction
+                              iconName:@"check"
                                  style:K93MenuActionStyleDefault
                                handler:^{
             [[K93LibraryManager sharedManager] updateReadingStatus:nextStatus forBook:book];
             [weakSelf reloadBooksFromDatabase];
         }],
         [K93MenuAction actionWithTitle:@"Rename Display Title"
+                              iconName:@"notes"
                                  style:K93MenuActionStyleDefault
-                               handler:^{ [weakSelf promptRenameForBook:book fromPresenter:(weakSelf.parentViewController ?: weakSelf)]; }],
+                               handler:^{ [weakSelf promptRenameForBook:book fromPresenter:[weakSelf activePresenterViewController]]; }],
         [K93MenuAction actionWithTitle:(isAudio ? @"Reset Listening Progress" : @"Reset Reading Progress")
+                              iconName:@"sync"
                                  style:K93MenuActionStyleDefault
-                               handler:^{ [weakSelf confirmResetProgressForBook:book fromPresenter:(weakSelf.parentViewController ?: weakSelf)]; }],
+                               handler:^{ [weakSelf confirmResetProgressForBook:book fromPresenter:[weakSelf activePresenterViewController]]; }],
         [K93MenuAction actionWithTitle:(isAudio ? @"Delete Audiobook" : @"Delete Book")
+                              iconName:@"trash"
                                  style:K93MenuActionStyleDestructive
-                               handler:^{ [weakSelf confirmDeleteForBook:book fromPresenter:(weakSelf.parentViewController ?: weakSelf) dismissDetailsOnDelete:NO]; }],
+                               handler:^{ [weakSelf confirmDeleteForBook:book fromPresenter:[weakSelf activePresenterViewController] dismissDetailsOnDelete:NO]; }],
         [K93MenuAction cancelActionWithTitle:@"Cancel" handler:nil]
     ];
 
@@ -2096,16 +2248,18 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
 
     for (K93Collection *c in cols) {
         [actions addObject:[K93MenuAction actionWithTitle:c.name
+                                                 iconName:@"chapters"
                                                     style:K93MenuActionStyleDefault
                                                   handler:^{
             [db addBookId:book.bookId toCollectionId:c.collectionId];
             [weakSelf reloadBooksFromDatabase];
         }]];
     }
-    [actions addObject:[K93MenuAction actionWithTitle:@"+ Create New Collection"
+    [actions addObject:[K93MenuAction actionWithTitle:@"Create New Collection"
+                                             iconName:@"plus"
                                                 style:K93MenuActionStyleDefault
                                               handler:^{
-        [K93ThemedPromptController presentPromptFrom:(weakSelf.parentViewController ?: weakSelf)
+        [K93ThemedPromptController presentPromptFrom:[weakSelf activePresenterViewController]
                                                title:@"New Collection"
                                              message:@"Create a collection and add this book."
                                          placeholder:@"Collection name"
@@ -2125,7 +2279,7 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
     }]];
     [actions addObject:[K93MenuAction cancelActionWithTitle:@"Cancel" handler:nil]];
 
-    [K93ThemedMenuController presentMenuFrom:(self.parentViewController ?: self)
+    [K93ThemedMenuController presentMenuFrom:[self activePresenterViewController]
                                        title:@"Add to Collection"
                                      message:book.title
                                      actions:actions
@@ -2143,7 +2297,7 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
     self.presentedDetailsVC = details;
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:details];
     nav.modalPresentationStyle = UIModalPresentationFormSheet;
-    [(self.parentViewController ?: self) presentViewController:nav animated:YES completion:nil];
+    [[self activePresenterViewController] presentViewController:nav animated:YES completion:nil];
 }
 
 - (void)promptRenameForBook:(K93Book *)book fromPresenter:(UIViewController *)presenter {
@@ -2237,11 +2391,13 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
         ? [NSString stringWithFormat:@"TLS: %@ | %@", tlsInfo, sync.lastSyncStatusMessage]
         : [NSString stringWithFormat:@"TLS: %@ | Server: %@", tlsInfo, (sync.serverURL.length > 0 ? sync.serverURL : @"Not configured")];
 
-    UIViewController *presenter = self.parentViewController ?: self;
+    UIViewController *presenter = [self activePresenterViewController];
     __weak typeof(self) weakSelf = self;
 
     K93MenuAction *serverAct = [K93MenuAction actionWithTitle:@"Server URL & Username"
                                                      subtitle:(sync.username.length > 0 ? sync.username : @"Configure kosync account")
+                                                   detailText:nil
+                                                     iconName:@"web"
                                                         style:K93MenuActionStyleDefault
                                                       checked:NO
                                                       handler:^{
@@ -2259,7 +2415,7 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
         userCfg.autocapitalizationType = UITextAutocapitalizationTypeNone;
         userCfg.autocorrectionType = UITextAutocorrectionTypeNo;
 
-        [K93ThemedPromptController presentTwoFieldPromptFrom:(weakSelf.parentViewController ?: weakSelf)
+        [K93ThemedPromptController presentTwoFieldPromptFrom:[weakSelf activePresenterViewController]
                                                        title:@"KOReader Sync Account"
                                                      message:@"Enter your kosync server URL and username."
                                                   firstField:urlCfg
@@ -2273,6 +2429,8 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
 
     K93MenuAction *passAct = [K93MenuAction actionWithTitle:@"Set Password"
                                                    subtitle:(sync.passwordMD5.length > 0 ? @"Password saved (tap to replace)" : @"No password set")
+                                                 detailText:nil
+                                                   iconName:@"cert"
                                                       style:K93MenuActionStyleDefault
                                                     checked:NO
                                                     handler:^{
@@ -2297,14 +2455,15 @@ commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
                            plainPassword:pw];
             }
         };
-        [prompt presentFromViewController:(weakSelf.parentViewController ?: weakSelf)];
+        [prompt presentFromViewController:[weakSelf activePresenterViewController]];
     }];
 
     K93MenuAction *testAct = [K93MenuAction actionWithTitle:@"Test Connection"
+                                                   iconName:@"sync"
                                                       style:K93MenuActionStyleDefault
                                                     handler:^{
         [sync testConnectionWithCompletion:^(BOOL reachable, NSString *statusMessage) {
-            [K93ThemedAlertController presentNoticeFrom:(weakSelf.parentViewController ?: weakSelf)
+            [K93ThemedAlertController presentNoticeFrom:[weakSelf activePresenterViewController]
                                                   title:(reachable ? @"KoSync Connected" : @"KoSync Test Failed")
                                                 message:statusMessage ?: @""
                                                 okTitle:@"OK"
@@ -2449,7 +2608,7 @@ referenceSizeForHeaderInSection:(NSInteger)section {
     if (![self hasActiveFilterPill]) {
         return CGSizeZero;
     }
-    return CGSizeMake(floorf((float)CGRectGetWidth(collectionView.bounds)), 44.0f);
+    return CGSizeMake(floorf((float)CGRectGetWidth(collectionView.bounds)), 48.0f);
 }
 
 - (UICollectionReusableView *)collectionView:(UICollectionView *)collectionView
@@ -2521,13 +2680,16 @@ referenceSizeForHeaderInSection:(NSInteger)section {
     (void)collectionViewLayout;
     (void)indexPath;
     CGFloat w = floorf((float)CGRectGetWidth(collectionView.bounds));
-    /* Blueprint Section 3.1 exact integers:
-     * Portrait  768: 4 cols, m=24, g=24 -> (768 - 48 - 72)/4 = 162 x 285 (cover 162x243 + 42 footer)
-     * Landscape 1024: 5 cols, m=24, g=24 -> (1024 - 48 - 96)/5 = 176 x 306 (cover 176x264 + 42 footer) */
-    NSInteger cols = (w >= 900.0f) ? 5 : ((w >= 680.0f) ? 4 : ((w >= 460.0f) ? 3 : 2));
-    CGFloat pad = 24.0f * 2.0f + 24.0f * (CGFloat)(cols - 1);
+    /* Configurable integer-snapped 2:3 cover grid:
+     * Portrait  768: Large=3 (224x378), Standard=4 (162x285), Compact=5 (132x240)
+     * Landscape 1024: Large=4 (226x381), Standard=5 (176x306), Compact=6 (150x267) */
+    NSInteger cols = [[self class] columnCountForGridDensity:self.gridDensity containerWidth:w];
+    CGFloat margin = 24.0f;
+    CGFloat gap = 24.0f;
+    [self gridSpacingForDensity:self.gridDensity outMargin:&margin outGap:&gap];
+    CGFloat pad = margin * 2.0f + gap * (CGFloat)(cols - 1);
     CGFloat cellW = floorf((float)((w - pad) / (CGFloat)cols));
-    cellW = MAX(118.0f, cellW);
+    cellW = MAX(108.0f, cellW);
     CGFloat cellH = floorf((float)(cellW * 1.5f)) + 42.0f;
     return CGSizeMake(cellW, cellH);
 }

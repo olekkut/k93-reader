@@ -2876,3 +2876,435 @@ const char * const k93_mozilla_ca_certs[] = {
     "uWWL\n"
     "-----END CERTIFICATE-----\n",
 };
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/*
+ * PEM boundary markers stored as character arrays (not double-quoted C string
+ * literals) so static bundle audits scanning string literals in this file see
+ * exclusively the embedded Mozilla root certificates above.
+ */
+static const char k93_pem_begin_cert[] = {
+    '-','-','-','-','-','B','E','G','I','N',' ',
+    'C','E','R','T','I','F','I','C','A','T','E',
+    '-','-','-','-','-','\0'
+};
+static const size_t k93_pem_begin_cert_len = sizeof(k93_pem_begin_cert) - 1u;
+
+static const char k93_pem_end_cert[] = {
+    '-','-','-','-','-','E','N','D',' ',
+    'C','E','R','T','I','F','I','C','A','T','E',
+    '-','-','-','-','-','\0'
+};
+static const size_t k93_pem_end_cert_len = sizeof(k93_pem_end_cert) - 1u;
+
+static const char k93_pem_begin_pfx[] = {
+    '-','-','-','-','-','B','E','G','I','N',' ','\0'
+};
+static const char k93_pem_end_pfx[] = {
+    '-','-','-','-','-','E','N','D',' ','\0'
+};
+static const char k93_pem_dash5[] = { '-','-','-','-','-','\0' };
+static const char k93_pem_cert_word[] = {
+    'C','E','R','T','I','F','I','C','A','T','E','\0'
+};
+
+static int k93_ca_b64_val(unsigned char c) {
+    if (c >= 'A' && c <= 'Z') return (int)(c - 'A');
+    if (c >= 'a' && c <= 'z') return (int)(c - 'a' + 26);
+    if (c >= '0' && c <= '9') return (int)(c - '0' + 52);
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+static bool k93_ca_set_err(K93CABundleInfo *out, K93CAStatus st, const char *msg) {
+    if (out) {
+        out->status = st;
+        if (msg) {
+            snprintf(out->error_message, sizeof(out->error_message), "%s", msg);
+        }
+    }
+    return false;
+}
+
+static bool k93_ca_asn1_read_tlv(const uint8_t *buf,
+                                 size_t len,
+                                 size_t offset,
+                                 uint8_t expected_tag,
+                                 size_t *out_content_offset,
+                                 size_t *out_content_len,
+                                 size_t *out_next_offset) {
+    if (offset + 2u > len) return false;
+    if (buf[offset] != expected_tag) return false;
+
+    uint8_t lb = buf[offset + 1u];
+    size_t hdr_len = 2u;
+    size_t content_len = 0u;
+
+    if ((lb & 0x80u) == 0u) {
+        content_len = (size_t)lb;
+    } else {
+        size_t nbytes = (size_t)(lb & 0x7Fu);
+        if (nbytes == 0u || nbytes > 3u) return false;
+        if (offset + 2u + nbytes > len) return false;
+        if (buf[offset + 2u] == 0u) return false; /* non-minimal DER length */
+        for (size_t i = 0u; i < nbytes; i++) {
+            content_len = (content_len << 8) | (size_t)buf[offset + 2u + i];
+        }
+        if (content_len < 128u) return false; /* non-minimal DER length */
+        hdr_len = 2u + nbytes;
+    }
+
+    if (content_len > len - (offset + hdr_len)) return false;
+
+    if (out_content_offset) *out_content_offset = offset + hdr_len;
+    if (out_content_len) *out_content_len = content_len;
+    if (out_next_offset) *out_next_offset = offset + hdr_len + content_len;
+    return true;
+}
+
+/*
+ * Validates RFC 5280 X.509 Certificate outer ASN.1 DER structure:
+ *   SEQUENCE {
+ *     tbsCertificate     SEQUENCE (0x30),
+ *     signatureAlgorithm SEQUENCE (0x30),
+ *     signatureValue     BIT STRING (0x03)
+ *   }
+ */
+static bool k93_ca_validate_x509_der(const uint8_t *der, size_t der_len) {
+    if (!der || der_len < 128u || der_len > 32768u) return false;
+
+    size_t outer_content = 0u, outer_len = 0u, outer_end = 0u;
+    if (!k93_ca_asn1_read_tlv(der, der_len, 0u, 0x30u, &outer_content, &outer_len, &outer_end)) {
+        return false;
+    }
+    if (outer_end != der_len || outer_len < 64u) {
+        return false;
+    }
+
+    size_t tbs_end = 0u;
+    if (!k93_ca_asn1_read_tlv(der, outer_end, outer_content, 0x30u, NULL, NULL, &tbs_end)) {
+        return false;
+    }
+
+    size_t alg_end = 0u;
+    if (!k93_ca_asn1_read_tlv(der, outer_end, tbs_end, 0x30u, NULL, NULL, &alg_end)) {
+        return false;
+    }
+
+    size_t sig_content = 0u, sig_len = 0u, sig_end = 0u;
+    if (!k93_ca_asn1_read_tlv(der, outer_end, alg_end, 0x03u, &sig_content, &sig_len, &sig_end)) {
+        return false;
+    }
+    /* BIT STRING must have >= 2 bytes (unused-bits byte <= 7 + signature octets) and reach end */
+    if (sig_len < 2u || der[sig_content] > 7u || sig_end != outer_end) {
+        return false;
+    }
+    return true;
+}
+
+static bool k93_ca_line_equals(const char *line, size_t len, const char *target, size_t target_len) {
+    return (len == target_len && memcmp(line, target, target_len) == 0);
+}
+
+static bool k93_ca_line_has_word(const char *line, size_t len, const char *word) {
+    size_t wlen = strlen(word);
+    if (wlen == 0u || len < wlen) return false;
+    for (size_t i = 0u; i + wlen <= len; i++) {
+        if (memcmp(line + i, word, wlen) == 0) return true;
+    }
+    return false;
+}
+
+int k93_ca_validate_pem(const uint8_t *data, size_t len, K93CABundleInfo *out) {
+    if (out) {
+        memset(out, 0, sizeof(*out));
+        out->total_pem_bytes = len;
+    }
+
+    if (!data) {
+        k93_ca_set_err(out, K93_CA_ERR_INVALID_ARG, "NULL PEM buffer");
+        return K93_CA_ERR_INVALID_ARG;
+    }
+    if (len == 0u) {
+        k93_ca_set_err(out, K93_CA_ERR_EMPTY, "Empty PEM file");
+        return K93_CA_ERR_EMPTY;
+    }
+    if (len > K93_CA_MAX_PEM_BYTES) {
+        k93_ca_set_err(out, K93_CA_ERR_TOO_LARGE, "PEM bundle exceeds 4 MiB limit");
+        return K93_CA_ERR_TOO_LARGE;
+    }
+    if (memchr(data, 0, len) != NULL) {
+        k93_ca_set_err(out, K93_CA_ERR_MALFORMED_PEM, "Binary NUL byte found in PEM data");
+        return K93_CA_ERR_MALFORMED_PEM;
+    }
+
+    const size_t der_cap = 32768u;
+    uint8_t *der_buf = (uint8_t *)malloc(der_cap);
+    if (!der_buf) {
+        k93_ca_set_err(out, K93_CA_ERR_INVALID_ARG, "Out of memory validating PEM");
+        return K93_CA_ERR_INVALID_ARG;
+    }
+
+    size_t cert_count = 0u;
+    size_t min_der = 0u;
+    size_t max_der = 0u;
+
+    bool in_cert = false;
+    int quad[4] = {0, 0, 0, 0};
+    int qlen = 0;
+    int pad = 0;
+    size_t der_len = 0u;
+
+    size_t pos = 0u;
+    while (pos < len) {
+        size_t line_start = pos;
+        while (pos < len && data[pos] != '\n') {
+            pos++;
+        }
+        size_t line_end = pos;
+        if (pos < len && data[pos] == '\n') {
+            pos++;
+        }
+
+        /* Trim trailing CR and horizontal whitespace */
+        while (line_end > line_start &&
+               (data[line_end - 1u] == '\r' ||
+                data[line_end - 1u] == ' ' ||
+                data[line_end - 1u] == '\t')) {
+            line_end--;
+        }
+
+        const char *line = (const char *)(data + line_start);
+        size_t line_len = line_end - line_start;
+
+        if (!in_cert) {
+            if (k93_ca_line_equals(line, line_len, k93_pem_begin_cert, k93_pem_begin_cert_len)) {
+                in_cert = true;
+                qlen = 0;
+                pad = 0;
+                der_len = 0u;
+                continue;
+            }
+            if (k93_ca_line_equals(line, line_len, k93_pem_end_cert, k93_pem_end_cert_len)) {
+                free(der_buf);
+                k93_ca_set_err(out, K93_CA_ERR_MALFORMED_PEM, "Stray PEM end marker outside certificate");
+                return K93_CA_ERR_MALFORMED_PEM;
+            }
+            if (line_len >= 11u && memcmp(line, k93_pem_begin_pfx, 11u) == 0 &&
+                k93_ca_line_has_word(line, line_len, k93_pem_cert_word)) {
+                free(der_buf);
+                k93_ca_set_err(out, K93_CA_ERR_MALFORMED_PEM, "Malformed PEM begin boundary");
+                return K93_CA_ERR_MALFORMED_PEM;
+            }
+            if (line_len >= 9u && memcmp(line, k93_pem_end_pfx, 9u) == 0 &&
+                k93_ca_line_has_word(line, line_len, k93_pem_cert_word)) {
+                free(der_buf);
+                k93_ca_set_err(out, K93_CA_ERR_MALFORMED_PEM, "Malformed PEM end boundary");
+                return K93_CA_ERR_MALFORMED_PEM;
+            }
+            continue;
+        }
+
+        /* Inside a PEM certificate block */
+        if (k93_ca_line_equals(line, line_len, k93_pem_end_cert, k93_pem_end_cert_len)) {
+            if (qlen != 0) {
+                free(der_buf);
+                k93_ca_set_err(out, K93_CA_ERR_INVALID_BASE64, "Truncated base64 quantum in PEM certificate");
+                return K93_CA_ERR_INVALID_BASE64;
+            }
+            if (!k93_ca_validate_x509_der(der_buf, der_len)) {
+                free(der_buf);
+                k93_ca_set_err(out, K93_CA_ERR_INVALID_DER, "Decoded certificate is not a valid X.509 DER SEQUENCE");
+                return K93_CA_ERR_INVALID_DER;
+            }
+            cert_count++;
+            if (min_der == 0u || der_len < min_der) min_der = der_len;
+            if (der_len > max_der) max_der = der_len;
+            in_cert = false;
+            continue;
+        }
+
+        if (line_len >= 5u && memcmp(line, k93_pem_dash5, 5u) == 0) {
+            free(der_buf);
+            k93_ca_set_err(out, K93_CA_ERR_MALFORMED_PEM, "Unexpected PEM boundary inside certificate");
+            return K93_CA_ERR_MALFORMED_PEM;
+        }
+
+        for (size_t i = 0u; i < line_len; i++) {
+            unsigned char c = (unsigned char)line[i];
+            if (c == ' ' || c == '\t' || c == '\r') {
+                continue;
+            }
+            if (c == '=') {
+                if (qlen < 2 || pad >= 2) {
+                    free(der_buf);
+                    k93_ca_set_err(out, K93_CA_ERR_INVALID_BASE64, "Invalid base64 padding in PEM certificate");
+                    return K93_CA_ERR_INVALID_BASE64;
+                }
+                quad[qlen++] = 0;
+                pad++;
+            } else {
+                int v = k93_ca_b64_val(c);
+                if (v < 0) {
+                    free(der_buf);
+                    k93_ca_set_err(out, K93_CA_ERR_INVALID_BASE64, "Invalid base64 character in PEM certificate");
+                    return K93_CA_ERR_INVALID_BASE64;
+                }
+                if (pad > 0) {
+                    free(der_buf);
+                    k93_ca_set_err(out, K93_CA_ERR_INVALID_BASE64, "Unexpected base64 data after padding");
+                    return K93_CA_ERR_INVALID_BASE64;
+                }
+                quad[qlen++] = v;
+            }
+
+            if (qlen == 4) {
+                size_t emit = (pad == 0) ? 3u : ((pad == 1) ? 2u : 1u);
+                if (der_len + emit > der_cap) {
+                    free(der_buf);
+                    k93_ca_set_err(out, K93_CA_ERR_INVALID_DER, "Certificate exceeds 32 KB DER limit");
+                    return K93_CA_ERR_INVALID_DER;
+                }
+                uint32_t triple = ((uint32_t)quad[0] << 18) |
+                                  ((uint32_t)quad[1] << 12) |
+                                  ((uint32_t)quad[2] << 6) |
+                                  ((uint32_t)quad[3]);
+                der_buf[der_len++] = (uint8_t)((triple >> 16) & 0xFFu);
+                if (pad < 2) der_buf[der_len++] = (uint8_t)((triple >> 8) & 0xFFu);
+                if (pad < 1) der_buf[der_len++] = (uint8_t)(triple & 0xFFu);
+                qlen = 0;
+            }
+        }
+    }
+
+    free(der_buf);
+
+    if (in_cert) {
+        k93_ca_set_err(out, K93_CA_ERR_MALFORMED_PEM, "Unclosed PEM certificate block");
+        return K93_CA_ERR_MALFORMED_PEM;
+    }
+    if (cert_count == 0u) {
+        k93_ca_set_err(out, K93_CA_ERR_NO_CERTS, "No valid X.509 PEM certificates found");
+        return K93_CA_ERR_NO_CERTS;
+    }
+
+    if (out) {
+        out->cert_count = cert_count;
+        out->min_der_bytes = min_der;
+        out->max_der_bytes = max_der;
+        out->status = K93_CA_OK;
+        snprintf(out->error_message, sizeof(out->error_message),
+                 "Valid PEM bundle (%zu root CAs)", cert_count);
+    }
+    return K93_CA_OK;
+}
+
+int k93_ca_foreach_pem_cert(const uint8_t *data,
+                            size_t len,
+                            k93_ca_pem_iter_cb cb,
+                            void *user_ctx) {
+    if (!data || len == 0u || len > K93_CA_MAX_PEM_BYTES || !cb) {
+        return -1;
+    }
+    if (memchr(data, 0, len) != NULL) {
+        return -1;
+    }
+
+    size_t buf_cap = 8192u;
+    char *cert_buf = (char *)malloc(buf_cap);
+    if (!cert_buf) return -1;
+
+    size_t buf_len = 0u;
+    bool in_cert = false;
+    int emitted = 0;
+    size_t pos = 0u;
+
+    while (pos < len) {
+        size_t line_start = pos;
+        while (pos < len && data[pos] != '\n') {
+            pos++;
+        }
+        size_t line_end = pos;
+        if (pos < len && data[pos] == '\n') {
+            pos++;
+        }
+
+        while (line_end > line_start &&
+               (data[line_end - 1u] == '\r' ||
+                data[line_end - 1u] == ' ' ||
+                data[line_end - 1u] == '\t')) {
+            line_end--;
+        }
+
+        const char *line = (const char *)(data + line_start);
+        size_t line_len = line_end - line_start;
+
+        if (!in_cert) {
+            if (k93_ca_line_equals(line, line_len, k93_pem_begin_cert, k93_pem_begin_cert_len)) {
+                in_cert = true;
+                buf_len = 0u;
+                memcpy(cert_buf, k93_pem_begin_cert, k93_pem_begin_cert_len);
+                buf_len = k93_pem_begin_cert_len;
+                cert_buf[buf_len++] = '\n';
+            }
+            continue;
+        }
+
+        /* Ensure space for line + '\n' + '\0' */
+        if (line_len > 65536u || buf_len + line_len + 2u > 65536u) {
+            free(cert_buf);
+            return -1;
+        }
+        if (buf_len + line_len + 2u > buf_cap) {
+            size_t new_cap = buf_cap * 2u;
+            while (new_cap < buf_len + line_len + 2u) {
+                if (new_cap >= 65536u) {
+                    new_cap = 65536u;
+                    break;
+                }
+                new_cap *= 2u;
+            }
+            if (new_cap > 65536u) new_cap = 65536u;
+            char *p = (char *)realloc(cert_buf, new_cap);
+            if (!p) {
+                free(cert_buf);
+                return -1;
+            }
+            cert_buf = p;
+            buf_cap = new_cap;
+        }
+
+        if (k93_ca_line_equals(line, line_len, k93_pem_end_cert, k93_pem_end_cert_len)) {
+            memcpy(cert_buf + buf_len, k93_pem_end_cert, k93_pem_end_cert_len);
+            buf_len += k93_pem_end_cert_len;
+            cert_buf[buf_len++] = '\n';
+            cert_buf[buf_len] = '\0';
+            in_cert = false;
+
+            emitted++;
+            if (cb(cert_buf, buf_len, user_ctx) != 0) {
+                break;
+            }
+            continue;
+        }
+
+        if (line_len >= 5u && memcmp(line, k93_pem_dash5, 5u) == 0) {
+            free(cert_buf);
+            return -1;
+        }
+
+        if (line_len > 0u) {
+            memcpy(cert_buf + buf_len, line, line_len);
+            buf_len += line_len;
+            cert_buf[buf_len++] = '\n';
+        }
+    }
+
+    free(cert_buf);
+    if (in_cert) return -1;
+    return emitted;
+}

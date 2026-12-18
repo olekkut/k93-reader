@@ -69,11 +69,19 @@ static NSData *K93FB2ExtractFromZipPath(NSString *filePath, NSString **outEntryN
         return nil;
     }
 
-    if (outEntryName) {
-        mz_zip_archive_file_stat st;
-        if (mz_zip_reader_file_stat(&zip, (mz_uint)targetIdx, &st)) {
-            *outEntryName = [NSString stringWithUTF8String:st.m_filename];
+    mz_zip_archive_file_stat st;
+    if (!mz_zip_reader_file_stat(&zip, (mz_uint)targetIdx, &st) ||
+        st.m_uncomp_size == 0 ||
+        st.m_uncomp_size > (48ULL * 1024ULL * 1024ULL)) {
+        mz_zip_reader_end(&zip);
+        if (error) {
+            *error = [NSError errorWithDomain:kK93FB2ErrorDomain code:3
+                                     userInfo:@{ NSLocalizedDescriptionKey: @"FB2 ZIP entry is empty or exceeds 48 MB safety limit." }];
         }
+        return nil;
+    }
+    if (outEntryName) {
+        *outEntryName = [NSString stringWithUTF8String:st.m_filename];
     }
 
     size_t uncompSize = 0;
@@ -1056,7 +1064,7 @@ static void K93FB2ParseDescriptionUTF8(const char *xml, size_t len,
             } else if (isClosing && titleDepth > 0) {
                 titleDepth--;
                 if (titleDepth == 0 && titleLines.count > 0) {
-                    NSString *joined = [titleLines componentsJoinedByString:@" — "];
+                    NSString *joined = [titleLines componentsJoinedByString:@" - "];
                     NSString *blockText = [titleLines componentsJoinedByString:@"\n"];
                     K93TextBlock *blk = [[K93TextBlock alloc] init];
                     if (poemDepth > 0) {

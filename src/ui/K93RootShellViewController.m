@@ -302,7 +302,7 @@ static NSString *k93_shellSortLabel(K93SortOrder order) {
 @property (nonatomic, strong) UIButton *leftPillButton;
 @property (nonatomic, strong) UIView *leftPillAccentBar;
 
-/* Zone 2: Center Primary Capsule (328x44: 76 / 84 / 74 / 86 + 4px end insets) */
+/* Zone 2: Center Primary Capsule (364x44: 72 / 80 / 92 / 112 + 4px end insets) */
 @property (nonatomic, strong) UIView *centerCapsuleContainer;
 @property (nonatomic, strong) UIImageView *centerCapsuleBgView;
 @property (nonatomic, strong) UIImageView *activeTabPillBgView;
@@ -341,6 +341,18 @@ static NSString *k93_shellSortLabel(K93SortOrder order) {
 @end
 
 @implementation K93RootShellViewController
+
++ (NSArray<NSString *> *)tabTitles {
+    return @[@"Home", @"Library", @"Discover", @"Web Server"];
+}
+
+- (K93OPDSViewController *)discoverViewController {
+    return self.opdsViewController;
+}
+
+- (K93WiFiTransferViewController *)webServerViewController {
+    return self.centerViewController;
+}
 
 - (instancetype)init {
     self = [super initWithNibName:nil bundle:nil];
@@ -420,6 +432,7 @@ static NSString *k93_shellSortLabel(K93SortOrder order) {
     __weak typeof(self) weakSelf = self;
 
     self.libraryViewController = [[K93LibraryViewController alloc] init];
+    self.libraryViewController.shellHostViewController = self;
     self.libraryViewController.onShellStateChanged = ^{
         [weakSelf syncTopChromeState];
     };
@@ -448,10 +461,10 @@ static NSString *k93_shellSortLabel(K93SortOrder order) {
 
 - (UIViewController *)viewControllerForTab:(K93ShellTab)tab {
     switch (tab) {
-        case K93ShellTabHome:    return self.homeViewController;
-        case K93ShellTabLibrary: return self.libraryViewController;
-        case K93ShellTabOPDS:    return self.opdsViewController;
-        case K93ShellTabCenter:  return self.centerViewController;
+        case K93ShellTabHome:      return self.homeViewController;
+        case K93ShellTabLibrary:   return self.libraryViewController;
+        case K93ShellTabDiscover:  return self.opdsViewController;
+        case K93ShellTabWebServer: return self.centerViewController;
     }
     return self.libraryViewController;
 }
@@ -531,13 +544,14 @@ static NSString *k93_shellSortLabel(K93SortOrder order) {
     self.activeTabAccentBar.userInteractionEnabled = NO;
     [self.centerCapsuleContainer addSubview:self.activeTabAccentBar];
 
-    NSArray<NSString *> *titles = @[@"Home", @"Library", @"OPDS", @"Center"];
+    NSArray<NSString *> *titles = [[self class] tabTitles];
     NSMutableArray<UIButton *> *btns = [NSMutableArray arrayWithCapacity:4];
     for (NSInteger i = 0; i < 4; i++) {
         UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
         b.tag = i;
         [b setTitle:titles[(NSUInteger)i] forState:UIControlStateNormal];
         b.titleLabel.font = [UIFont fontWithName:@"HelveticaNeue-Medium" size:14.0f] ?: [UIFont systemFontOfSize:14.0f];
+        b.titleLabel.lineBreakMode = NSLineBreakByClipping;
         [b addTarget:self action:@selector(handleTabButtonTapped:) forControlEvents:UIControlEventTouchUpInside];
         [self.centerCapsuleContainer addSubview:b];
         [btns addObject:b];
@@ -730,6 +744,13 @@ static NSString *k93_shellSortLabel(K93SortOrder order) {
 }
 
 - (void)syncTopChromeState {
+    if (self.isSearchExpanded &&
+        self.libraryViewController.searchQuery.length == 0 &&
+        self.searchTextField.text.length > 0 &&
+        !self.searchTextField.isFirstResponder) {
+        self.searchTextField.text = @"";
+        self.isSearchExpanded = NO;
+    }
     BOOL multiSelect = (self.activeTab == K93ShellTabLibrary && self.libraryViewController.isSelectionMode);
     BOOL searchActive = (!multiSelect && self.isSearchExpanded);
     BOOL normalChrome = (!multiSelect && !searchActive);
@@ -752,11 +773,11 @@ static NSString *k93_shellSortLabel(K93SortOrder order) {
             leftTitle = self.libraryViewController.leftPillTitle;
             showLeftAccent = ![leftTitle isEqualToString:@"Collections"];
             break;
-        case K93ShellTabOPDS:
-            leftTitle = @"Catalogs";
+        case K93ShellTabDiscover:
+            leftTitle = @"Sources";
             break;
-        case K93ShellTabCenter:
-            leftTitle = self.centerViewController.isServerRunning ? @"LAN On" : @"LAN Off";
+        case K93ShellTabWebServer:
+            leftTitle = self.centerViewController.isServerRunning ? @"Server On" : @"Server Off";
             showLeftAccent = self.centerViewController.isServerRunning;
             break;
     }
@@ -825,14 +846,14 @@ static NSString *k93_shellSortLabel(K93SortOrder order) {
     self.leftPillButton.frame = self.leftPillContainer.bounds;
     self.leftPillAccentBar.frame = CGRectMake(floorf((leftW - 28.0f) * 0.5f), barH - 6.0f, 28.0f, 2.0f);
 
-    /* Zone 2: Center Primary Capsule: Portrait x=220..548 (328), Landscape x=348..676 (328) */
-    CGFloat centerW = 328.0f;
+    /* Zone 2: Center Primary Capsule: 364x44 (Portrait x=202..566, Landscape x=330..694) */
+    CGFloat centerW = 364.0f;
     CGFloat centerX = floorf((float)((w - centerW) * 0.5f));
     self.centerCapsuleContainer.frame = CGRectMake(centerX, topY, centerW, barH);
     self.centerCapsuleBgView.frame = self.centerCapsuleContainer.bounds;
 
-    /* Exact tab widths: 76 / 84 / 74 / 86 px + 4 px end insets = 328 px */
-    const CGFloat tabWidths[4] = { 76.0f, 84.0f, 74.0f, 86.0f };
+    /* Exact tab widths: Home=72, Library=80, Discover=92, Web Server=112 + 4 px end insets = 364 px */
+    const CGFloat tabWidths[4] = { 72.0f, 80.0f, 92.0f, 112.0f };
     CGFloat tx = 4.0f;
     for (NSUInteger i = 0; i < 4 && i < self.tabButtons.count; i++) {
         CGFloat tw = tabWidths[i];
@@ -902,11 +923,11 @@ static NSString *k93_shellSortLabel(K93SortOrder order) {
         case K93ShellTabLibrary:
             [self.libraryViewController presentCollectionsPopoverFromHostView:self.view];
             break;
-        case K93ShellTabOPDS:
+        case K93ShellTabDiscover:
             [self.opdsViewController presentCatalogsMenuFromSourceView:self.leftPillContainer
                                                                   rect:self.leftPillContainer.bounds];
             break;
-        case K93ShellTabCenter:
+        case K93ShellTabWebServer:
             [self.centerViewController toggleServerQuick];
             [self syncTopChromeState];
             break;
@@ -980,9 +1001,12 @@ static NSString *k93_shellSortLabel(K93SortOrder order) {
     NSMutableArray<K93MenuAction *> *actions = [NSMutableArray array];
     __weak typeof(self) weakSelf = self;
 
-    NSString *gridListTitle = self.libraryViewController.isGridMode ? @"List View" : @"Grid View";
+    BOOL isGrid = self.libraryViewController.isGridMode;
+    NSString *gridListTitle = isGrid ? @"List View" : @"Grid View";
     [actions addObject:[K93MenuAction actionWithTitle:gridListTitle
                                              subtitle:@"Switch Library layout"
+                                           detailText:nil
+                                             iconName:(isGrid ? @"list" : @"grid")
                                                 style:K93MenuActionStyleDefault
                                               checked:NO
                                               handler:^{
@@ -992,9 +1016,21 @@ static NSString *k93_shellSortLabel(K93SortOrder order) {
         [weakSelf.libraryViewController toggleGridListMode];
     }]];
 
+    NSString *densityName = [K93LibraryViewController displayNameForGridDensity:self.libraryViewController.gridDensity];
+    [actions addObject:[K93MenuAction actionWithTitle:[NSString stringWithFormat:@"Grid Density: %@", densityName]
+                                             subtitle:nil
+                                           detailText:nil
+                                             iconName:@"density"
+                                                style:K93MenuActionStyleDefault
+                                              checked:NO
+                                              handler:^{
+        [weakSelf presentGridDensityMenu];
+    }]];
+
     [actions addObject:[K93MenuAction actionWithTitle:@"Sort By"
                                              subtitle:nil
                                            detailText:k93_shellSortLabel(self.libraryViewController.sortOrder)
+                                             iconName:@"sort"
                                                 style:K93MenuActionStyleDefault
                                               checked:NO
                                               handler:^{
@@ -1003,6 +1039,8 @@ static NSString *k93_shellSortLabel(K93SortOrder order) {
 
     [actions addObject:[K93MenuAction actionWithTitle:@"Select Books"
                                              subtitle:@"Batch add to collection, mark read, or delete"
+                                           detailText:nil
+                                             iconName:@"select"
                                                 style:K93MenuActionStyleDefault
                                               checked:NO
                                               handler:^{
@@ -1015,6 +1053,7 @@ static NSString *k93_shellSortLabel(K93SortOrder order) {
     [actions addObject:[K93MenuAction actionWithTitle:@"Theme"
                                              subtitle:nil
                                            detailText:(self.currentTheme.displayName ?: @"Day Paper")
+                                             iconName:@"theme"
                                                 style:K93MenuActionStyleDefault
                                               checked:NO
                                               handler:^{
@@ -1023,6 +1062,7 @@ static NSString *k93_shellSortLabel(K93SortOrder order) {
 
     if ([reg isModuleEnabled:K93ModuleIdKoSync]) {
         [actions addObject:[K93MenuAction actionWithTitle:@"KOReader Sync (kosync)"
+                                                 iconName:@"sync"
                                                     style:K93MenuActionStyleDefault
                                                   handler:^{
             [weakSelf.libraryViewController openKoSyncSettings];
@@ -1032,24 +1072,28 @@ static NSString *k93_shellSortLabel(K93SortOrder order) {
     [actions addObject:[K93MenuAction sectionHeaderWithTitle:@"Tools & Maintenance"]];
 
     [actions addObject:[K93MenuAction actionWithTitle:@"Modules & Extensions"
+                                             iconName:@"modules"
                                                 style:K93MenuActionStyleDefault
                                               handler:^{
         [weakSelf openModulesSheet];
     }]];
 
     [actions addObject:[K93MenuAction actionWithTitle:@"Storage Inspector"
+                                             iconName:@"storage"
                                                 style:K93MenuActionStyleDefault
                                               handler:^{
         [weakSelf openStorageInspectorSheet];
     }]];
 
     [actions addObject:[K93MenuAction actionWithTitle:@"About & Diagnostics"
+                                             iconName:@"diagnostics"
                                                 style:K93MenuActionStyleDefault
                                               handler:^{
         [weakSelf openDiagnosticsSheet];
     }]];
 
     [actions addObject:[K93MenuAction actionWithTitle:@"Rescan Library"
+                                             iconName:@"sync"
                                                 style:K93MenuActionStyleDefault
                                               handler:^{
         [weakSelf.libraryViewController reloadLibraryFromDisk];
@@ -1061,6 +1105,67 @@ static NSString *k93_shellSortLabel(K93SortOrder order) {
     [K93ThemedMenuController presentMenuFrom:self
                                        title:@"Library & Tools"
                                      message:nil
+                                     actions:actions
+                                  sourceView:self.moreBtnContainer
+                                  sourceRect:self.moreBtnContainer.bounds
+                                       theme:self.currentTheme];
+}
+
+- (void)presentGridDensityMenu {
+    K93LibraryGridDensity cur = self.libraryViewController.gridDensity;
+    __weak typeof(self) weakSelf = self;
+    NSArray<K93MenuAction *> *actions = @[
+        [K93MenuAction actionWithTitle:@"Compact"
+                              subtitle:@"5 cols Portrait, 6 cols Landscape"
+                            detailText:nil
+                              iconName:@"density"
+                                 style:K93MenuActionStyleDefault
+                               checked:(cur == K93LibraryGridDensityCompact)
+                               handler:^{
+            if (weakSelf.activeTab != K93ShellTabLibrary) {
+                [weakSelf selectTab:K93ShellTabLibrary];
+            }
+            if (!weakSelf.libraryViewController.isGridMode) {
+                [weakSelf.libraryViewController toggleGridListMode];
+            }
+            [weakSelf.libraryViewController setGridDensityAndReload:K93LibraryGridDensityCompact];
+        }],
+        [K93MenuAction actionWithTitle:@"Standard"
+                              subtitle:@"4 cols Portrait, 5 cols Landscape"
+                            detailText:nil
+                              iconName:@"density"
+                                 style:K93MenuActionStyleDefault
+                               checked:(cur == K93LibraryGridDensityStandard)
+                               handler:^{
+            if (weakSelf.activeTab != K93ShellTabLibrary) {
+                [weakSelf selectTab:K93ShellTabLibrary];
+            }
+            if (!weakSelf.libraryViewController.isGridMode) {
+                [weakSelf.libraryViewController toggleGridListMode];
+            }
+            [weakSelf.libraryViewController setGridDensityAndReload:K93LibraryGridDensityStandard];
+        }],
+        [K93MenuAction actionWithTitle:@"Large"
+                              subtitle:@"3 cols Portrait, 4 cols Landscape"
+                            detailText:nil
+                              iconName:@"grid"
+                                 style:K93MenuActionStyleDefault
+                               checked:(cur == K93LibraryGridDensityLarge)
+                               handler:^{
+            if (weakSelf.activeTab != K93ShellTabLibrary) {
+                [weakSelf selectTab:K93ShellTabLibrary];
+            }
+            if (!weakSelf.libraryViewController.isGridMode) {
+                [weakSelf.libraryViewController toggleGridListMode];
+            }
+            [weakSelf.libraryViewController setGridDensityAndReload:K93LibraryGridDensityLarge];
+        }],
+        [K93MenuAction cancelActionWithTitle:@"Cancel" handler:nil]
+    ];
+
+    [K93ThemedMenuController presentMenuFrom:self
+                                       title:@"Grid Density"
+                                     message:@"Choose cover size for the Library grid."
                                      actions:actions
                                   sourceView:self.moreBtnContainer
                                   sourceRect:self.moreBtnContainer.bounds
@@ -1081,6 +1186,8 @@ static NSString *k93_shellSortLabel(K93SortOrder order) {
         K93SortOrder ord = (K93SortOrder)n.integerValue;
         [actions addObject:[K93MenuAction actionWithTitle:k93_shellSortLabel(ord)
                                                  subtitle:nil
+                                               detailText:nil
+                                                 iconName:@"sort"
                                                     style:K93MenuActionStyleDefault
                                                   checked:(ord == cur)
                                                   handler:^{
@@ -1108,6 +1215,8 @@ static NSString *k93_shellSortLabel(K93SortOrder order) {
         NSString *sub = t.isDark ? @"Dark IPS" : (t.isEInk ? @"High-Contrast Matte" : @"Light Paper");
         [actions addObject:[K93MenuAction actionWithTitle:t.displayName
                                                  subtitle:sub
+                                               detailText:nil
+                                                 iconName:(t.isDark ? @"moon" : @"theme")
                                                     style:K93MenuActionStyleDefault
                                                   checked:(t.mode == self.currentTheme.mode)
                                                   handler:^{

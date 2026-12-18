@@ -79,6 +79,9 @@ typedef NS_ENUM(NSInteger, K93SelectionAction) {
 - (void)readerChromeDidTapScanEnhance:(K93ReaderChrome *)chrome;
 - (void)readerChromeDidRequestPreviousChapter:(K93ReaderChrome *)chrome;
 - (void)readerChromeDidRequestNextChapter:(K93ReaderChrome *)chrome;
+
+/* v1.0.0 optional callbacks (Vector Ink) */
+- (void)readerChromeDidTapInk:(K93ReaderChrome *)chrome;
 @end
 
 @interface K93ReaderChrome : NSObject <UIGestureRecognizerDelegate>
@@ -98,6 +101,8 @@ typedef NS_ENUM(NSInteger, K93SelectionAction) {
 @property (nonatomic, assign) BOOL showDictionaryButton;
 @property (nonatomic, assign) BOOL showSyncButton;
 @property (nonatomic, assign) BOOL showAudioButton;
+@property (nonatomic, assign) BOOL showInkButton;     /* YES on PDF/DjVu to show Ink / Draw circular HUD button + More item */
+@property (nonatomic, assign) BOOL inkModeActive;     /* YES while freehand vector ink mode is active */
 @property (nonatomic, assign) BOOL showDocumentTools; /* YES on PDF/DjVu to show Crop/Flow/Scan in More menu */
 @property (nonatomic, assign) BOOL horizontalSwipesEnabled; /* default YES; set NO when Slide/Scroll handles horizontal pan */
 @property (nonatomic, assign) K93LineGuideLevel lineGuideLevel;
@@ -116,6 +121,7 @@ typedef NS_ENUM(NSInteger, K93SelectionAction) {
 @property (nonatomic, strong, readonly, nullable) UIButton *syncButton;
 @property (nonatomic, strong, readonly, nullable) UIButton *dictionaryButton;
 @property (nonatomic, strong, readonly, nullable) UIButton *audioButton;
+@property (nonatomic, strong, readonly, nullable) UIButton *inkButton;
 
 /* Global persisted tap-zone profile & right-edge gesture helpers (NSUserDefaults). */
 + (K93TapProfile)savedTapProfile;

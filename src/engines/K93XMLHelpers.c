@@ -281,6 +281,10 @@ static const uint16_t k93_win1250_table[128] = {
 };
 
 char *k93_win1250_to_utf8(const uint8_t *src, size_t src_len, size_t *out_len) {
+    if ((src == NULL && src_len > 0U) || src_len > (SIZE_MAX - 1U) / 3U) {
+        if (out_len) *out_len = 0;
+        return NULL;
+    }
     /* Worst case: every byte becomes 3 UTF-8 bytes */
     size_t cap = src_len * 3U + 1U;
     char *dst = (char *)malloc(cap);
@@ -405,7 +409,12 @@ char *k93_resolve_zip_path(const char *base_file_path, const char *relative_href
             int hi = k93_hex_val(relative_href[i + 1]);
             int lo = k93_hex_val(relative_href[i + 2]);
             if (hi >= 0 && lo >= 0) {
-                decoded[dlen++] = (char)((hi << 4) | lo);
+                char dec = (char)((hi << 4) | lo);
+                if (dec == '\0') {
+                    free(decoded);
+                    return NULL;
+                }
+                decoded[dlen++] = (dec == '\\') ? '/' : dec;
                 i += 2;
                 continue;
             }

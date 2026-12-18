@@ -12,6 +12,8 @@
 #import "K93CustomizeSheetViewController.h"
 #import "K93LineGuideOverlayView.h"
 #import "K93PageStageController.h"
+#import "K93InkOverlayView.h"
+#import "K93InkToolbarView.h"
 #import "K93OverlayViewController.h"
 #import "K93TOCBookmarksViewController.h"
 #import "K93BookDetailsViewController.h"
@@ -20,6 +22,8 @@
 #import "K93ModuleRegistry.h"
 #import "K93DictionaryViewController.h"
 #import "K93MemoryCoordinator.h"
+#import "K93ReaderTelemetry.h"
+#import <QuartzCore/QuartzCore.h>
 #import <math.h>
 
 static const CGFloat kK93DjVuPeekZoneSize = 52.0;
@@ -56,9 +60,14 @@ static CGFloat k93_djvuReaderOnePx(void) {
 @property (nonatomic, assign) CGRect renderedOddNormCrop;
 @property (nonatomic, assign) CGRect renderedEvenNormCrop;
 @property (nonatomic, assign) K93ScanEnhanceConfig renderedEnhanceConfig;
+@property (nonatomic, assign) BOOL continuousStageMode;
+@property (nonatomic, assign) CGFloat continuousScale;
 
 @property (nonatomic, copy, nullable) void (^onWillBeginZooming)(K93DjVuPageSlotView *slot);
 @property (nonatomic, copy, nullable) void (^onDidEndZooming)(K93DjVuPageSlotView *slot, CGFloat scale);
+@property (nonatomic, copy, nullable) void (^onDidZoomOrScroll)(K93DjVuPageSlotView *slot);
+
+- (void)applyContinuousStageMode:(BOOL)continuous scale:(CGFloat)scale;
 @end
 
 @implementation K93DjVuPageSlotView
@@ -67,6 +76,7 @@ static CGFloat k93_djvuReaderOnePx(void) {
     self = [super initWithFrame:frame];
     if (self) {
         _boundPageIndex = -1;
+        _continuousScale = 1.0;
 
         _zoomScrollView = [[UIScrollView alloc] initWithFrame:self.bounds];
         _zoomScrollView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
@@ -93,10 +103,65 @@ static CGFloat k93_djvuReaderOnePx(void) {
 }
 
 - (void)dealloc {
+    _zoomScrollView.delegate = nil;
     [self unbindAndDetach];
 }
 
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    if (self.continuousStageMode) {
+        self.zoomScrollView.frame = self.bounds;
+        self.zoomScrollView.contentSize = self.bounds.size;
+        self.zoomScrollView.contentOffset = CGPointZero;
+        self.pageContainerView.center = CGPointMake(CGRectGetMidX(self.bounds), CGRectGetMidY(self.bounds));
+    }
+}
+
+- (void)applyContinuousStageMode:(BOOL)continuous scale:(CGFloat)scale {
+    CGFloat clampedScale = MAX(1.0, scale);
+    self.continuousStageMode = continuous;
+    self.continuousScale = continuous ? clampedScale : 1.0;
+
+    if (continuous) {
+        self.zoomScrollView.scrollEnabled = NO;
+        self.zoomScrollView.pinchGestureRecognizer.enabled = NO;
+        if (fabs(self.zoomScrollView.zoomScale - 1.0) > 0.001) {
+            self.zoomScrollView.zoomScale = 1.0;
+        }
+        self.zoomScrollView.frame = self.bounds;
+        self.zoomScrollView.contentSize = self.bounds.size;
+        self.zoomScrollView.contentOffset = CGPointZero;
+        if (self.renderedTargetFrameSize.width > 1.0 && self.renderedTargetFrameSize.height > 1.0) {
+            if (!CGSizeEqualToSize(self.pageContainerView.bounds.size, self.renderedTargetFrameSize)) {
+                self.pageContainerView.transform = CGAffineTransformIdentity;
+                self.pageContainerView.bounds = CGRectMake(0.0, 0.0,
+                                                           self.renderedTargetFrameSize.width,
+                                                           self.renderedTargetFrameSize.height);
+            }
+            self.pageContainerView.transform = CGAffineTransformMakeScale(clampedScale, clampedScale);
+            self.pageContainerView.center = CGPointMake(CGRectGetMidX(self.bounds), CGRectGetMidY(self.bounds));
+        }
+    } else {
+        self.zoomScrollView.scrollEnabled = YES;
+        self.zoomScrollView.pinchGestureRecognizer.enabled = YES;
+        if (fabs(self.zoomScrollView.zoomScale - 1.0) < 0.001) {
+            self.pageContainerView.transform = CGAffineTransformIdentity;
+            if (self.renderedTargetFrameSize.width > 1.0 && self.renderedTargetFrameSize.height > 1.0) {
+                self.pageContainerView.frame = CGRectMake(0.0, 0.0,
+                                                          self.renderedTargetFrameSize.width,
+                                                          self.renderedTargetFrameSize.height);
+                self.zoomScrollView.contentSize = self.renderedTargetFrameSize;
+                [self centerPageContainerView];
+            }
+        }
+    }
+}
+
 - (void)centerPageContainerView {
+    if (self.continuousStageMode) {
+        self.pageContainerView.center = CGPointMake(CGRectGetMidX(self.bounds), CGRectGetMidY(self.bounds));
+        return;
+    }
     CGSize boundsSize = self.zoomScrollView.bounds.size;
     CGRect frameToCenter = self.pageContainerView.frame;
     frameToCenter.origin.x = (frameToCenter.size.width < boundsSize.width)
@@ -114,6 +179,7 @@ static CGFloat k93_djvuReaderOnePx(void) {
         self.tiledView = nil;
     }
     self.underlayImageView.image = nil;
+    self.pageContainerView.transform = CGAffineTransformIdentity;
     if (self.zoomScrollView.zoomScale != 1.0) {
         self.zoomScrollView.zoomScale = 1.0;
     }
@@ -126,7 +192,7 @@ static CGFloat k93_djvuReaderOnePx(void) {
 
 - (UIView *)viewForZoomingInScrollView:(UIScrollView *)scrollView {
     (void)scrollView;
-    return self.pageContainerView;
+    return self.continuousStageMode ? nil : self.pageContainerView;
 }
 
 - (void)scrollViewWillBeginZooming:(UIScrollView *)scrollView withView:(UIView *)view {
@@ -140,12 +206,25 @@ static CGFloat k93_djvuReaderOnePx(void) {
 - (void)scrollViewDidZoom:(UIScrollView *)scrollView {
     (void)scrollView;
     [self centerPageContainerView];
+    if (self.onDidZoomOrScroll) {
+        self.onDidZoomOrScroll(self);
+    }
+}
+
+- (void)scrollViewDidScroll:(UIScrollView *)scrollView {
+    (void)scrollView;
+    if (!self.continuousStageMode && self.onDidZoomOrScroll) {
+        self.onDidZoomOrScroll(self);
+    }
 }
 
 - (void)scrollViewDidEndZooming:(UIScrollView *)scrollView withView:(UIView *)view atScale:(CGFloat)scale {
     (void)scrollView;
     (void)view;
     [self centerPageContainerView];
+    if (self.onDidZoomOrScroll) {
+        self.onDidZoomOrScroll(self);
+    }
     if (self.onDidEndZooming) {
         self.onDidEndZooming(self, scale);
     }
@@ -158,11 +237,17 @@ static CGFloat k93_djvuReaderOnePx(void) {
 @interface K93DjVuReaderViewController () <UIGestureRecognizerDelegate,
                                            K93ReaderChromeDelegate,
                                            K93PageStageDataSource,
-                                           K93PageStageDelegate>
+                                           K93PageStageDelegate,
+                                           K93InkOverlayViewDelegate,
+                                           K93InkToolbarViewDelegate>
 @property (nonatomic, strong) K93Book *book;
 @property (nonatomic, strong) K93BookSettings *settings;
 @property (nonatomic, strong, nullable) K93DjVuDocument *djvuDoc;
 @property (nonatomic, strong) K93PageStageController *pageStage;
+@property (nonatomic, strong) K93InkOverlayView *inkOverlayView;
+@property (nonatomic, strong) K93InkToolbarView *inkToolbarView;
+@property (nonatomic, strong) K93InkDrawGestureRecognizer *inkDrawRecognizer;
+@property (nonatomic, assign) BOOL inkModeActive;
 @property (nonatomic, strong) K93LineGuideOverlayView *lineGuideOverlay;
 @property (nonatomic, strong) UITapGestureRecognizer *doubleTapRecognizer;
 @property (nonatomic, strong) K93ReaderChrome *chrome;
@@ -185,6 +270,7 @@ static CGFloat k93_djvuReaderOnePx(void) {
 @property (nonatomic, assign) K93ArticleFlowPlan currentFlowPlan;
 @property (nonatomic, assign) CGSize lastViewportSize;
 @property (nonatomic, assign) BOOL forceResetZoomOnNextBind;
+@property (nonatomic, assign) BOOL preserveArticleFlowStepOnNextStageChange;
 @end
 
 @implementation K93DjVuReaderViewController
@@ -213,13 +299,32 @@ static CGFloat k93_djvuReaderOnePx(void) {
         self.settings.articleFlow = K93ArticleFlowModeTwoColumn;
     }
 
+    double openT0 = CACurrentMediaTime();
     self.djvuDoc = [[K93DjVuDocument alloc] initWithFilePath:self.book.filePath];
+    double openMs = (CACurrentMediaTime() - openT0) * 1000.0;
     if (self.djvuDoc && self.djvuDoc.pageCount > 0) {
         if (self.currentPage >= self.djvuDoc.pageCount) {
             self.currentPage = self.djvuDoc.pageCount - 1;
         }
+        [K93ReaderTelemetry recordBookOpenFormat:@"DjVu"
+                                           title:self.book.title
+                                   fileSizeBytes:self.book.fileSize
+                                       pageCount:self.djvuDoc.pageCount
+                                      durationMs:openMs
+                                        cacheHit:NO
+                                           error:nil];
     } else {
         self.currentPage = 0;
+        NSError *openErr = [NSError errorWithDomain:@"org.olekkut.k93reader.djvu"
+                                               code:-1
+                                           userInfo:@{NSLocalizedDescriptionKey: @"Unable to open DjVu document."}];
+        [K93ReaderTelemetry recordBookOpenFormat:@"DjVu"
+                                           title:self.book.title
+                                   fileSizeBytes:self.book.fileSize
+                                       pageCount:0
+                                      durationMs:openMs
+                                        cacheHit:NO
+                                           error:openErr];
     }
 
     self.pageStage = [[K93PageStageController alloc] initWithFrame:self.view.bounds];
@@ -228,12 +333,26 @@ static CGFloat k93_djvuReaderOnePx(void) {
     self.pageStage.turnMode = [K93PageStageController savedPageTurnMode];
     self.pageStage.rightToLeft = (self.settings.readingDirection == K93ReadingDirectionRTL);
     self.pageStage.verticalPageGap = 12.0;
+    self.pageStage.continuousZoomEnabled = YES;
     [self.view addSubview:self.pageStage.stageView];
+
+    /* Viewport-bounded style-bucketed Vector Ink overlay (inside stageView above scrollView,
+     * strictly below 20px topStatusBarGuardView and 1x zoomResetBadgeButton). */
+    self.inkOverlayView = [[K93InkOverlayView alloc] initWithFrame:self.pageStage.stageView.bounds];
+    self.inkOverlayView.bookId = self.book.bookId;
+    self.inkOverlayView.delegate = self;
+    [self.pageStage.stageView insertSubview:self.inkOverlayView aboveSubview:self.pageStage.scrollView];
 
     self.doubleTapRecognizer = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleDoubleTap:)];
     self.doubleTapRecognizer.numberOfTapsRequired = 2;
     self.doubleTapRecognizer.delegate = self;
     [self.pageStage.stageView addGestureRecognizer:self.doubleTapRecognizer];
+
+    self.inkDrawRecognizer = [[K93InkDrawGestureRecognizer alloc] initWithTarget:self.inkOverlayView
+                                                                          action:@selector(handleDrawGesture:)];
+    self.inkDrawRecognizer.delegate = self;
+    self.inkDrawRecognizer.enabled = NO;
+    [self.pageStage.stageView addGestureRecognizer:self.inkDrawRecognizer];
 
     self.lineGuideOverlay = [[K93LineGuideOverlayView alloc] initWithFrame:self.view.bounds];
     [self.lineGuideOverlay setLineHeight:27.0 stepHeight:28.0];
@@ -247,6 +366,7 @@ static CGFloat k93_djvuReaderOnePx(void) {
     self.chrome.showProgressBar = YES;
     self.chrome.showHighlightButton = NO;
     self.chrome.showSearchButton = NO;
+    self.chrome.showInkButton = YES;
     self.chrome.showDocumentTools = YES;
     self.chrome.horizontalSwipesEnabled = (self.pageStage.turnMode == K93PageTurnModeInstant);
     self.chrome.lineGuideLevel = self.lineGuideOverlay.level;
@@ -260,6 +380,18 @@ static CGFloat k93_djvuReaderOnePx(void) {
     if (self.chrome.tapRecognizer) {
         [self.chrome.tapRecognizer requireGestureRecognizerToFail:self.doubleTapRecognizer];
     }
+
+    /* Floating 422x48 px Specular Glass Vector Ink Toolbar */
+    K93Theme *initTheme = [K93Theme themeForMode:self.settings.themeMode];
+    self.inkToolbarView = [[K93InkToolbarView alloc] initWithTheme:initTheme];
+    self.inkToolbarView.delegate = self;
+    self.inkToolbarView.hidden = YES;
+    self.inkToolbarView.alpha = 0.0;
+    self.inkDrawRecognizer.excludedView = self.inkToolbarView;
+    self.inkOverlayView.activeTool = self.inkToolbarView.selectedTool;
+    self.inkOverlayView.activeColorARGB = self.inkToolbarView.selectedColorARGB;
+    self.inkOverlayView.activeWidthNorm = self.inkToolbarView.selectedWidthNorm;
+    [self.view addSubview:self.inkToolbarView];
 
     /* 52x52pt Top-Left Full-Page Peek zone (zero blur, zero drop shadow) */
     self.peekButton = [UIButton buttonWithType:UIButtonTypeCustom];
@@ -307,14 +439,19 @@ static CGFloat k93_djvuReaderOnePx(void) {
     [super viewWillAppear:animated];
     [self.navigationController setNavigationBarHidden:YES animated:animated];
     self.chrome.showAudioButton = ([self pairedAudiobookForCurrentBook] != nil);
+    [self.inkOverlayView reloadVisiblePagesFromDatabase];
+    [self syncInkOverlayGeometry];
 
     K93DjVuPageSlotView *active = [self activeSlotView];
+    BOOL atRestZoom = (self.pageStage.turnMode == K93PageTurnModeScroll)
+        ? (self.pageStage.continuousZoomScale <= 1.05)
+        : (active && active.zoomScrollView.zoomScale <= 1.05);
     if (self.djvuDoc && active && active.boundPageIndex == self.currentPage &&
-        active.zoomScrollView.zoomScale <= 1.05 &&
+        atRestZoom &&
         self.lastViewportSize.width >= 10.0 && self.lastViewportSize.height >= 10.0) {
         [self.djvuDoc preheatNeighborsForPage:self.currentPage
                                  viewportSize:self.lastViewportSize
-                                     cropMode:self.settings.pdfCropMode
+                                     cropMode:[self effectiveCropModeForCurrentStageMode]
                                   oddNormCrop:self.settings.oddCropRect
                                  evenNormCrop:self.settings.evenCropRect
                                 enhanceConfig:K93ScanEnhanceConfigFromSettings(self.settings)];
@@ -323,6 +460,7 @@ static CGFloat k93_djvuReaderOnePx(void) {
 
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
+    [self.inkOverlayView cancelActiveStroke];
     [self persistProgress];
     [self.djvuDoc cancelPendingPreheat];
     [self.djvuDoc clearCache];
@@ -355,14 +493,25 @@ static CGFloat k93_djvuReaderOnePx(void) {
     [self.djvuDoc clearCache];
     [K93ScanEnhancer releaseScratchBuffers];
     [self.pageStage evictNonCurrentSlotsForMemoryWarning];
+    [self syncInkOverlayGeometry];
+    [self.inkOverlayView handleMemoryWarning];
 }
 
 - (void)handleEvictPageCacheNotification:(NSNotification *)note {
     (void)note;
+    if (![NSThread isMainThread]) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf handleEvictPageCacheNotification:nil];
+        });
+        return;
+    }
     [self.djvuDoc cancelPendingPreheat];
     [self.djvuDoc clearCache];
     [K93ScanEnhancer releaseScratchBuffers];
     [self.pageStage evictNonCurrentSlotsForMemoryWarning];
+    [self syncInkOverlayGeometry];
+    [self.inkOverlayView handleMemoryWarning];
 }
 
 - (void)handleResetTiledZoomNotification:(NSNotification *)note {
@@ -370,25 +519,57 @@ static CGFloat k93_djvuReaderOnePx(void) {
     [self.djvuDoc cancelPendingPreheat];
     [self.djvuDoc clearCache];
     [K93ScanEnhancer releaseScratchBuffers];
+    __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_main_queue(), ^{
-        self.isFullPagePeeking = NO;
-        K93DjVuPageSlotView *active = [self activeSlotView];
-        if (active && active.zoomScrollView.zoomScale > 1.01) {
-            [active.zoomScrollView setZoomScale:1.0 animated:NO];
-            [active centerPageContainerView];
+        __strong typeof(weakSelf) s = weakSelf;
+        if (!s) return;
+        s.isFullPagePeeking = NO;
+        if (s.pageStage.turnMode == K93PageTurnModeScroll) {
+            [s.pageStage resetContinuousZoomAnimated:NO];
+        } else {
+            K93DjVuPageSlotView *active = [s activeSlotView];
+            if (active && active.zoomScrollView.zoomScale > 1.01) {
+                [active.zoomScrollView setZoomScale:1.0 animated:NO];
+                [active centerPageContainerView];
+            }
         }
-        [self syncInteractiveScrollEnabled];
-        [self updatePeekButtonAppearance];
+        [s syncInteractiveScrollEnabled];
+        [s updatePeekButtonAppearance];
+        [s syncInkOverlayGeometry];
     });
+}
+
+- (K93PDFCropMode)effectiveCropModeForCurrentStageMode {
+    if (self.pageStage.turnMode == K93PageTurnModeScroll &&
+        self.settings.pdfCropMode == K93PDFCropModeFitWidth) {
+        return K93PDFCropModeFitPage;
+    }
+    return self.settings.pdfCropMode;
+}
+
+- (void)applyPageTurnModeTransition:(K93PageTurnMode)mode {
+    BOOL wasContinuous = (self.pageStage.turnMode == K93PageTurnModeScroll);
+    BOOL isContinuous = (mode == K93PageTurnModeScroll);
+    self.pageStage.turnMode = mode;
+    self.chrome.horizontalSwipesEnabled = (mode == K93PageTurnModeInstant);
+    if (wasContinuous != isContinuous && self.settings.pdfCropMode == K93PDFCropModeFitWidth) {
+        [self.djvuDoc invalidatePreheatCache];
+        self.forceResetZoomOnNextBind = YES;
+        [self.pageStage rebindResidentPages];
+        self.forceResetZoomOnNextBind = NO;
+    } else {
+        [self syncResidentSlotsForCurrentStageMode];
+    }
+    [self syncInteractiveScrollEnabled];
+    [self updatePeekButtonAppearance];
+    [self syncInkOverlayGeometry];
 }
 
 - (void)handlePageTurnModeChanged:(NSNotification *)note {
     (void)note;
     K93PageTurnMode mode = [K93PageStageController savedPageTurnMode];
     if (self.pageStage.turnMode != mode) {
-        self.pageStage.turnMode = mode;
-        self.chrome.horizontalSwipesEnabled = (mode == K93PageTurnModeInstant);
-        [self syncInteractiveScrollEnabled];
+        [self applyPageTurnModeTransition:mode];
     }
 }
 
@@ -406,12 +587,125 @@ static CGFloat k93_djvuReaderOnePx(void) {
     return [v isKindOfClass:[K93DjVuPageSlotView class]] ? (K93DjVuPageSlotView *)v : nil;
 }
 
+- (void)syncResidentSlotsForCurrentStageMode {
+    BOOL isContinuous = (self.pageStage.turnMode == K93PageTurnModeScroll);
+    CGFloat z = isContinuous ? self.pageStage.continuousZoomScale : 1.0;
+    NSUInteger panTouches = self.inkModeActive ? 2U : 1U;
+    self.pageStage.scrollView.panGestureRecognizer.minimumNumberOfTouches = panTouches;
+    for (UIView *v in [self.pageStage residentPageViews]) {
+        if ([v isKindOfClass:[K93DjVuPageSlotView class]]) {
+            K93DjVuPageSlotView *slot = (K93DjVuPageSlotView *)v;
+            [slot applyContinuousStageMode:isContinuous scale:z];
+            slot.zoomScrollView.panGestureRecognizer.minimumNumberOfTouches = panTouches;
+        }
+    }
+}
+
 - (void)syncInteractiveScrollEnabled {
+    BOOL isContinuous = (self.pageStage.turnMode == K93PageTurnModeScroll);
     K93DjVuPageSlotView *active = [self activeSlotView];
-    BOOL blocked = (self.cropOverlayView != nil ||
-                    self.settings.zoomLock ||
-                    (active != nil && active.zoomScrollView.zoomScale > 1.05));
+    BOOL blocked;
+    if (isContinuous) {
+        /* Continuous Vertical Scroll decouples zoom from scrolling: user is NEVER trapped when zoomed! */
+        blocked = (self.cropOverlayView != nil);
+    } else {
+        blocked = (self.cropOverlayView != nil ||
+                   self.settings.zoomLock ||
+                   (active != nil && active.zoomScrollView.zoomScale > 1.05));
+    }
     self.pageStage.interactiveScrollEnabled = !blocked;
+    self.pageStage.zoomResetBadgeSuppressed = (self.chrome.isHUDVisible || self.cropOverlayView != nil);
+    NSUInteger panTouches = self.inkModeActive ? 2U : 1U;
+    self.pageStage.scrollView.panGestureRecognizer.minimumNumberOfTouches = panTouches;
+    for (UIView *v in [self.pageStage residentPageViews]) {
+        if ([v isKindOfClass:[K93DjVuPageSlotView class]]) {
+            ((K93DjVuPageSlotView *)v).zoomScrollView.panGestureRecognizer.minimumNumberOfTouches = panTouches;
+        }
+    }
+}
+
+- (void)syncInkOverlayGeometry {
+    if (!self.inkOverlayView || !self.djvuDoc) return;
+    NSMutableArray<K93InkVisiblePage *> *pages = [NSMutableArray arrayWithCapacity:K93_PAGE_STAGE_MAX_SLOTS];
+    BOOL isContinuous = (self.pageStage.turnMode == K93PageTurnModeScroll);
+    for (UIView *v in [self.pageStage residentPageViews]) {
+        if (![v isKindOfClass:[K93DjVuPageSlotView class]]) continue;
+        K93DjVuPageSlotView *slot = (K93DjVuPageSlotView *)v;
+        if (slot.boundPageIndex < 0) continue;
+
+        CGRect pageRect = [slot.pageContainerView convertRect:slot.pageContainerView.bounds toView:self.inkOverlayView];
+        if (pageRect.size.width <= 1.0 || pageRect.size.height <= 1.0) continue;
+
+        K93NormRect cropNorm = [self normalizedTopLeftRectForDjVuCrop:slot.renderedBaseCropRect
+                                                         fullPageRect:slot.renderedFullPageRect];
+        CGFloat cw = MAX(1e-4, (CGFloat)cropNorm.w);
+        CGFloat ch = MAX(1e-4, (CGFloat)cropNorm.h);
+        CGFloat fullW = pageRect.size.width / cw;
+        CGFloat fullH = pageRect.size.height / ch;
+        CGFloat fullX = pageRect.origin.x - (CGFloat)cropNorm.x * fullW;
+        CGFloat fullY = pageRect.origin.y - (CGFloat)cropNorm.y * fullH;
+
+        K93InkVisiblePage *vp = [[K93InkVisiblePage alloc] init];
+        vp.pageIndex = slot.boundPageIndex;
+        vp.pageRectInOverlay = pageRect;
+        vp.fullPageRectInOverlay = CGRectMake(fullX, fullY, fullW, fullH);
+        vp.basePageWidth = MAX(100.0, slot.renderedTargetFrameSize.width / cw);
+        vp.zoomScale = isContinuous ? self.pageStage.continuousZoomScale : slot.zoomScrollView.zoomScale;
+        [pages addObject:vp];
+    }
+    [self.inkOverlayView updateVisiblePages:pages];
+    [self syncInkToolbarState];
+}
+
+- (void)syncInkToolbarState {
+    if (!self.inkToolbarView || !self.inkOverlayView) return;
+    self.inkToolbarView.canUndo = self.inkOverlayView.canUndo;
+    self.inkToolbarView.canRedo = self.inkOverlayView.canRedo;
+    self.inkToolbarView.canClear = ([self.inkOverlayView strokeCountForPageIndex:self.currentPage] > 0);
+}
+
+- (void)setInkModeActive:(BOOL)active animated:(BOOL)animated {
+    if (_inkModeActive == active) return;
+    _inkModeActive = active;
+    self.inkOverlayView.inkModeActive = active;
+    self.inkDrawRecognizer.enabled = active;
+    self.chrome.inkModeActive = active;
+
+    if (active) {
+        if ([self isSettingsCardPresented]) {
+            [self.activeSettingsPanel dismissFloatingCardAnimated:NO];
+            self.activeSettingsPanel = nil;
+        }
+        [self.chrome setHUDVisible:NO animated:animated];
+        self.inkOverlayView.activeTool = self.inkToolbarView.selectedTool;
+        self.inkOverlayView.activeColorARGB = self.inkToolbarView.selectedColorARGB;
+        self.inkOverlayView.activeWidthNorm = self.inkToolbarView.selectedWidthNorm;
+        self.inkToolbarView.hidden = NO;
+        [self.view bringSubviewToFront:self.inkToolbarView];
+        [self syncInkOverlayGeometry];
+    } else {
+        [self.inkOverlayView cancelActiveStroke];
+        [self.inkToolbarView dismissPickerTray];
+    }
+
+    [self syncInteractiveScrollEnabled];
+    [self updatePeekButtonAppearance];
+
+    void (^changes)(void) = ^{
+        self.inkToolbarView.alpha = active ? 1.0 : 0.0;
+    };
+    void (^done)(BOOL) = ^(BOOL finished) {
+        (void)finished;
+        if (!self.inkModeActive) {
+            self.inkToolbarView.hidden = YES;
+        }
+    };
+    if (animated) {
+        [UIView animateWithDuration:0.18 animations:changes completion:done];
+    } else {
+        changes();
+        done(YES);
+    }
 }
 
 - (nullable K93Book *)pairedAudiobookForCurrentBook {
@@ -433,8 +727,15 @@ static CGFloat k93_djvuReaderOnePx(void) {
     CGRect contentFrame = CGRectMake(0.0, 0.0, floor(CGRectGetWidth(bounds)), MAX(100.0, floor(CGRectGetHeight(bounds) - footerH)));
 
     [self.pageStage layoutInFrame:contentFrame];
+    self.inkOverlayView.frame = self.pageStage.stageView.bounds;
     self.lineGuideOverlay.frame = contentFrame;
     [self.chrome layoutInBounds:bounds];
+
+    CGFloat tbW = MIN(kK93InkToolbarWidth, floor(CGRectGetWidth(bounds) - 24.0));
+    CGFloat tbH = kK93InkToolbarHeight;
+    CGFloat tbX = floor((CGRectGetWidth(bounds) - tbW) * 0.5);
+    CGFloat tbY = floor(CGRectGetHeight(contentFrame) - tbH - 20.0);
+    self.inkToolbarView.frame = CGRectMake(tbX, MAX(28.0, tbY), tbW, tbH);
 
     self.peekButton.frame = CGRectMake(0.0, 0.0, kK93DjVuPeekZoneSize, kK93DjVuPeekZoneSize);
     if (self.cropOverlayView) {
@@ -447,6 +748,8 @@ static CGFloat k93_djvuReaderOnePx(void) {
         [self.pageStage reloadDataAndGoToPage:self.currentPage];
         self.forceResetZoomOnNextBind = NO;
         [self afterCurrentPageChangedAnimatedFlow:NO];
+    } else {
+        [self syncInkOverlayGeometry];
     }
 }
 
@@ -456,6 +759,7 @@ static CGFloat k93_djvuReaderOnePx(void) {
     [self.pageStage applyTheme:theme];
     [self.lineGuideOverlay applyTheme:theme];
     [self.chrome applyTheme:theme];
+    [self.inkToolbarView applyTheme:theme];
     [self.cropOverlayView applyTheme:theme];
     for (UIView *v in [self.pageStage residentPageViews]) {
         if ([v isKindOfClass:[K93DjVuPageSlotView class]]) {
@@ -517,7 +821,7 @@ static CGFloat k93_djvuReaderOnePx(void) {
         return;
     }
     K93DjVuPageSlotView *slot = [self activeSlotView];
-    if (!slot) return;
+    if (!slot || slot.continuousStageMode) return;
 
     K93NormRect baseNorm = [self normalizedTopLeftRectForDjVuCrop:slot.renderedBaseCropRect
                                                      fullPageRect:slot.renderedFullPageRect];
@@ -570,9 +874,13 @@ static CGFloat k93_djvuReaderOnePx(void) {
 - (void)bindDjVuSlot:(K93DjVuPageSlotView *)slot toPageIndex:(NSInteger)pageIndex resetZoom:(BOOL)resetZoom {
     if (!slot || !self.djvuDoc || pageIndex < 0 || pageIndex >= self.djvuDoc.pageCount) return;
 
-    CGSize viewport = slot.bounds.size;
+    /* Always compute 1x page target size from unzoomed stage viewport (not scaled continuous slot bounds). */
+    CGSize viewport = self.pageStage.stageView.bounds.size;
     if (viewport.width < 10.0 || viewport.height < 10.0) {
-        viewport = self.pageStage.stageView.bounds.size;
+        viewport = self.lastViewportSize;
+    }
+    if (viewport.width < 10.0 || viewport.height < 10.0) {
+        viewport = slot.bounds.size;
     }
     if (viewport.width < 10.0 || viewport.height < 10.0) return;
 
@@ -582,13 +890,14 @@ static CGFloat k93_djvuReaderOnePx(void) {
     slot.pageContainerView.backgroundColor = theme.backgroundColor;
 
     K93ScanEnhanceConfig enhanceCfg = K93ScanEnhanceConfigFromSettings(self.settings);
+    K93PDFCropMode effectiveCropMode = [self effectiveCropModeForCurrentStageMode];
     CGRect activeOddNorm = self.settings.oddCropRect;
     CGRect activeEvenNorm = self.settings.evenCropRect;
 
     CGRect baseCrop = CGRectZero;
     UIImage *underlay = [self.djvuDoc preheatedUnderlayForPage:pageIndex
                                                   viewportSize:viewport
-                                                      cropMode:self.settings.pdfCropMode
+                                                      cropMode:effectiveCropMode
                                                    oddNormCrop:activeOddNorm
                                                   evenNormCrop:activeEvenNorm
                                                  enhanceConfig:enhanceCfg
@@ -597,7 +906,7 @@ static CGFloat k93_djvuReaderOnePx(void) {
     CGRect fullPageRect = [self.djvuDoc mediaBoxForPage:pageIndex];
     if (CGRectIsEmpty(baseCrop)) {
         baseCrop = [self.djvuDoc cropRectForPage:pageIndex
-                                            mode:self.settings.pdfCropMode
+                                            mode:effectiveCropMode
                                      oddNormCrop:activeOddNorm
                                     evenNormCrop:activeEvenNorm];
         if (CGRectIsEmpty(baseCrop)) {
@@ -607,7 +916,7 @@ static CGFloat k93_djvuReaderOnePx(void) {
 
     CGSize targetFrameSize = [K93DjVuDocument targetSizeForCropRect:baseCrop
                                                          inViewport:viewport
-                                                           cropMode:self.settings.pdfCropMode];
+                                                           cropMode:effectiveCropMode];
     if (targetFrameSize.width < 1.0 || targetFrameSize.height < 1.0) return;
 
     if (underlay == nil) {
@@ -640,6 +949,7 @@ static CGFloat k93_djvuReaderOnePx(void) {
         if (slot.zoomScrollView.zoomScale != 1.0) {
             slot.zoomScrollView.zoomScale = 1.0;
         }
+        slot.pageContainerView.transform = CGAffineTransformIdentity;
 
         CGRect localBounds = CGRectMake(0.0, 0.0, targetFrameSize.width, targetFrameSize.height);
         slot.pageContainerView.frame = localBounds;
@@ -669,6 +979,10 @@ static CGFloat k93_djvuReaderOnePx(void) {
     slot.renderedOddNormCrop = activeOddNorm;
     slot.renderedEvenNormCrop = activeEvenNorm;
     slot.renderedEnhanceConfig = enhanceCfg;
+
+    BOOL isContinuous = (self.pageStage.turnMode == K93PageTurnModeScroll);
+    [slot applyContinuousStageMode:isContinuous scale:(isContinuous ? self.pageStage.continuousZoomScale : 1.0)];
+    slot.zoomScrollView.panGestureRecognizer.minimumNumberOfTouches = self.inkModeActive ? 2U : 1U;
 }
 
 - (void)afterCurrentPageChangedAnimatedFlow:(BOOL)animatedFlow {
@@ -693,12 +1007,16 @@ static CGFloat k93_djvuReaderOnePx(void) {
     [self updateChapterChromeTitle];
     [self updateBookmarkIndicator];
     [self updatePeekButtonAppearance];
+    [self syncInkOverlayGeometry];
     [self persistProgress];
 
-    if (!active || active.zoomScrollView.zoomScale <= 1.05) {
+    BOOL atRestZoom = (self.pageStage.turnMode == K93PageTurnModeScroll)
+        ? (self.pageStage.continuousZoomScale <= 1.05)
+        : (!active || active.zoomScrollView.zoomScale <= 1.05);
+    if (atRestZoom) {
         [self.djvuDoc preheatNeighborsForPage:self.currentPage
                                  viewportSize:viewport
-                                     cropMode:self.settings.pdfCropMode
+                                     cropMode:[self effectiveCropModeForCurrentStageMode]
                                   oddNormCrop:self.settings.oddCropRect
                                  evenNormCrop:self.settings.evenCropRect
                                 enhanceConfig:K93ScanEnhanceConfigFromSettings(self.settings)];
@@ -727,15 +1045,20 @@ static CGFloat k93_djvuReaderOnePx(void) {
         (void)s;
         [weakSelf syncInteractiveScrollEnabled];
         [weakSelf updatePeekButtonAppearance];
+        [weakSelf syncInkOverlayGeometry];
         if (scale <= 1.05 &&
             weakSelf.lastViewportSize.width >= 10.0 && weakSelf.lastViewportSize.height >= 10.0) {
             [weakSelf.djvuDoc preheatNeighborsForPage:weakSelf.currentPage
                                          viewportSize:weakSelf.lastViewportSize
-                                             cropMode:weakSelf.settings.pdfCropMode
+                                             cropMode:[weakSelf effectiveCropModeForCurrentStageMode]
                                           oddNormCrop:weakSelf.settings.oddCropRect
                                          evenNormCrop:weakSelf.settings.evenCropRect
                                         enhanceConfig:K93ScanEnhanceConfigFromSettings(weakSelf.settings)];
         }
+    };
+    slot.onDidZoomOrScroll = ^(K93DjVuPageSlotView *s) {
+        (void)s;
+        [weakSelf syncInkOverlayGeometry];
     };
     return slot;
 }
@@ -761,8 +1084,97 @@ static CGFloat k93_djvuReaderOnePx(void) {
     NSInteger clamped = MAX(0, MIN(pageIndex, self.djvuDoc.pageCount - 1));
     self.isFullPagePeeking = NO;
     self.currentPage = clamped;
-    self.articleFlowStep = 0;
+    if (self.preserveArticleFlowStepOnNextStageChange) {
+        self.preserveArticleFlowStepOnNextStageChange = NO;
+    } else {
+        self.articleFlowStep = 0;
+    }
     [self afterCurrentPageChangedAnimatedFlow:NO];
+}
+
+- (void)pageStageDidScroll:(K93PageStageController *)stage {
+    (void)stage;
+    [self syncInkOverlayGeometry];
+}
+
+- (void)pageStage:(K93PageStageController *)stage didChangeContinuousZoomScale:(CGFloat)zoomScale {
+    (void)stage;
+    [self.djvuDoc cancelPendingPreheat];
+    for (UIView *v in [self.pageStage residentPageViews]) {
+        if ([v isKindOfClass:[K93DjVuPageSlotView class]]) {
+            [(K93DjVuPageSlotView *)v applyContinuousStageMode:YES scale:zoomScale];
+        }
+    }
+    [self syncInkOverlayGeometry];
+}
+
+- (void)pageStage:(K93PageStageController *)stage didEndContinuousZoomAtScale:(CGFloat)zoomScale {
+    (void)stage;
+    [self syncInteractiveScrollEnabled];
+    [self syncInkOverlayGeometry];
+    if (zoomScale <= 1.05 &&
+        self.lastViewportSize.width >= 10.0 && self.lastViewportSize.height >= 10.0) {
+        [self.djvuDoc preheatNeighborsForPage:self.currentPage
+                                 viewportSize:self.lastViewportSize
+                                     cropMode:[self effectiveCropModeForCurrentStageMode]
+                                  oddNormCrop:self.settings.oddCropRect
+                                 evenNormCrop:self.settings.evenCropRect
+                                enhanceConfig:K93ScanEnhanceConfigFromSettings(self.settings)];
+    }
+}
+
+#pragma mark - K93InkOverlayViewDelegate & K93InkToolbarViewDelegate
+
+- (void)inkOverlayViewDidChangeStrokes:(K93InkOverlayView *)overlay {
+    (void)overlay;
+    [self syncInkToolbarState];
+}
+
+- (void)inkOverlayViewDidBeginActiveStroke:(K93InkOverlayView *)overlay {
+    (void)overlay;
+    [self.inkToolbarView dismissPickerTray];
+}
+
+- (void)inkToolbar:(K93InkToolbarView *)toolbar didSelectTool:(K93InkToolType)tool {
+    (void)toolbar;
+    self.inkOverlayView.activeTool = tool;
+    self.inkOverlayView.activeWidthNorm = self.inkToolbarView.selectedWidthNorm;
+}
+
+- (void)inkToolbar:(K93InkToolbarView *)toolbar didSelectColorARGB:(uint32_t)colorARGB {
+    (void)toolbar;
+    self.inkOverlayView.activeColorARGB = colorARGB;
+}
+
+- (void)inkToolbar:(K93InkToolbarView *)toolbar didSelectWidthNorm:(CGFloat)widthNorm widthIndex:(NSInteger)widthIndex {
+    (void)toolbar;
+    (void)widthIndex;
+    self.inkOverlayView.activeWidthNorm = widthNorm;
+}
+
+- (void)inkToolbarDidTapUndo:(K93InkToolbarView *)toolbar {
+    (void)toolbar;
+    [self.inkOverlayView performUndo];
+    [self syncInkToolbarState];
+}
+
+- (void)inkToolbarDidTapRedo:(K93InkToolbarView *)toolbar {
+    (void)toolbar;
+    [self.inkOverlayView performRedo];
+    [self syncInkToolbarState];
+}
+
+- (void)inkToolbarDidTapClear:(K93InkToolbarView *)toolbar {
+    (void)toolbar;
+    if ([self.inkOverlayView clearStrokesOnPageIndex:self.currentPage]) {
+        [self.chrome showToastMessage:@"Page ink cleared"];
+    }
+    [self syncInkToolbarState];
+}
+
+- (void)inkToolbarDidTapDone:(K93InkToolbarView *)toolbar {
+    (void)toolbar;
+    [self setInkModeActive:NO animated:YES];
 }
 
 #pragma mark - Navigation, Outline, Bookmarks & Persistence
@@ -880,11 +1292,15 @@ static CGFloat k93_djvuReaderOnePx(void) {
 #pragma mark - 52x52pt Top-Left Full-Page Peek
 
 - (void)updatePeekButtonAppearance {
+    BOOL isContinuous = (self.pageStage.turnMode == K93PageTurnModeScroll);
     K93DjVuPageSlotView *active = [self activeSlotView];
-    BOOL shouldShow = (!self.chrome.isHUDVisible &&
+    BOOL shouldShow = (!isContinuous &&
+                       !self.inkModeActive &&
+                       !self.chrome.isHUDVisible &&
                        self.cropOverlayView == nil &&
                        ((active && active.zoomScrollView.zoomScale > 1.05) || self.isFullPagePeeking));
     self.peekButton.hidden = !shouldShow;
+    self.pageStage.zoomResetBadgeSuppressed = (self.chrome.isHUDVisible || self.cropOverlayView != nil);
     if (!shouldShow) return;
 
     K93Theme *theme = [K93Theme themeForMode:self.settings.themeMode];
@@ -930,6 +1346,7 @@ static CGFloat k93_djvuReaderOnePx(void) {
 
 - (void)presentManualCropOverlay {
     if (!self.djvuDoc || self.djvuDoc.pageCount <= 0 || self.cropOverlayView != nil) return;
+    [self setInkModeActive:NO animated:NO];
     [self.chrome setHUDVisible:NO animated:NO];
 
     CGRect fullRect = [self.djvuDoc mediaBoxForPage:self.currentPage];
@@ -1035,12 +1452,32 @@ static CGFloat k93_djvuReaderOnePx(void) {
 #pragma mark - Double-Tap Zoom
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch {
+    if (gestureRecognizer == self.inkDrawRecognizer) {
+        if (!self.inkModeActive || [self isSettingsCardPresented] || self.cropOverlayView != nil) {
+            return NO;
+        }
+        if (self.pageStage.turnMode == K93PageTurnModeScroll) {
+            CGPoint ptInStage = [touch locationInView:self.pageStage.stageView];
+            if (ptInStage.y < self.pageStage.continuousScrollTopInset) {
+                return NO;
+            }
+        }
+        UIView *v = touch.view;
+        if ([v isDescendantOfView:self.pageStage.zoomResetBadgeButton] ||
+            [v isDescendantOfView:self.inkToolbarView]) {
+            return NO;
+        }
+        return YES;
+    }
     if (gestureRecognizer == self.doubleTapRecognizer) {
-        if ([self isSettingsCardPresented] || self.cropOverlayView != nil) {
+        if (self.inkModeActive || [self isSettingsCardPresented] || self.cropOverlayView != nil) {
             return NO;
         }
         UIView *v = touch.view;
-        if ([v isKindOfClass:[UIControl class]] || [v isDescendantOfView:self.peekButton]) return NO;
+        if ([v isKindOfClass:[UIControl class]] ||
+            [v isDescendantOfView:self.peekButton] ||
+            [v isDescendantOfView:self.pageStage.zoomResetBadgeButton] ||
+            [v isDescendantOfView:self.inkToolbarView]) return NO;
         if (self.chrome.isHUDVisible) {
             if ([v isDescendantOfView:self.chrome.topBar] ||
                 [v isDescendantOfView:self.chrome.bottomScrubBar]) {
@@ -1056,13 +1493,36 @@ static CGFloat k93_djvuReaderOnePx(void) {
     return YES;
 }
 
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
+shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
+    if (gestureRecognizer == self.inkDrawRecognizer || otherGestureRecognizer == self.inkDrawRecognizer) {
+        UIGestureRecognizer *other = (gestureRecognizer == self.inkDrawRecognizer) ? otherGestureRecognizer : gestureRecognizer;
+        if ([other isKindOfClass:[UIPinchGestureRecognizer class]] ||
+            [other isKindOfClass:[UIPanGestureRecognizer class]]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
 - (void)handleDoubleTap:(UITapGestureRecognizer *)gr {
-    if ([self isSettingsCardPresented] || self.cropOverlayView != nil) return;
-    K93DjVuPageSlotView *active = [self activeSlotView];
-    if (!active) return;
+    if (self.inkModeActive || [self isSettingsCardPresented] || self.cropOverlayView != nil) return;
 
     [self.djvuDoc cancelPendingPreheat];
     self.isFullPagePeeking = NO;
+
+    if (self.pageStage.turnMode == K93PageTurnModeScroll) {
+        if (self.pageStage.continuousZoomScale > 1.05) {
+            [self.pageStage resetContinuousZoomAnimated:YES];
+        } else {
+            CGPoint ptInStage = [gr locationInView:self.pageStage.stageView];
+            [self.pageStage setContinuousZoomScale:2.5 aroundStagePoint:ptInStage animated:YES];
+        }
+        return;
+    }
+
+    K93DjVuPageSlotView *active = [self activeSlotView];
+    if (!active) return;
 
     UIScrollView *sv = active.zoomScrollView;
     if (sv.zoomScale > 1.05) {
@@ -1125,14 +1585,25 @@ static CGFloat k93_djvuReaderOnePx(void) {
 
 - (BOOL)readerChromeShouldHandleGestures:(K93ReaderChrome *)chrome {
     (void)chrome;
-    if ([self isSettingsCardPresented] || self.cropOverlayView != nil) {
+    if (self.inkModeActive || [self isSettingsCardPresented] || self.cropOverlayView != nil) {
         return NO;
+    }
+    if (self.pageStage.turnMode == K93PageTurnModeScroll) {
+        return YES;
+    }
+    if (self.settings.articleFlow != K93ArticleFlowModeOff && self.currentFlowPlan.count > 1 && !self.settings.zoomLock) {
+        return YES;
     }
     K93DjVuPageSlotView *active = [self activeSlotView];
     if (self.settings.zoomLock || (active && active.zoomScrollView.zoomScale > 1.05)) {
         return NO;
     }
     return YES;
+}
+
+- (void)readerChromeDidTapInk:(K93ReaderChrome *)chrome {
+    (void)chrome;
+    [self setInkModeActive:!self.inkModeActive animated:YES];
 }
 
 - (void)readerChromeDidRequestPreviousPage:(K93ReaderChrome *)chrome {
@@ -1148,11 +1619,25 @@ static CGFloat k93_djvuReaderOnePx(void) {
     }
     if (self.currentPage > 0) {
         [self.djvuDoc cancelPendingPreheat];
-        self.currentPage -= 1;
-        self.articleFlowStep = (self.settings.articleFlow != K93ArticleFlowModeOff) ? -1 : 0;
+        NSInteger targetPage = self.currentPage - 1;
+        NSInteger targetFlowStep = (self.settings.articleFlow != K93ArticleFlowModeOff) ? -1 : 0;
         BOOL anim = (self.pageStage.turnMode == K93PageTurnModeSlide);
-        [self.pageStage goToPageIndex:self.currentPage animated:anim];
-        [self afterCurrentPageChangedAnimatedFlow:NO];
+        if (anim) {
+            self.articleFlowStep = targetFlowStep;
+            self.preserveArticleFlowStepOnNextStageChange = YES;
+            [self.pageStage goToPageIndex:targetPage animated:YES];
+            if (self.pageStage.currentPageIndex == targetPage) {
+                self.currentPage = targetPage;
+                self.preserveArticleFlowStepOnNextStageChange = NO;
+                [self afterCurrentPageChangedAnimatedFlow:NO];
+            }
+        } else {
+            self.currentPage = targetPage;
+            self.articleFlowStep = targetFlowStep;
+            self.preserveArticleFlowStepOnNextStageChange = NO;
+            [self.pageStage goToPageIndex:targetPage animated:NO];
+            [self afterCurrentPageChangedAnimatedFlow:NO];
+        }
     } else {
         [self.chrome showToastMessage:@"First page"];
     }
@@ -1171,11 +1656,23 @@ static CGFloat k93_djvuReaderOnePx(void) {
     }
     if (self.djvuDoc && self.currentPage + 1 < self.djvuDoc.pageCount) {
         [self.djvuDoc cancelPendingPreheat];
-        self.currentPage += 1;
-        self.articleFlowStep = 0;
+        NSInteger targetPage = self.currentPage + 1;
         BOOL anim = (self.pageStage.turnMode == K93PageTurnModeSlide);
-        [self.pageStage goToPageIndex:self.currentPage animated:anim];
-        [self afterCurrentPageChangedAnimatedFlow:NO];
+        if (anim) {
+            self.articleFlowStep = 0;
+            self.preserveArticleFlowStepOnNextStageChange = NO;
+            [self.pageStage goToPageIndex:targetPage animated:YES];
+            if (self.pageStage.currentPageIndex == targetPage) {
+                self.currentPage = targetPage;
+                [self afterCurrentPageChangedAnimatedFlow:NO];
+            }
+        } else {
+            self.currentPage = targetPage;
+            self.articleFlowStep = 0;
+            self.preserveArticleFlowStepOnNextStageChange = NO;
+            [self.pageStage goToPageIndex:targetPage animated:NO];
+            [self afterCurrentPageChangedAnimatedFlow:NO];
+        }
     } else {
         [self.chrome showToastMessage:@"Last page"];
     }
@@ -1379,9 +1876,7 @@ static CGFloat k93_djvuReaderOnePx(void) {
     };
     sheet.onPageTurnModeChanged = ^(K93PageTurnMode mode) {
         [K93PageStageController setSavedPageTurnMode:mode];
-        weakSelf.pageStage.turnMode = mode;
-        weakSelf.chrome.horizontalSwipesEnabled = (mode == K93PageTurnModeInstant);
-        [weakSelf syncInteractiveScrollEnabled];
+        [weakSelf applyPageTurnModeTransition:mode];
     };
     sheet.onSettingsChanged = ^(K93BookSettings *updated) {
         [weakSelf applyUpdatedSettings:updated];
@@ -1412,9 +1907,7 @@ static CGFloat k93_djvuReaderOnePx(void) {
         __strong typeof(weakSelf) s = weakSelf;
         if (!s) return;
         [K93PageStageController setSavedPageTurnMode:mode];
-        s.pageStage.turnMode = mode;
-        s.chrome.horizontalSwipesEnabled = (mode == K93PageTurnModeInstant);
-        [s syncInteractiveScrollEnabled];
+        [s applyPageTurnModeTransition:mode];
     };
     panel.onLineGuideLevelChanged = ^(K93LineGuideLevel level) {
         __strong typeof(weakSelf) s = weakSelf;

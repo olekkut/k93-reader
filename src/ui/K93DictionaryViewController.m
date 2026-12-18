@@ -61,6 +61,9 @@ static void k93_applyKeyboardAppearanceToSearchBar(UISearchBar *searchBar, BOOL 
 
 - (void)dealloc {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
+    _filterField.delegate = nil;
+    _tableView.dataSource = nil;
+    _tableView.delegate = nil;
 }
 
 - (void)viewDidLoad {
@@ -577,6 +580,9 @@ static void k93_applyKeyboardAppearanceToSearchBar(UISearchBar *searchBar, BOOL 
 
 - (void)dealloc {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
+    _searchBar.delegate = nil;
+    _tableView.dataSource = nil;
+    _tableView.delegate = nil;
 }
 
 - (void)viewDidLoad {

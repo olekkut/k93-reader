@@ -180,9 +180,9 @@ void k93_page_stage_set_viewport(K93PageStageState *st,
                                  float viewport_h,
                                  float page_gap) {
     if (!st) return;
-    if (viewport_w > 1.0f) st->viewport_width = floorf(viewport_w);
-    if (viewport_h > 1.0f) st->viewport_height = floorf(viewport_h);
-    if (page_gap >= 0.0f) st->page_gap = floorf(page_gap);
+    if (isfinite(viewport_w) && viewport_w > 1.0f) st->viewport_width = floorf(viewport_w);
+    if (isfinite(viewport_h) && viewport_h > 1.0f) st->viewport_height = floorf(viewport_h);
+    if (isfinite(page_gap) && page_gap >= 0.0f) st->page_gap = floorf(page_gap);
     k93_update_slot_frames(st);
 }
 
@@ -270,13 +270,22 @@ int32_t k93_page_stage_update_scroll(K93PageStageState *st,
 
     const float vh = (st->viewport_height > 1.0f) ? st->viewport_height : 1.0f;
     const float pitch = vh + st->page_gap;
-    const float max_offset = k93_page_stage_scroll_content_height(st) - vh;
-    float clamped_y = content_offset_y;
+    float max_offset = k93_page_stage_scroll_content_height(st) - vh;
+    if (!isfinite(max_offset) || max_offset < 0.0f) max_offset = 0.0f;
+    float clamped_y = isfinite(content_offset_y) ? content_offset_y : 0.0f;
     if (clamped_y < 0.0f) clamped_y = 0.0f;
-    if (max_offset > 0.0f && clamped_y > max_offset) clamped_y = max_offset;
+    if (clamped_y > max_offset) clamped_y = max_offset;
 
     const float center_y = clamped_y + vh * 0.5f;
-    int32_t center_page = (int32_t)floorf(center_y / pitch);
+    float raw_page = floorf(center_y / pitch);
+    int32_t center_page = 0;
+    if (isfinite(raw_page)) {
+        if (raw_page >= (float)(st->total_pages - 1)) {
+            center_page = st->total_pages - 1;
+        } else if (raw_page > 0.0f) {
+            center_page = (int32_t)raw_page;
+        }
+    }
     center_page = k93_clamp_page(center_page, st->total_pages);
     st->current_page = center_page;
 
@@ -352,10 +361,11 @@ float k93_page_stage_slide_rest_offset_x(const K93PageStageState *st) {
 int32_t k93_page_stage_slide_page_for_offset_x(const K93PageStageState *st,
                                                float offset_x) {
     if (!st || st->total_pages <= 1) return 0;
+    if (!isfinite(offset_x)) return st->current_page;
     const float vw = (st->viewport_width > 1.0f) ? st->viewport_width : 1.0f;
     float rest_x = k93_page_stage_slide_rest_offset_x(st);
     float delta = offset_x - rest_x;
-    if (fabsf(delta) < vw * 0.45f) {
+    if (!isfinite(delta) || fabsf(delta) < vw * 0.45f) {
         return st->current_page;
     }
     int32_t step = (delta > 0.0f) ? 1 : -1;

@@ -1,5 +1,6 @@
 #import "K93CollectionsPopoverController.h"
 #import "K93ModuleRegistry.h"
+#import "K93GlassAssetFactory.h"
 #import <math.h>
 
 static NSString *k93_colPopMediaTitle(K93MediaScope scope) {
@@ -36,22 +37,62 @@ static BOOL k93_colPopMediaEnabled(K93MediaScope scope, K93ModuleRegistry *reg) 
     return YES;
 }
 
-static UIImage *k93_colPopCheckmarkImage(UIColor *color) {
-    CGSize sz = CGSizeMake(18.0f, 18.0f);
-    UIGraphicsBeginImageContextWithOptions(sz, NO, 1.0f);
-    UIBezierPath *p = [UIBezierPath bezierPath];
-    p.lineWidth = 2.0f;
-    p.lineCapStyle = kCGLineCapRound;
-    p.lineJoinStyle = kCGLineJoinRound;
-    [p moveToPoint:CGPointMake(3.5f, 9.5f)];
-    [p addLineToPoint:CGPointMake(7.5f, 13.5f)];
-    [p addLineToPoint:CGPointMake(14.5f, 5.0f)];
-    [color setStroke];
-    [p stroke];
-    UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
-    UIGraphicsEndImageContext();
-    return img;
+static NSString *k93_colPopMediaIconName(K93MediaScope scope) {
+    switch (scope) {
+        case K93MediaScopeAll:       return @"grid";
+        case K93MediaScopeBooks:     return @"book";
+        case K93MediaScopeDocuments: return @"notes";
+        case K93MediaScopeComics:    return @"density";
+        case K93MediaScopeAudio:     return @"clock";
+    }
+    return @"grid";
 }
+
+@interface K93CollectionsRowCell : UITableViewCell
+@property (nonatomic, strong) UIImageView *leadingIconView;
+@end
+
+@implementation K93CollectionsRowCell
+
+- (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(nullable NSString *)reuseIdentifier {
+    self = [super initWithStyle:style reuseIdentifier:reuseIdentifier];
+    if (self) {
+        self.backgroundColor = [UIColor clearColor];
+        self.contentView.backgroundColor = [UIColor clearColor];
+        self.selectedBackgroundView = [[UIView alloc] initWithFrame:CGRectZero];
+
+        _leadingIconView = [[UIImageView alloc] initWithFrame:CGRectZero];
+        _leadingIconView.contentMode = UIViewContentModeCenter;
+        _leadingIconView.userInteractionEnabled = NO;
+        [self.contentView addSubview:_leadingIconView];
+    }
+    return self;
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat w = floorf((float)CGRectGetWidth(self.contentView.bounds));
+    CGFloat h = floorf((float)CGRectGetHeight(self.contentView.bounds));
+    if (w < 40.0f || h < 16.0f) return;
+
+    self.leadingIconView.frame = CGRectMake(14.0f, floorf((float)((h - 16.0f) * 0.5f)), 16.0f, 16.0f);
+    CGFloat textX = 36.0f;
+    CGFloat rightPad = (self.accessoryView != nil) ? 8.0f : 16.0f;
+    CGFloat availW = MAX(40.0f, w - textX - rightPad);
+
+    if (self.detailTextLabel.text.length > 0) {
+        CGSize dsz = [self.detailTextLabel sizeThatFits:CGSizeMake(availW * 0.40f, 20.0f)];
+        CGFloat detailW = ceilf((float)MIN(availW * 0.38f, dsz.width));
+        CGFloat titleW = MAX(40.0f, availW - detailW - 8.0f);
+        self.textLabel.frame = CGRectMake(textX, floorf((float)((h - 20.0f) * 0.5f)), titleW, 20.0f);
+        self.detailTextLabel.frame = CGRectMake(w - rightPad - detailW, floorf((float)((h - 18.0f) * 0.5f)), detailW, 18.0f);
+    } else {
+        self.textLabel.frame = CGRectMake(textX, floorf((float)((h - 20.0f) * 0.5f)), availW, 20.0f);
+        self.detailTextLabel.frame = CGRectZero;
+    }
+}
+
+@end
 
 @interface K93CollectionsPopoverController () <UITableViewDataSource, UITableViewDelegate>
 @property (nonatomic, strong) UIView *headerView;
@@ -138,12 +179,17 @@ static UIImage *k93_colPopCheckmarkImage(UIColor *color) {
     self.tableView.dataSource = self;
     self.tableView.delegate = self;
     self.tableView.rowHeight = 44.0f;
-    self.tableView.separatorInset = UIEdgeInsetsMake(0.0f, 16.0f, 0.0f, 16.0f);
+    self.tableView.separatorInset = UIEdgeInsetsMake(0.0f, 36.0f, 0.0f, 16.0f);
     self.tableView.tableFooterView = [[UIView alloc] initWithFrame:CGRectMake(0.0f, 0.0f, 1.0f, 8.0f)];
     self.tableView.showsVerticalScrollIndicator = YES;
     [self.cardContainerView addSubview:self.tableView];
 
     [self applyTheme:self.theme];
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    [self.tableView flashScrollIndicators];
 }
 
 - (CGRect)targetCardFrameForContainerBounds:(CGRect)bounds keyboardOverlap:(CGFloat)keyboardOverlap {
@@ -184,7 +230,7 @@ static UIImage *k93_colPopCheckmarkImage(UIColor *color) {
     self.headerHairline.backgroundColor = t.outerBorderColor;
     self.tableView.separatorColor = t.outerBorderColor;
     self.tableView.indicatorStyle = t.isDark ? UIScrollViewIndicatorStyleWhite : UIScrollViewIndicatorStyleDefault;
-    self.checkmarkImage = k93_colPopCheckmarkImage(t.accentOnGlassColor);
+    self.checkmarkImage = [K93GlassAssetFactory vectorIconNamed:@"check" color:t.accentOnGlassColor];
     [self.tableView reloadData];
 }
 
@@ -250,34 +296,30 @@ static UIImage *k93_colPopCheckmarkImage(UIColor *color) {
 
     /* Special switch row: Section 1, Row 2 = Group Series */
     if (indexPath.section == 1 && indexPath.row == 2) {
-        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"ColSwitchCell"];
+        K93CollectionsRowCell *cell = (K93CollectionsRowCell *)[tableView dequeueReusableCellWithIdentifier:@"ColSwitchCell"];
         if (!cell) {
-            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"ColSwitchCell"];
-            cell.backgroundColor = [UIColor clearColor];
-            cell.contentView.backgroundColor = [UIColor clearColor];
+            cell = [[K93CollectionsRowCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"ColSwitchCell"];
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
             UISwitch *sw = [[UISwitch alloc] initWithFrame:CGRectZero];
             [sw addTarget:self action:@selector(groupSeriesSwitchChanged:) forControlEvents:UIControlEventValueChanged];
             cell.accessoryView = sw;
         }
+        cell.leadingIconView.image = [K93GlassAssetFactory vectorIconNamed:@"density" size:16.0f color:t.secondaryOnGlassColor];
         cell.textLabel.font = [UIFont fontWithName:@"HelveticaNeue" size:14.0f] ?: [UIFont systemFontOfSize:14.0f];
         cell.textLabel.textColor = t.secondaryOnGlassColor;
-        cell.textLabel.text = @"  Group Series in Grid";
+        cell.textLabel.text = @"Group Series in Grid";
         UISwitch *sw = (UISwitch *)cell.accessoryView;
         if ([sw isKindOfClass:[UISwitch class]]) {
             sw.onTintColor = t.accentOnGlassColor;
             sw.on = self.groupSeriesEnabled;
         }
+        [cell setNeedsLayout];
         return cell;
     }
 
-    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"ColRowCell"];
+    K93CollectionsRowCell *cell = (K93CollectionsRowCell *)[tableView dequeueReusableCellWithIdentifier:@"ColRowCell"];
     if (!cell) {
-        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"ColRowCell"];
-        cell.backgroundColor = [UIColor clearColor];
-        cell.contentView.backgroundColor = [UIColor clearColor];
-        UIView *selBg = [[UIView alloc] initWithFrame:CGRectZero];
-        cell.selectedBackgroundView = selBg;
+        cell = [[K93CollectionsRowCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"ColRowCell"];
     }
     cell.selectedBackgroundView.backgroundColor = t.activePillFillColor;
     cell.textLabel.font = [UIFont fontWithName:@"HelveticaNeue-Medium" size:15.0f] ?: [UIFont systemFontOfSize:15.0f];
@@ -288,50 +330,61 @@ static UIImage *k93_colPopCheckmarkImage(UIColor *color) {
     cell.accessoryView = nil;
 
     BOOL checked = NO;
+    NSString *iconName = @"grid";
+    BOOL accentIcon = NO;
+
     if (indexPath.section == 0) {
         K93MediaScope sc = (K93MediaScope)self.enabledMediaScopes[(NSUInteger)indexPath.row].integerValue;
         cell.textLabel.text = k93_colPopMediaTitle(sc);
+        iconName = k93_colPopMediaIconName(sc);
         checked = (sc == self.selectedMediaScope && self.selectedCollectionId == 0);
     } else if (indexPath.section == 1) {
         K93LibraryBrowseMode mode = K93LibraryBrowseModeGrid;
         switch (indexPath.row) {
-            case 0: cell.textLabel.text = @"Grid / Titles"; mode = K93LibraryBrowseModeGrid; break;
-            case 1: cell.textLabel.text = @"Series";        mode = K93LibraryBrowseModeSeries; break;
-            case 3: cell.textLabel.text = @"Authors";       mode = K93LibraryBrowseModeAuthors; break;
-            case 4: cell.textLabel.text = @"Collections";   mode = K93LibraryBrowseModeCollections; break;
-            default: cell.textLabel.text = @"Folders";      mode = K93LibraryBrowseModeFolders; break;
+            case 0: cell.textLabel.text = @"Grid / Titles"; mode = K93LibraryBrowseModeGrid; iconName = @"grid"; break;
+            case 1: cell.textLabel.text = @"Series";        mode = K93LibraryBrowseModeSeries; iconName = @"chapters"; break;
+            case 3: cell.textLabel.text = @"Authors";       mode = K93LibraryBrowseModeAuthors; iconName = @"info"; break;
+            case 4: cell.textLabel.text = @"Collections";   mode = K93LibraryBrowseModeCollections; iconName = @"book"; break;
+            default: cell.textLabel.text = @"Folders";      mode = K93LibraryBrowseModeFolders; iconName = @"storage"; break;
         }
         checked = (mode == self.selectedBrowseMode && self.selectedCollectionId == 0);
     } else if (indexPath.section == 2) {
         K93LibraryStatusFilter sf = (K93LibraryStatusFilter)indexPath.row;
         switch (sf) {
-            case K93LibraryStatusFilterAll:      cell.textLabel.text = @"All"; break;
-            case K93LibraryStatusFilterUnread:   cell.textLabel.text = @"Unread"; break;
-            case K93LibraryStatusFilterReading:  cell.textLabel.text = @"Reading"; break;
-            case K93LibraryStatusFilterFinished: cell.textLabel.text = @"Finished"; break;
+            case K93LibraryStatusFilterAll:      cell.textLabel.text = @"All"; iconName = @"list"; break;
+            case K93LibraryStatusFilterUnread:   cell.textLabel.text = @"Unread"; iconName = @"book"; break;
+            case K93LibraryStatusFilterReading:  cell.textLabel.text = @"Reading"; iconName = @"lineguide"; break;
+            case K93LibraryStatusFilterFinished: cell.textLabel.text = @"Finished"; iconName = @"check"; break;
         }
         checked = (sf == self.selectedStatusFilter);
     } else {
         if ((NSUInteger)indexPath.row < self.collections.count) {
             K93Collection *col = self.collections[(NSUInteger)indexPath.row];
             cell.textLabel.text = col.name;
+            iconName = @"chapters";
             if (col.bookCount > 0) {
                 cell.detailTextLabel.text = [NSString stringWithFormat:@"%ld", (long)col.bookCount];
             }
             checked = (self.selectedCollectionId > 0 && self.selectedCollectionId == col.collectionId);
         } else {
-            cell.textLabel.text = @"+ New Collection";
+            cell.textLabel.text = @"New Collection";
             cell.textLabel.textColor = t.accentOnGlassColor;
+            iconName = @"plus";
+            accentIcon = YES;
             checked = NO;
         }
     }
 
+    UIColor *iconColor = (checked || accentIcon) ? t.accentOnGlassColor : t.secondaryOnGlassColor;
+    cell.leadingIconView.image = [K93GlassAssetFactory vectorIconNamed:iconName size:16.0f color:iconColor];
+
     if (checked && self.checkmarkImage) {
         UIImageView *iv = [[UIImageView alloc] initWithImage:self.checkmarkImage];
-        iv.frame = CGRectMake(0.0f, 0.0f, 18.0f, 18.0f);
+        iv.frame = CGRectMake(0.0f, 0.0f, 16.0f, 16.0f);
         cell.accessoryView = iv;
     }
 
+    [cell setNeedsLayout];
     return cell;
 }
 

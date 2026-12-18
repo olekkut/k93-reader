@@ -636,6 +636,10 @@ int k93_detect_codepage(const uint8_t *data, size_t len) {
 
 static char *k93_decode_table_to_utf8(const uint8_t *bytes, size_t len,
                                       const uint16_t table[128], size_t *out_len) {
+    if (len > (SIZE_MAX - 1U) / 3U) {
+        if (out_len) *out_len = 0;
+        return NULL;
+    }
     size_t cap = len * 3U + 1U;
     char *dst = (char *)malloc(cap);
     if (dst == NULL) {
@@ -670,6 +674,10 @@ static char *k93_decode_utf16_to_utf8(const uint8_t *bytes, size_t len, int big_
         }
     }
     size_t units = len / 2U;
+    if (units > (SIZE_MAX - 4U) / 3U) {
+        if (out_len) *out_len = 0;
+        return NULL;
+    }
     size_t cap = units * 3U + 4U;
     char *dst = (char *)malloc(cap);
     if (dst == NULL) {
@@ -724,6 +732,10 @@ static char *k93_sanitize_utf8(const uint8_t *bytes, size_t len, size_t *out_len
     }
 
     /* Lossy sanitize: replace invalid bytes with U+FFFD */
+    if (len > (SIZE_MAX - 1U) / 3U) {
+        if (out_len) *out_len = 0;
+        return NULL;
+    }
     size_t cap = len * 3U + 1U;
     char *dst = (char *)malloc(cap);
     if (dst == NULL) {

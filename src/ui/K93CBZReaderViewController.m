@@ -11,10 +11,12 @@
 #import "K93BookDetailsViewController.h"
 #import "K93AudioPlayerViewController.h"
 #import "K93MemoryCoordinator.h"
+#import "K93ReaderTelemetry.h"
 #import "K93KoSyncClient.h"
 #import "K93ModuleRegistry.h"
 
 #import <ImageIO/ImageIO.h>
+#import <QuartzCore/QuartzCore.h>
 #import <math.h>
 
 static NSString * const kK93CBZShowProgressBarKey = @"K93PrefShowProgressBar";
@@ -93,6 +95,10 @@ static UIImage * _Nullable k93_cbzDecode1xViewportImage(NSData * _Nullable rawDa
         [_spreadContainer addSubview:_rightImageView];
     }
     return self;
+}
+
+- (void)dealloc {
+    _zoomScrollView.delegate = nil;
 }
 
 - (void)layoutSubviews {
@@ -190,13 +196,32 @@ static UIImage * _Nullable k93_cbzDecode1xViewportImage(NSData * _Nullable rawDa
         self.settings = [K93BookSettings defaultSettingsForBookId:self.book.bookId];
     }
 
+    double openT0 = CACurrentMediaTime();
     self.cbzDoc = [[K93CBZDocument alloc] initWithFilePath:self.book.filePath];
+    double openMs = (CACurrentMediaTime() - openT0) * 1000.0;
     if (self.cbzDoc && self.cbzDoc.pageCount > 0) {
         if (self.currentPage >= self.cbzDoc.pageCount) {
             self.currentPage = self.cbzDoc.pageCount - 1;
         }
+        [K93ReaderTelemetry recordBookOpenFormat:@"CBZ"
+                                           title:self.book.title
+                                   fileSizeBytes:self.book.fileSize
+                                       pageCount:self.cbzDoc.pageCount
+                                      durationMs:openMs
+                                        cacheHit:NO
+                                           error:nil];
     } else {
         self.currentPage = 0;
+        NSError *openErr = [NSError errorWithDomain:@"org.olekkut.k93reader.cbz"
+                                               code:-1
+                                           userInfo:@{NSLocalizedDescriptionKey: @"Unable to open CBZ comic archive."}];
+        [K93ReaderTelemetry recordBookOpenFormat:@"CBZ"
+                                           title:self.book.title
+                                   fileSizeBytes:self.book.fileSize
+                                       pageCount:0
+                                      durationMs:openMs
+                                        cacheHit:NO
+                                           error:openErr];
     }
 
     self.zoomDecodeQueue = dispatch_queue_create("org.olekkut.k93reader.cbz.zoom", DISPATCH_QUEUE_SERIAL);
@@ -245,6 +270,10 @@ static UIImage * _Nullable k93_cbzDecode1xViewportImage(NSData * _Nullable rawDa
     [nc addObserver:self
            selector:@selector(handleEvictPageCacheNotification:)
                name:K93MemoryCoordinatorEvictPageCacheNotification
+             object:nil];
+    [nc addObserver:self
+           selector:@selector(handleResetTiledZoomNotification:)
+               name:K93MemoryCoordinatorResetTiledZoomNotification
              object:nil];
     [nc addObserver:self
            selector:@selector(handlePageTurnModeChanged:)
@@ -302,9 +331,39 @@ static UIImage * _Nullable k93_cbzDecode1xViewportImage(NSData * _Nullable rawDa
 
 - (void)handleEvictPageCacheNotification:(NSNotification *)note {
     (void)note;
+    if (![NSThread isMainThread]) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf handleEvictPageCacheNotification:nil];
+        });
+        return;
+    }
     self.fullResGeneration++;
     [self.cbzDoc clearCache];
     [self.pageStage evictNonCurrentSlotsForMemoryWarning];
+    K93CBZPageSlotView *active = [self activeSlotView];
+    if (active && active.isShowingFullRes && active.zoomScrollView.zoomScale <= 1.05) {
+        [self bindCBZSlot:active toStageIndex:[self stageIndexForPageIndex:self.currentPage]];
+    }
+}
+
+- (void)handleResetTiledZoomNotification:(NSNotification *)note {
+    (void)note;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) s = weakSelf;
+        if (!s) return;
+        s.fullResGeneration++;
+        [s.cbzDoc clearCache];
+        K93CBZPageSlotView *active = [s activeSlotView];
+        if (active && active.zoomScrollView.zoomScale > 1.01) {
+            [active.zoomScrollView setZoomScale:1.0 animated:NO];
+        }
+        if (active && active.isShowingFullRes) {
+            [s bindCBZSlot:active toStageIndex:[s stageIndexForPageIndex:s.currentPage]];
+        }
+        [s syncInteractiveScrollForActiveZoom];
+    });
 }
 
 - (void)handlePageTurnModeChanged:(NSNotification *)note {
@@ -313,7 +372,9 @@ static UIImage * _Nullable k93_cbzDecode1xViewportImage(NSData * _Nullable rawDa
     if (self.pageStage.turnMode != mode) {
         self.pageStage.turnMode = mode;
         self.chrome.horizontalSwipesEnabled = (mode == K93PageTurnModeInstant);
+        [self.pageStage reloadDataAndGoToPage:[self stageIndexForPageIndex:self.currentPage]];
         [self syncInteractiveScrollForActiveZoom];
+        [self updateChromeForCurrentPage];
     }
 }
 

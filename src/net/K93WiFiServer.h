@@ -8,9 +8,9 @@ NS_ASSUME_NONNULL_BEGIN
 
 typedef NS_ENUM(NSInteger, K93ServerMode) {
     K93ServerModeOff          = 0, /* Server completely stopped (0 RAM, 0 open sockets/ports) */
-    K93ServerModeReadOnly     = 1, /* GET Overview, Library list/download, Bookmarks export, Backup; 403 on mutations */
+    K93ServerModeReadOnly     = 1, /* GET Overview, Browser Reader, downloads, exports, Backup; 403 on mutations */
     K93ServerModeSimpleUpload = 2, /* Minimal UI and API: drag-and-drop upload and file list only; 403 on all else */
-    K93ServerModeFullControl  = 3  /* Full Control Center management with optional 4-digit PIN */
+    K93ServerModeFullControl  = 3  /* Full Web Server management with optional 4-digit PIN */
 };
 
 extern NSString * const K93WiFiServerDidUploadFileNotification;
@@ -23,7 +23,7 @@ extern NSString * const K93WiFiServerBytesKey;
 extern NSString * const K93WiFiServerUploadCountKey;
 extern NSString * const K93WiFiServerModeKey;
 
-/* Global default reader preference keys shared between Control Center and reader settings. */
+/* Global default reader preference keys shared between Web Server and reader settings. */
 extern NSString * const K93DefaultFontFamilyKey;
 extern NSString * const K93DefaultFontSizeKey;
 extern NSString * const K93DefaultLineHeightKey;
@@ -53,6 +53,7 @@ typedef void (^K93WiFiServerChangeBlock)(NSString * _Nullable affectedFilePath);
 @property (nonatomic, assign) K93ServerMode serverMode;
 @property (nonatomic, assign, getter=isPinEnabled) BOOL pinEnabled;
 @property (nonatomic, copy) NSString *pinCode;
+@property (nonatomic, assign, getter=isLocalKOReaderSyncEnabled) BOOL localKOReaderSyncEnabled;
 
 @property (nonatomic, copy, nullable) K93WiFiServerChangeBlock onBooksChanged;
 @property (nonatomic, weak, nullable) id<K93WiFiServerDelegate> delegate;
@@ -91,7 +92,7 @@ typedef void (^K93WiFiServerChangeBlock)(NSString * _Nullable affectedFilePath);
 - (void)stop;
 - (void)resetUploadStats;
 
-/* Load/save serverMode, pinEnabled, and pinCode from/to NSUserDefaults. */
+/* Load/save serverMode, pinEnabled, pinCode, and localKOReaderSyncEnabled from/to NSUserDefaults. */
 - (void)loadSavedPreferences;
 - (void)savePreferences;
 
@@ -102,14 +103,18 @@ typedef void (^K93WiFiServerChangeBlock)(NSString * _Nullable affectedFilePath);
 + (void)setSavedPinEnabled:(BOOL)enabled;
 + (NSString *)savedPinCode;
 + (void)setSavedPinCode:(NSString *)pin;
++ (BOOL)savedLocalKOReaderSyncEnabled;
++ (void)setSavedLocalKOReaderSyncEnabled:(BOOL)enabled;
 + (NSString *)generateRandomPin;
 
 + (NSString *)modeIdentifier:(K93ServerMode)mode;
 + (NSString *)displayNameForMode:(K93ServerMode)mode;
 + (NSString *)shortNameForMode:(K93ServerMode)mode;
 
-/* Full URL string for display, e.g. "http://192.168.1.42:8080". */
+/* Full URL strings for display, e.g. "http://192.168.1.42:8080" and ".../opds". */
 - (NSString *)serverURLString;
+- (NSString *)opdsURLString;
+- (NSString *)kosyncURLString;
 
 /* Detects the iPad's active Wi-Fi IPv4 address (en0), or nil if unavailable. */
 + (nullable NSString *)deviceWiFiIPAddress;
@@ -126,6 +131,9 @@ typedef void (^K93WiFiServerChangeBlock)(NSString * _Nullable affectedFilePath);
 /* Strictly sanitizes StarDict filenames (.ifo/.idx/.idx.gz/.dict/.dict.dz/.syn) and basenames. */
 + (nullable NSString *)sanitizeDictionaryFilename:(nullable NSString *)rawFilename;
 + (nullable NSString *)sanitizeDictionaryBasename:(nullable NSString *)rawBasename;
+
+/* Strictly sanitizes static font filenames (.ttf/.otf) for /api/fonts/{name} against path traversal. */
++ (nullable NSString *)sanitizeFontFilename:(nullable NSString *)rawFilename;
 
 /* Curated static OFL Google Fonts catalog (verified non-variable .ttf files for iOS 8 CoreText). */
 + (NSArray<NSDictionary<NSString *, id> *> *)curatedStaticFontCatalog;

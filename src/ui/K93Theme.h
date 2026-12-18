@@ -6,6 +6,7 @@
 NS_ASSUME_NONNULL_BEGIN
 
 FOUNDATION_EXPORT NSString * const K93ThemeDidChangeNotification;
+FOUNDATION_EXPORT NSString * const K93ThemeModeUserDefaultsKey;
 
 @interface K93Theme : NSObject
 
@@ -41,15 +42,29 @@ FOUNDATION_EXPORT NSString * const K93ThemeDidChangeNotification;
 @property (nonatomic, strong, readonly) UIColor *frostedBackdropTintColor;
 @property (nonatomic, assign, readonly) K93RGB8 lineGuideMaskRGB;
 
-/* Backwards-compatible aliases backed by the calibrated palette */
+/* Universal K93ApplianceKit v2.0.0 semantic tokens */
+@property (nonatomic, strong, readonly) UIColor *successColor;
+@property (nonatomic, strong, readonly) UIColor *warningColor;
+@property (nonatomic, strong, readonly) UIColor *dangerColor;
+@property (nonatomic, strong, readonly) UIColor *infoColor;
+@property (nonatomic, strong, readonly) UIColor *codeTextColor;
+@property (nonatomic, strong, readonly) UIColor *gridLineColor;
+@property (nonatomic, strong, readonly) UIColor *chartLine1Color;
+@property (nonatomic, strong, readonly) UIColor *chartLine2Color;
+
+/* Backwards-compatible & K93ApplianceKit-compatible aliases backed by the calibrated palette */
 @property (nonatomic, strong, readonly) UIColor *backgroundColor;
 @property (nonatomic, strong, readonly) UIColor *surfaceColor;
+@property (nonatomic, strong, readonly) UIColor *cardColor;
 @property (nonatomic, strong, readonly) UIColor *textColor;
 @property (nonatomic, strong, readonly) UIColor *secondaryTextColor;
 @property (nonatomic, strong, readonly) UIColor *borderColor;
 @property (nonatomic, strong, readonly) UIColor *chromeBackgroundColor;
 @property (nonatomic, strong, readonly) UIColor *codeBackgroundColor;
 @property (nonatomic, strong, readonly) UIColor *highlightColor;
+@property (nonatomic, strong, readonly) UIColor *chipBackgroundColor;
+@property (nonatomic, strong, readonly) UIColor *chipSelectedColor;
+@property (nonatomic, strong, readonly) UIColor *chipSelectedTextColor;
 
 /* Library & Reading chrome surface tokens (ZERO blur / ZERO visual effect slabs) */
 @property (nonatomic, strong, readonly) UIColor *libraryBackgroundColor;
@@ -67,6 +82,9 @@ FOUNDATION_EXPORT NSString * const K93ThemeDidChangeNotification;
 
 + (instancetype)themeForMode:(K93ThemeMode)mode;
 + (NSArray<K93Theme *> *)allThemes;
++ (K93ThemeMode)savedThemeMode;
++ (void)setSavedThemeMode:(K93ThemeMode)mode;
++ (instancetype)currentTheme;
 + (K93ThemeMode)savedGlobalThemeMode;
 + (void)setSavedGlobalThemeMode:(K93ThemeMode)mode;
 + (instancetype)currentGlobalTheme;

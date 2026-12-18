@@ -189,7 +189,12 @@ int k93_partial_md5_file(const char *path, char out_hex[K93_MD5_HEX_LEN + 1]) {
         size_t n = fread(chunk, 1, sizeof(chunk), fp);
         if (n > 0) {
             k93_md5_update(&ctx, chunk, n);
-        } else {
+        }
+        if (ferror(fp)) {
+            fclose(fp);
+            return -1;
+        }
+        if (n == 0) {
             break;
         }
     }

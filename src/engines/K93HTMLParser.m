@@ -852,9 +852,10 @@ static void K93BuildChaptersAndTOC(NSArray<K93TextBlock *> *blocks,
             return nil;
         }
         NSString *fullPath = [baseDir stringByAppendingPathComponent:href];
-        NSString *stdBase = [baseDir stringByStandardizingPath];
-        NSString *stdFull = [fullPath stringByStandardizingPath];
-        if (![stdFull hasPrefix:stdBase]) return nil;
+        NSString *stdBase = [[baseDir stringByStandardizingPath] stringByResolvingSymlinksInPath];
+        NSString *basePrefix = [stdBase hasSuffix:@"/"] ? stdBase : [stdBase stringByAppendingString:@"/"];
+        NSString *stdFull = [[fullPath stringByStandardizingPath] stringByResolvingSymlinksInPath];
+        if (![stdFull hasPrefix:basePrefix]) return nil;
         return [NSData dataWithContentsOfFile:stdFull];
     };
 
@@ -1039,9 +1040,10 @@ static const uint8_t *K93HTMLFindByteCI(const uint8_t *buf, size_t len, size_t f
             return nil;
         }
         NSString *fullPath = [baseDir stringByAppendingPathComponent:href];
-        NSString *stdBase = [baseDir stringByStandardizingPath];
-        NSString *stdFull = [fullPath stringByStandardizingPath];
-        if (![stdFull hasPrefix:stdBase]) return nil;
+        NSString *stdBase = [[baseDir stringByStandardizingPath] stringByResolvingSymlinksInPath];
+        NSString *basePrefix = [stdBase hasSuffix:@"/"] ? stdBase : [stdBase stringByAppendingString:@"/"];
+        NSString *stdFull = [[fullPath stringByStandardizingPath] stringByResolvingSymlinksInPath];
+        if (![stdFull hasPrefix:basePrefix]) return nil;
         return [NSData dataWithContentsOfFile:stdFull];
     };
 

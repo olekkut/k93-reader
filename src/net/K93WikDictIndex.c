@@ -229,34 +229,37 @@ static void k93_wd_parse_size_token(const char *tok, char out_str[12], uint32_t 
     }
 
     double val = strtod(tok, NULL);
-    if (val < 0.0) val = 0.0;
+    if (!(val == val) || (val - val) != 0.0 || val < 0.0) val = 0.0;
 
     if (unit == 'K') {
-        uint64_t kb = (uint64_t)(val + 0.5);
-        *out_kb = (kb > 0xFFFFFFFFu) ? 0xFFFFFFFFu : (uint32_t)kb;
+        double scaled = val + 0.5;
+        *out_kb = (scaled >= 4294967295.0) ? 0xFFFFFFFFu : (uint32_t)scaled;
         snprintf(out_str, 12, "%.11s", tok);
     } else if (unit == 'M') {
-        uint64_t kb = (uint64_t)(val * 1024.0 + 0.5);
-        *out_kb = (kb > 0xFFFFFFFFu) ? 0xFFFFFFFFu : (uint32_t)kb;
+        double scaled = val * 1024.0 + 0.5;
+        *out_kb = (scaled >= 4294967295.0) ? 0xFFFFFFFFu : (uint32_t)scaled;
         snprintf(out_str, 12, "%.11s", tok);
     } else if (unit == 'G') {
-        uint64_t kb = (uint64_t)(val * 1024.0 * 1024.0 + 0.5);
-        *out_kb = (kb > 0xFFFFFFFFu) ? 0xFFFFFFFFu : (uint32_t)kb;
+        double scaled = val * 1024.0 * 1024.0 + 0.5;
+        *out_kb = (scaled >= 4294967295.0) ? 0xFFFFFFFFu : (uint32_t)scaled;
         snprintf(out_str, 12, "%.11s", tok);
     } else if (unit == '\0' || unit == 'B') {
         /* Raw byte count from nginx/Apache autoindex */
-        uint64_t bytes = (uint64_t)(val + 0.5);
-        uint64_t kb = (bytes + 1023u) / 1024u;
-        if (kb == 0 && bytes > 0) kb = 1u;
-        *out_kb = (kb > 0xFFFFFFFFu) ? 0xFFFFFFFFu : (uint32_t)kb;
-        if (bytes >= 1024u * 1024u) {
+        double max_bytes = 4294967295.0 * 1024.0;
+        double clamped = (val > max_bytes) ? max_bytes : val;
+        uint64_t bytes = (uint64_t)(clamped + 0.5);
+        uint64_t kb = (bytes + 1023ULL) / 1024ULL;
+        if (kb == 0 && bytes > 0) kb = 1ULL;
+        *out_kb = (kb > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (uint32_t)kb;
+        if (bytes >= 1024ULL * 1024ULL) {
             double mb = (double)bytes / (1024.0 * 1024.0);
             if (mb >= 9.95) {
-                snprintf(out_str, 12, "%uM", (unsigned)(mb + 0.5));
+                unsigned long mbu = (mb >= 999999999.0) ? 999999999UL : (unsigned long)(mb + 0.5);
+                snprintf(out_str, 12, "%luM", mbu);
             } else {
                 snprintf(out_str, 12, "%.1fM", mb);
             }
-        } else if (bytes >= 1024u) {
+        } else if (bytes >= 1024ULL) {
             snprintf(out_str, 12, "%uK", (unsigned)kb);
         } else {
             snprintf(out_str, 12, "%uB", (unsigned)bytes);
@@ -636,6 +639,14 @@ int k93_wikdict_cache_load(K93WikDictIndex *index,
             checksum *= 16777619u;
         }
         K93WikDictEntry *e = &index->entries[i];
+        if (entry_buf[0] < 'a' || entry_buf[0] > 'z' ||
+            entry_buf[1] < 'a' || entry_buf[1] > 'z' ||
+            entry_buf[2] < 'a' || entry_buf[2] > 'z' ||
+            entry_buf[3] < 'a' || entry_buf[3] > 'z') {
+            fclose(fp);
+            k93_wikdict_index_init(index);
+            return K93_WIKDICT_ERR_FORMAT;
+        }
         e->src[0] = (char)entry_buf[0];
         e->src[1] = (char)entry_buf[1];
         e->dst[0] = (char)entry_buf[2];

@@ -1,12 +1,14 @@
 # K93Reader - Linux -> iOS 8.4.1 (armv7) Cross-Compile Makefile
 # Target: Apple iPad 2 (iPad2,4, armv7, iOS 8.4.1)
 
-SDK           ?= $(HOME)/ios-toolchain/sdks/iPhoneOS9.3.sdk
-DARWIN_TOOLS  ?= $(HOME)/ios-toolchain/sdks/darwin-tools/linux/iphone
-LEGACY_KIT    ?= $(HOME)/ios-toolchain/Legacy-iOS-Kit/bin/linux/x86_64
+SDK           ?= $(HOME)/k93a-private/tools/ios-sdks/iPhoneOS9.3.sdk
+DARWIN_TOOLS  ?= $(HOME)/k93a-private/tools/ios-sdks/darwin-tools/linux/iphone
+LEGACY_KIT    ?= $(HOME)/k93a-private/tools/Legacy-iOS-Kit/bin/linux/x86_64
 LDID          ?= LD_LIBRARY_PATH=$(LEGACY_KIT)/lib $(LEGACY_KIT)/ldid
-MBEDTLS_DIR   ?= $(HOME)/ios-toolchain/libs/mbedtls
-DJVU_DIR      ?= $(HOME)/ios-toolchain/libs/djvulibre-armv7
+MBEDTLS_DIR   ?= $(HOME)/k93a-private/tools/ios-libs/mbedtls
+DJVU_DIR      ?= $(HOME)/k93a-private/tools/djvulibre-armv7
+K93_KIT_DIR   ?= $(abspath ../k93-appliance-kit)
+K93_KIT_BASE_LIB := $(K93_KIT_DIR)/build/modules/libK93KitBase.a
 
 HAVE_MBEDTLS  ?= $(shell test -f "$(MBEDTLS_DIR)/lib/libmbedtls.a" && echo 1 || echo 0)
 HAVE_DJVULIBRE ?= $(shell test -f "$(DJVU_DIR)/lib/libdjvulibre.a" && echo 1 || echo 0)
@@ -14,7 +16,7 @@ HAVE_DJVULIBRE ?= $(shell test -f "$(DJVU_DIR)/lib/libdjvulibre.a" && echo 1 || 
 CC            := clang
 LD_BIN        := $(DARWIN_TOOLS)/bin/ld
 LD_ENV        := LD_LIBRARY_PATH=$(DARWIN_TOOLS)/lib
-LOCK_FILE     := /tmp/k93-reader-build.lock
+LOCK_FILE     := /tmp/k93-kit-build.lock
 
 # Avoid nested flock deadlock when invoked via `flock /tmp/k93-reader-build.lock make ...`
 LOCK_HELD     := $(shell sh -c ' \
@@ -50,11 +52,13 @@ FRAMEWORKS    := -framework Foundation \
                  -framework MobileCoreServices \
                  -framework CFNetwork \
                  -framework Security \
+                 -framework SystemConfiguration \
                  -framework AVFoundation \
+                 -framework AudioToolbox \
                  -framework CoreMedia \
                  -framework MediaPlayer
 
-LIBS          := -lobjc -lsqlite3 -lz
+LIBS          := -lobjc -lsqlite3 -lz -lm
 
 ifeq ($(HAVE_MBEDTLS),1)
   COMMON_CFLAGS += -DHAVE_MBEDTLS=1 -I$(MBEDTLS_DIR)/include
@@ -74,9 +78,10 @@ OBJC_CFLAGS   := $(COMMON_CFLAGS) -fobjc-arc -fobjc-abi-version=2
 C_CFLAGS      := $(COMMON_CFLAGS) -std=c99
 MINIZ_CFLAGS  := $(TARGET_FLAGS) -Os -std=c99 -Wno-unused-function -Wno-unused-parameter
 
-INCLUDES      := -Isrc -Isrc/core -Isrc/app -Isrc/engines -Isrc/ui -Isrc/net -Ithird_party/miniz
+INCLUDES      := -Isrc -Isrc/core -Isrc/app -Isrc/engines -Isrc/ui -Isrc/net -Ithird_party/miniz \
+                 -I$(K93_KIT_DIR)/include -I$(K93_KIT_DIR)/src
 
-LDFLAGS       := $(TARGET_FLAGS) -fuse-ld=$(LD_BIN) -Wl,-dead_strip $(FRAMEWORKS) $(LIBS)
+LDFLAGS       := $(TARGET_FLAGS) -fuse-ld=$(LD_BIN) -Wl,-dead_strip
 
 BUILD_DIR     := build
 OBJ_DIR       := $(BUILD_DIR)/obj
@@ -85,14 +90,23 @@ APP_NAME      := K93Reader
 APP_BUNDLE    := $(BUILD_DIR)/$(APP_NAME).app
 APP_BIN       := $(APP_BUNDLE)/$(APP_NAME)
 DEB_STAGE     := $(BUILD_DIR)/deb-stage
-DEB_OUT_DIR   ?= build/out
-DEB_VERSION   := 0.9.0
+DEB_OUT_DIR   ?= $(HOME)/k93a-out/phase6-reader
+DEB_VERSION   := 1.1.0
 DEB_PKG       := org.olekkut.k93reader
 DEB_OUT       := $(DEB_OUT_DIR)/$(DEB_PKG)_$(DEB_VERSION)_iphoneos-arm.deb
 
-# App sources (automatically discovered)
-APP_M_SRCS    := $(wildcard src/app/*.m src/core/*.m src/engines/*.m src/ui/*.m src/net/*.m)
-APP_C_SRCS    := $(wildcard src/app/*.c src/core/*.c src/engines/*.c src/ui/*.c src/net/*.c)
+# Required v1.0.0 + v1.1.0 C99 & Objective-C sources (explicitly tracked alongside wildcard discovery)
+V100_C_SRCS   := src/engines/K93InkCore.c \
+                 src/net/K93DiscoverCore.c \
+                 src/net/K93KOReaderServer.c \
+                 src/net/K93SecretKeyHelper.c
+V100_M_SRCS   := src/ui/K93InkOverlayView.m \
+                 src/ui/K93InkToolbarView.m \
+                 src/core/K93ReaderTelemetry.m
+
+# App sources (automatically discovered + explicit modules; K93CABundle.o comes from K93ApplianceKit v2.0.0)
+APP_M_SRCS    := $(sort $(wildcard src/app/*.m src/core/*.m src/engines/*.m src/ui/*.m src/net/*.m) $(V100_M_SRCS))
+APP_C_SRCS    := $(filter-out src/net/K93CABundle.c,$(sort $(wildcard src/app/*.c src/core/*.c src/engines/*.c src/ui/*.c src/net/*.c) $(V100_C_SRCS)))
 MINIZ_SRC     := $(wildcard third_party/miniz/miniz.c)
 
 APP_M_OBJS    := $(patsubst %.m,$(OBJ_DIR)/%.o,$(APP_M_SRCS))
@@ -108,7 +122,7 @@ APP_FONT_LICS := $(wildcard resources/fonts/OFL-*.txt)
 BUNDLE_FONT_LICS := $(patsubst resources/fonts/%,$(APP_BUNDLE)/fonts/%,$(APP_FONT_LICS))
 BUNDLE_PLIST  := $(APP_BUNDLE)/Info.plist
 
-.PHONY: all smoke app deb clean check-sdk
+.PHONY: all smoke kit-libs app deb clean check-sdk
 
 all: app
 
@@ -117,6 +131,14 @@ check-sdk:
 		(echo "ERROR: iOS SDK not found at $(SDK)"; exit 1)
 	@test -x "$(LD_BIN)" || \
 		(echo "ERROR: Darwin ld64 not found at $(LD_BIN)"; exit 1)
+	@test -d "$(K93_KIT_DIR)/src" || \
+		(echo "ERROR: K93ApplianceKit not found at $(K93_KIT_DIR)"; exit 1)
+
+kit-libs: check-sdk
+	@if [ ! -f "$(K93_KIT_BASE_LIB)" ]; then \
+		echo "Building missing K93ApplianceKit v2.0.0 static archive in $(K93_KIT_DIR)..."; \
+		$(MAKE) -C "$(K93_KIT_DIR)" -j2 kit; \
+	fi
 
 # --- Gate 0 Smoke Binary ---
 smoke: check-sdk $(SMOKE_BIN)
@@ -127,7 +149,7 @@ $(OBJ_DIR)/src/smoke/smoke.o: src/smoke/smoke.m
 
 $(SMOKE_BIN): $(OBJ_DIR)/src/smoke/smoke.o
 	@mkdir -p $(BUILD_DIR)
-	$(FLOCK) env $(LD_ENV) $(CC) $(LDFLAGS) -o $@ $<
+	$(FLOCK) env $(LD_ENV) $(CC) $(LDFLAGS) -o $@ $< $(FRAMEWORKS) $(LIBS)
 	$(LDID) -S $@
 	@ls -lh $@
 
@@ -148,10 +170,11 @@ $(OBJ_DIR)/%.o: %.c
 app: check-sdk $(APP_BIN) $(BUNDLE_PLIST) $(BUNDLE_ICONS) $(BUNDLE_FONTS) $(BUNDLE_FONT_LICS)
 	@chmod 0755 $(APP_BIN)
 
-$(APP_BIN): $(APP_OBJS)
+$(APP_BIN): kit-libs $(APP_OBJS)
 	@test -n "$(APP_OBJS)" || (echo "ERROR: No app source files found under src/{app,core,engines,ui,net}"; exit 1)
+	@test -f "$(K93_KIT_BASE_LIB)" || (echo "ERROR: Missing $(K93_KIT_BASE_LIB)"; exit 1)
 	@mkdir -p $(APP_BUNDLE)
-	$(FLOCK) env $(LD_ENV) $(CC) $(LDFLAGS) -o $@ $(APP_OBJS)
+	$(FLOCK) env $(LD_ENV) $(CC) $(LDFLAGS) -o $@ $(APP_OBJS) $(K93_KIT_BASE_LIB) $(FRAMEWORKS) $(LIBS)
 	$(LDID) -S $@
 	@ls -lh $@
 

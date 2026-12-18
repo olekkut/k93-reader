@@ -596,10 +596,10 @@ static BOOL k93_bookIsAudio(K93Book *book) {
         }
         if (row[@"copy"] != nil && [row[@"v"] length] > 0 && ![row[@"v"] isEqualToString:@"-"]) {
             [UIPasteboard generalPasteboard].string = row[@"v"];
-            NSString *orig = self.title;
             self.title = [NSString stringWithFormat:@"Copied %@", row[@"k"]];
+            __weak typeof(self) weakSelf = self;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                self.title = orig;
+                weakSelf.title = @"Book Details";
             });
         }
         return;

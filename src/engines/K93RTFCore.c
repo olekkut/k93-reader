@@ -478,16 +478,45 @@ static void k93_emit_raw_byte(k93_rtf_parser_t *p, uint8_t b) {
             return;
         }
         if (!p->metadata_only) {
-            if (p->para_len + 1 >= K93_RTF_MAX_PARA_BYTES) {
+            int is_lead = ((b & 0xC0u) != 0x80u);
+            if (is_lead && p->para_len + 4 >= K93_RTF_MAX_PARA_BYTES) {
                 k93_flush_paragraph(p);
+            } else if (p->para_len + 1 >= K93_RTF_MAX_PARA_BYTES) {
+                k93_flush_paragraph(p);
+            }
+            if (is_lead) {
+                uint32_t u16 = ((b & 0xF8u) == 0xF0u) ? 2u : 1u;
+                p->para_has_nonws = 1;
+                if (g->font_size > p->para_max_fs) {
+                    p->para_max_fs = g->font_size;
+                }
+                if ((g->style_mask & K93_RTF_STYLE_BOLD) == 0) {
+                    p->para_all_bold = 0;
+                }
+                uint8_t sm = g->style_mask;
+                if (sm != K93_RTF_STYLE_NONE) {
+                    if (p->span_count > 0) {
+                        k93_rtf_span_t *last = &p->spans[p->span_count - 1];
+                        if (last->style_mask == sm &&
+                            last->utf16_location + last->utf16_length == p->para_utf16_len) {
+                            last->utf16_length += u16;
+                        } else if (p->span_count < K93_RTF_MAX_SPANS) {
+                            k93_rtf_span_t *sp = &p->spans[p->span_count++];
+                            sp->utf16_location = p->para_utf16_len;
+                            sp->utf16_length = u16;
+                            sp->style_mask = sm;
+                        }
+                    } else if (p->span_count < K93_RTF_MAX_SPANS) {
+                        k93_rtf_span_t *sp = &p->spans[p->span_count++];
+                        sp->utf16_location = p->para_utf16_len;
+                        sp->utf16_length = u16;
+                        sp->style_mask = sm;
+                    }
+                }
+                p->para_utf16_len += u16;
             }
             p->para_buf[p->para_len++] = (char)b;
             p->para_buf[p->para_len] = '\0';
-            /* Increment UTF-16 length only on UTF-8 lead bytes */
-            if ((b & 0xC0u) != 0x80u) {
-                uint32_t u16 = ((b & 0xF8u) == 0xF0u) ? 2u : 1u;
-                p->para_utf16_len += u16;
-            }
         }
         return;
     }
@@ -968,6 +997,14 @@ reprocess:
                 break;
 
             case K93_LEX_BIN_SKIP:
+                if (p->bin_skip_remaining > 0) {
+                    p->bin_skip_remaining--;
+                    if (p->bin_skip_remaining == 0) {
+                        p->lex_state = K93_LEX_NORMAL;
+                    }
+                } else {
+                    p->lex_state = K93_LEX_NORMAL;
+                }
                 break;
         }
     }

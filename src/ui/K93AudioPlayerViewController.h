@@ -105,6 +105,7 @@ typedef NS_ENUM(NSInteger, K93AudioSleepTimerMode) {
 
 - (void)handleRemoteControlEvent:(UIEvent *)event;
 - (void)persistCurrentProgress;
+- (void)promptCustomSleepMinutes;
 
 @end
 

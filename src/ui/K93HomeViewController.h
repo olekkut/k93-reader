@@ -16,6 +16,8 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (void)reloadHomeData;
 - (void)presentGoalSettingsPrompt;
+- (void)presentYearlyBookGoalPicker;
+- (void)presentDailyGoalPicker;
 
 @end
 

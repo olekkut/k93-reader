@@ -112,15 +112,16 @@ NSString * const K93DictionaryErrorDomain = @"org.olekkut.k93reader.dictionary";
     NSString *normWord = [self normalizeWord:word];
     NSString *resolvedLang = [self resolveLanguage:language forWord:normWord];
     NSString *encoded = [self percentEncodeQueryComponent:normWord];
+    NSString *baseHost = [K93HTTPClient wiktionaryHost];
     if ([resolvedLang isEqualToString:@"pl"]) {
         return [NSString stringWithFormat:
-                @"https://pl.wiktionary.org/w/api.php?action=query&prop=extracts&explaintext=1&exchars=1200&format=json&titles=%@",
-                encoded];
+                @"https://pl.%@/w/api.php?action=query&prop=extracts&explaintext=1&exchars=1200&format=json&titles=%@",
+                baseHost, encoded];
     }
     if ([resolvedLang isEqualToString:@"ru"]) {
         return [NSString stringWithFormat:
-                @"https://ru.wiktionary.org/w/api.php?action=query&prop=extracts&explaintext=1&exchars=1200&format=json&titles=%@",
-                encoded];
+                @"https://ru.%@/w/api.php?action=query&prop=extracts&explaintext=1&exchars=1200&format=json&titles=%@",
+                baseHost, encoded];
     }
     return [NSString stringWithFormat:@"https://api.dictionaryapi.dev/api/v2/entries/en/%@", encoded];
 }
@@ -595,10 +596,11 @@ static NSString *k93_dict_stripHTML(NSString *raw) {
 - (void)fetchEnglishWiktionaryFallbackWord:(NSString *)normWord
                                encodedWord:(NSString *)encodedWord
                                 completion:(K93DictionaryCompletionBlock)completion {
-    NSString *urlStr = [NSString stringWithFormat:@"https://en.wiktionary.org/api/rest_v1/page/definition/%@", encodedWord];
+    NSString *baseHost = [K93HTTPClient wiktionaryHost];
+    NSString *urlStr = [NSString stringWithFormat:@"https://en.%@/api/rest_v1/page/definition/%@", baseHost, encodedWord];
     NSDictionary *headers = @{
         @"Accept": @"application/json",
-        @"User-Agent": @"K93Reader/0.8.0 (iOS; offline-first ebook reader)"
+        @"User-Agent": [K93HTTPClient defaultUserAgent]
     };
     __weak typeof(self) weakSelf = self;
     [[K93HTTPClient sharedClient] requestWithMethod:@"GET"
@@ -647,15 +649,15 @@ static NSString *k93_dict_stripHTML(NSString *raw) {
                              encodedWord:(NSString *)encodedWord
                                 language:(NSString *)lang
                               completion:(K93DictionaryCompletionBlock)completion {
-    NSString *host = [lang isEqualToString:@"pl"]
-        ? @"pl.wiktionary.org"
-        : ([lang isEqualToString:@"ru"] ? @"ru.wiktionary.org" : @"en.wiktionary.org");
+    NSString *baseHost = [K93HTTPClient wiktionaryHost];
+    NSString *langPrefix = [lang isEqualToString:@"pl"] ? @"pl" : ([lang isEqualToString:@"ru"] ? @"ru" : @"en");
+    NSString *host = [NSString stringWithFormat:@"%@.%@", langPrefix, baseHost];
     NSString *urlStr = [NSString stringWithFormat:
                         @"https://%@/w/api.php?action=query&prop=extracts&explaintext=1&exchars=1200&format=json&titles=%@",
                         host, encodedWord];
     NSDictionary *headers = @{
         @"Accept": @"application/json",
-        @"User-Agent": @"K93Reader/0.8.0 (iOS; offline-first ebook reader)"
+        @"User-Agent": [K93HTTPClient defaultUserAgent]
     };
     __weak typeof(self) weakSelf = self;
     [[K93HTTPClient sharedClient] requestWithMethod:@"GET"

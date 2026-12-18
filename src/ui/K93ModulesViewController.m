@@ -151,7 +151,7 @@
         return @"Disabling a format skips its files during library scanning, hides its filter chip, and keeps its engine uninitialized.";
     }
     if (section == 1) {
-        return @"Disabling Control Center immediately stops the local web server. Changes take effect right away.";
+        return @"Disabling Web Server immediately stops the local web server. Changes take effect right away.";
     }
     return nil;
 }

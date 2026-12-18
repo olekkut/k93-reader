@@ -39,16 +39,16 @@ static NSString * const kK93KeepAwakePrefKey = @"K93ControlCenterKeepScreenAwake
 static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
     switch (mode) {
         case K93ServerModeOff:
-            return @"Server is stopped. Zero open sockets and zero background network overhead.";
+            return @"Web Server is stopped. Zero open sockets and zero background network overhead.";
         case K93ServerModeReadOnly:
-            return @"Read-Only: allows Overview, library downloads, study exports, and hot backup ZIPs. Strict Host allowlist active; rejects all mutations (HTTP 403).";
+            return @"Read-Only: allows Browser Reader, Local OPDS catalog, downloads, exports, and backups. Rejects all mutations (HTTP 403).";
         case K93ServerModeSimpleUpload:
-            return @"Simple Upload: exposes only drag-and-drop book upload and file list with Host and X-K93-CSRF protection. Blocks all other routes (HTTP 403).";
+            return @"Simple Upload: exposes only drag-and-drop book upload and file list with Host and CSRF guard. Blocks all other routes.";
         case K93ServerModeFullControl:
             if (pinEnabled) {
-                return @"Full Control with 4-digit PIN: Host allowlist, X-K93-CSRF guard, 5/60s PIN rate limit, and 128-bit HttpOnly SameSite=Strict session cookie.";
+                return @"Full Control with 4-digit PIN: Host allowlist, CSRF guard, 5/60s PIN rate limit, and 128-bit HttpOnly cookie.";
             }
-            return @"Full Control: Host allowlist and X-K93-CSRF guard active over local Wi-Fi. Enable 4-digit PIN below on shared networks.";
+            return @"Full Control: Browser Reader, live notes/ink sync, certificates, and transfers active over Wi-Fi. Enable PIN on shared networks.";
     }
     return @"";
 }
@@ -97,7 +97,7 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
 @property (nonatomic, strong, readwrite, nullable) K93WiFiServer *wifiServer;
 @property (nonatomic, copy) NSString *rootDirectory;
 @property (nonatomic, strong) NSArray<NSString *> *recentFilenames;
-@property (nonatomic, assign) BOOL copiedFeedbackActive;
+@property (nonatomic, assign) NSInteger copiedButtonTag;
 @property (nonatomic, assign) BOOL isScreenVisible;
 @property (nonatomic, assign) BOOL didNotifyDismiss;
 
@@ -109,6 +109,27 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
 @property (nonatomic, strong) UILabel *modeHeaderLabel;
 @property (nonatomic, strong) UISegmentedControl *modeSegment;
 @property (nonatomic, strong) UILabel *modeSecurityLabel;
+
+@property (nonatomic, strong) UIView *urlCard;
+@property (nonatomic, strong) UILabel *urlHeaderLabel;
+@property (nonatomic, strong) UIView *dashRowBox;
+@property (nonatomic, strong) UILabel *dashCaptionLabel;
+@property (nonatomic, strong) UILabel *dashValueLabel;
+@property (nonatomic, strong) UIButton *dashCopyButton;
+@property (nonatomic, strong) UIView *opdsRowBox;
+@property (nonatomic, strong) UILabel *opdsCaptionLabel;
+@property (nonatomic, strong) UILabel *opdsValueLabel;
+@property (nonatomic, strong) UIButton *opdsCopyButton;
+@property (nonatomic, strong) UIView *kosyncRowBox;
+@property (nonatomic, strong) UILabel *kosyncCaptionLabel;
+@property (nonatomic, strong) UILabel *kosyncValueLabel;
+@property (nonatomic, strong) UIButton *kosyncCopyButton;
+@property (nonatomic, strong) UILabel *urlHintLabel;
+
+@property (nonatomic, strong) UIView *koreaderCard;
+@property (nonatomic, strong) UILabel *koreaderTitleLabel;
+@property (nonatomic, strong) UILabel *koreaderSubtitleLabel;
+@property (nonatomic, strong, readwrite, nullable) UISwitch *localKOReaderSyncSwitch;
 
 @property (nonatomic, strong) UIView *pinCard;
 @property (nonatomic, strong) UILabel *pinTitleLabel;
@@ -122,12 +143,6 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
 @property (nonatomic, strong) UILabel *awakeTitleLabel;
 @property (nonatomic, strong) UILabel *awakeSubtitleLabel;
 @property (nonatomic, strong) UISwitch *keepAwakeSwitch;
-
-@property (nonatomic, strong) UIView *urlCard;
-@property (nonatomic, strong) UILabel *urlCaptionLabel;
-@property (nonatomic, strong) UILabel *urlValueLabel;
-@property (nonatomic, strong) UILabel *urlHintLabel;
-@property (nonatomic, strong) UIButton *urlCopyButton;
 
 @property (nonatomic, strong) UIView *countStatCard;
 @property (nonatomic, strong) UILabel *countStatValue;
@@ -164,7 +179,7 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
     vc.delegate = delegate;
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
     nav.modalPresentationStyle = UIModalPresentationFormSheet;
-    nav.preferredContentSize = CGSizeMake(540.0, 620.0);
+    nav.preferredContentSize = CGSizeMake(560.0, 660.0);
     return nav;
 }
 
@@ -177,8 +192,9 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
         _preferredPort = (server && server.boundPort > 0) ? server.boundPort : 8080;
         _themeMode = themeMode;
         _recentFilenames = server ? [server recentUploadedFilenames] : @[];
-        self.title = @"Control Center";
-        self.preferredContentSize = CGSizeMake(540.0, 620.0);
+        _copiedButtonTag = -1;
+        self.title = @"Web Server";
+        self.preferredContentSize = CGSizeMake(560.0, 660.0);
     }
     return self;
 }
@@ -191,8 +207,9 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
         _preferredPort = 8080;
         _themeMode = themeMode;
         _recentFilenames = @[];
-        self.title = @"Control Center";
-        self.preferredContentSize = CGSizeMake(540.0, 620.0);
+        _copiedButtonTag = -1;
+        self.title = @"Web Server";
+        self.preferredContentSize = CGSizeMake(560.0, 660.0);
     }
     return self;
 }
@@ -210,6 +227,18 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
 
 - (BOOL)isServerRunning {
     return (self.wifiServer != nil && self.wifiServer.isRunning);
+}
+
+- (NSString *)dashboardURLDisplayString {
+    return self.dashValueLabel.text ?: @"";
+}
+
+- (NSString *)localOPDSURLDisplayString {
+    return self.opdsValueLabel.text ?: @"";
+}
+
+- (NSString *)localKoSyncURLDisplayString {
+    return self.kosyncValueLabel.text ?: @"";
 }
 
 - (void)setBottomContentInset:(CGFloat)bottomContentInset {
@@ -288,6 +317,40 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
     }
 }
 
+- (UIView *)createEndpointRowWithCaption:(NSString *)caption
+                                     tag:(NSInteger)tag
+                              outCaption:(UILabel * __strong *)outCaption
+                                outValue:(UILabel * __strong *)outValue
+                               outButton:(UIButton * __strong *)outButton {
+    UIView *box = [[UIView alloc] initWithFrame:CGRectZero];
+    box.layer.cornerRadius = 8.0;
+    box.layer.borderWidth = 0.75;
+
+    UILabel *cap = [[UILabel alloc] initWithFrame:CGRectZero];
+    cap.text = caption;
+    cap.font = [UIFont boldSystemFontOfSize:10.5];
+    [box addSubview:cap];
+
+    UILabel *val = [[UILabel alloc] initWithFrame:CGRectZero];
+    val.font = [UIFont fontWithName:@"Menlo-Bold" size:14.5] ?: [UIFont boldSystemFontOfSize:14.5];
+    val.adjustsFontSizeToFitWidth = YES;
+    val.minimumScaleFactor = 0.72;
+    [box addSubview:val];
+
+    UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
+    btn.tag = tag;
+    [btn setTitle:@"Copy" forState:UIControlStateNormal];
+    btn.titleLabel.font = [UIFont boldSystemFontOfSize:12.5];
+    btn.layer.cornerRadius = 7.0;
+    [btn addTarget:self action:@selector(copyEndpointTapped:) forControlEvents:UIControlEventTouchUpInside];
+    [box addSubview:btn];
+
+    if (outCaption) *outCaption = cap;
+    if (outValue) *outValue = val;
+    if (outButton) *outButton = btn;
+    return box;
+}
+
 - (void)buildSubviews {
     self.scrollView = [[UIScrollView alloc] initWithFrame:CGRectZero];
     self.scrollView.alwaysBounceVertical = YES;
@@ -312,7 +375,7 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
     [self.scrollView addSubview:self.modeCard];
 
     self.modeHeaderLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-    self.modeHeaderLabel.text = @"SERVER ACCESS MODE";
+    self.modeHeaderLabel.text = @"K93 WEB SERVER MODE";
     self.modeHeaderLabel.font = [UIFont boldSystemFontOfSize:11.0];
     [self.modeCard addSubview:self.modeHeaderLabel];
 
@@ -324,6 +387,76 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
     self.modeSecurityLabel.font = [UIFont systemFontOfSize:12.0];
     self.modeSecurityLabel.numberOfLines = 0;
     [self.modeCard addSubview:self.modeSecurityLabel];
+
+    /* Local Network Endpoints Card (Dashboard + Local OPDS + Local kosync) */
+    self.urlCard = [[UIView alloc] initWithFrame:CGRectZero];
+    self.urlCard.layer.cornerRadius = 10.0;
+    self.urlCard.layer.borderWidth = 0.75;
+    [self.scrollView addSubview:self.urlCard];
+
+    self.urlHeaderLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.urlHeaderLabel.text = @"LOCAL NETWORK URLS";
+    self.urlHeaderLabel.font = [UIFont boldSystemFontOfSize:11.0];
+    [self.urlCard addSubview:self.urlHeaderLabel];
+
+    UILabel *dc = nil, *dv = nil, *oc = nil, *ov = nil, *kc = nil, *kv = nil;
+    UIButton *db = nil, *ob = nil, *kb = nil;
+
+    self.dashRowBox = [self createEndpointRowWithCaption:@"WEB DASHBOARD & BROWSER READER"
+                                                     tag:0
+                                              outCaption:&dc
+                                                outValue:&dv
+                                               outButton:&db];
+    self.dashCaptionLabel = dc;
+    self.dashValueLabel = dv;
+    self.dashCopyButton = db;
+    [self.urlCard addSubview:self.dashRowBox];
+
+    self.opdsRowBox = [self createEndpointRowWithCaption:@"LOCAL KOREADER OPDS CATALOG"
+                                                     tag:1
+                                              outCaption:&oc
+                                                outValue:&ov
+                                               outButton:&ob];
+    self.opdsCaptionLabel = oc;
+    self.opdsValueLabel = ov;
+    self.opdsCopyButton = ob;
+    [self.urlCard addSubview:self.opdsRowBox];
+
+    self.kosyncRowBox = [self createEndpointRowWithCaption:@"LOCAL KOREADER KOSYNC SERVER"
+                                                       tag:2
+                                                outCaption:&kc
+                                                  outValue:&kv
+                                                 outButton:&kb];
+    self.kosyncCaptionLabel = kc;
+    self.kosyncValueLabel = kv;
+    self.kosyncCopyButton = kb;
+    [self.urlCard addSubview:self.kosyncRowBox];
+
+    self.urlHintLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.urlHintLabel.font = [UIFont systemFontOfSize:11.5];
+    self.urlHintLabel.numberOfLines = 2;
+    [self.urlCard addSubview:self.urlHintLabel];
+
+    /* Local KOReader Sync Toggle Card */
+    self.koreaderCard = [[UIView alloc] initWithFrame:CGRectZero];
+    self.koreaderCard.layer.cornerRadius = 10.0;
+    self.koreaderCard.layer.borderWidth = 0.75;
+    [self.scrollView addSubview:self.koreaderCard];
+
+    self.koreaderTitleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.koreaderTitleLabel.text = @"Local KOReader Sync (OPDS & kosync)";
+    self.koreaderTitleLabel.font = [UIFont boldSystemFontOfSize:13.5];
+    [self.koreaderCard addSubview:self.koreaderTitleLabel];
+
+    self.koreaderSubtitleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.koreaderSubtitleLabel.text = @"Lets Kindle KOReader browse this iPad library via /opds and sync reading progress on LAN.";
+    self.koreaderSubtitleLabel.font = [UIFont systemFontOfSize:11.5];
+    self.koreaderSubtitleLabel.numberOfLines = 2;
+    [self.koreaderCard addSubview:self.koreaderSubtitleLabel];
+
+    self.localKOReaderSyncSwitch = [[UISwitch alloc] initWithFrame:CGRectZero];
+    [self.localKOReaderSyncSwitch addTarget:self action:@selector(localKOReaderSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+    [self.koreaderCard addSubview:self.localKOReaderSyncSwitch];
 
     /* 4-Digit PIN Card */
     self.pinCard = [[UIView alloc] initWithFrame:CGRectZero];
@@ -373,7 +506,7 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
     /* Keep Screen Awake Card */
     self.awakeCard = [[UIView alloc] initWithFrame:CGRectZero];
     self.awakeCard.layer.cornerRadius = 10.0;
-    self.awakeCard.layer.borderWidth = 1.0;
+    self.awakeCard.layer.borderWidth = 0.75;
     [self.scrollView addSubview:self.awakeCard];
 
     self.awakeTitleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
@@ -383,7 +516,7 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
     [self.awakeCard addSubview:self.awakeTitleLabel];
 
     self.awakeSubtitleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-    self.awakeSubtitleLabel.text = @"Prevents auto-lock during large Wi-Fi transfers. Resets on dismiss or server stop.";
+    self.awakeSubtitleLabel.text = @"Prevents auto-lock during Wi-Fi transfers or desktop Browser Reader sessions.";
     self.awakeSubtitleLabel.font = [UIFont systemFontOfSize:11.5];
     self.awakeSubtitleLabel.numberOfLines = 2;
     [self.awakeCard addSubview:self.awakeSubtitleLabel];
@@ -391,38 +524,6 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
     self.keepAwakeSwitch = [[UISwitch alloc] initWithFrame:CGRectZero];
     [self.keepAwakeSwitch addTarget:self action:@selector(keepAwakeSwitchChanged:) forControlEvents:UIControlEventValueChanged];
     [self.awakeCard addSubview:self.keepAwakeSwitch];
-
-    /* URL Card */
-    self.urlCard = [[UIView alloc] initWithFrame:CGRectZero];
-    self.urlCard.layer.cornerRadius = 10.0;
-    self.urlCard.layer.borderWidth = 0.75;
-    [self.scrollView addSubview:self.urlCard];
-
-    self.urlCaptionLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-    self.urlCaptionLabel.text = @"OPEN IN ANY BROWSER ON YOUR WI-FI NETWORK";
-    self.urlCaptionLabel.font = [UIFont boldSystemFontOfSize:11.0];
-    self.urlCaptionLabel.textAlignment = NSTextAlignmentCenter;
-    [self.urlCard addSubview:self.urlCaptionLabel];
-
-    self.urlValueLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-    self.urlValueLabel.font = [UIFont fontWithName:@"Menlo-Bold" size:20.0] ?: [UIFont boldSystemFontOfSize:20.0];
-    self.urlValueLabel.textAlignment = NSTextAlignmentCenter;
-    self.urlValueLabel.adjustsFontSizeToFitWidth = YES;
-    self.urlValueLabel.minimumScaleFactor = 0.65;
-    [self.urlCard addSubview:self.urlValueLabel];
-
-    self.urlHintLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-    self.urlHintLabel.font = [UIFont systemFontOfSize:12.0];
-    self.urlHintLabel.textAlignment = NSTextAlignmentCenter;
-    self.urlHintLabel.numberOfLines = 2;
-    [self.urlCard addSubview:self.urlHintLabel];
-
-    self.urlCopyButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    [self.urlCopyButton setTitle:@"Copy URL" forState:UIControlStateNormal];
-    self.urlCopyButton.titleLabel.font = [UIFont boldSystemFontOfSize:13.5];
-    self.urlCopyButton.layer.cornerRadius = 8.0;
-    [self.urlCopyButton addTarget:self action:@selector(copyURLTapped) forControlEvents:UIControlEventTouchUpInside];
-    [self.urlCard addSubview:self.urlCopyButton];
 
     /* Stat cards */
     self.countStatCard = [[UIView alloc] initWithFrame:CGRectZero];
@@ -488,6 +589,23 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
     [self.uploadsCard addSubview:self.uploadsEmptyLabel];
 }
 
+- (void)layoutEndpointRow:(UIView *)box
+                  caption:(UILabel *)cap
+                    value:(UILabel *)val
+                   button:(UIButton *)btn
+                     inX:(CGFloat)x
+                       y:(CGFloat)y
+                   width:(CGFloat)width {
+    CGFloat rowH = 52.0;
+    box.frame = CGRectMake(x, y, width, rowH);
+    CGFloat btnW = 72.0;
+    CGFloat btnH = 34.0;
+    btn.frame = CGRectMake(width - 10.0 - btnW, floor((rowH - btnH) * 0.5), btnW, btnH);
+    CGFloat textW = MAX(80.0, width - 28.0 - btnW);
+    cap.frame = CGRectMake(10.0, 7.0, textW, 14.0);
+    val.frame = CGRectMake(10.0, 23.0, textW, 22.0);
+}
+
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
 
@@ -510,19 +628,45 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
 
     /* Status badge */
     CGSize badgeSz = [self.statusLabel sizeThatFits:CGSizeMake(contentW - 24.0, 28.0)];
-    CGFloat badgeW = MIN(contentW, MAX(180.0, badgeSz.width + 28.0));
+    CGFloat badgeW = MIN(contentW, MAX(200.0, badgeSz.width + 28.0));
     self.statusBadge.frame = CGRectMake(floor((w - badgeW) * 0.5), y, badgeW, 30.0);
     self.statusLabel.frame = CGRectInset(self.statusBadge.bounds, 10.0, 0.0);
     y = CGRectGetMaxY(self.statusBadge.frame) + 12.0;
 
     /* Mode card */
     CGSize noteSz = [self.modeSecurityLabel sizeThatFits:CGSizeMake(contentW - 28.0, 120.0)];
-    CGFloat modeCardH = 74.0 + noteSz.height + 12.0;
+    CGFloat modeCardH = 74.0 + ceil(noteSz.height) + 12.0;
     self.modeCard.frame = CGRectMake(pad, y, contentW, modeCardH);
     self.modeHeaderLabel.frame = CGRectMake(14.0, 10.0, contentW - 28.0, 15.0);
     self.modeSegment.frame = CGRectMake(14.0, 31.0, contentW - 28.0, 32.0);
-    self.modeSecurityLabel.frame = CGRectMake(14.0, 71.0, contentW - 28.0, noteSz.height + 2.0);
+    self.modeSecurityLabel.frame = CGRectMake(14.0, 71.0, contentW - 28.0, ceil(noteSz.height) + 2.0);
     y = CGRectGetMaxY(self.modeCard.frame) + 12.0;
+
+    /* Local Network URLs card (Dashboard + Local OPDS + Local kosync) */
+    CGFloat rowW = contentW - 28.0;
+    CGSize hintSz = [self.urlHintLabel sizeThatFits:CGSizeMake(rowW, 60.0)];
+    CGFloat urlY = 30.0;
+    self.urlHeaderLabel.frame = CGRectMake(14.0, 10.0, rowW, 15.0);
+    [self layoutEndpointRow:self.dashRowBox caption:self.dashCaptionLabel value:self.dashValueLabel button:self.dashCopyButton inX:14.0 y:urlY width:rowW];
+    urlY += 52.0 + 8.0;
+    [self layoutEndpointRow:self.opdsRowBox caption:self.opdsCaptionLabel value:self.opdsValueLabel button:self.opdsCopyButton inX:14.0 y:urlY width:rowW];
+    urlY += 52.0 + 8.0;
+    [self layoutEndpointRow:self.kosyncRowBox caption:self.kosyncCaptionLabel value:self.kosyncValueLabel button:self.kosyncCopyButton inX:14.0 y:urlY width:rowW];
+    urlY += 52.0 + 8.0;
+    self.urlHintLabel.frame = CGRectMake(14.0, urlY, rowW, ceil(hintSz.height) + 2.0);
+    CGFloat urlCardH = CGRectGetMaxY(self.urlHintLabel.frame) + 10.0;
+    self.urlCard.frame = CGRectMake(pad, y, contentW, urlCardH);
+    y = CGRectGetMaxY(self.urlCard.frame) + 12.0;
+
+    /* Local KOReader Sync toggle card */
+    CGFloat koCardH = 74.0;
+    self.koreaderCard.frame = CGRectMake(pad, y, contentW, koCardH);
+    CGSize koSwSz = self.localKOReaderSyncSwitch.bounds.size;
+    self.localKOReaderSyncSwitch.frame = CGRectMake(contentW - 14.0 - koSwSz.width, floor((koCardH - koSwSz.height) * 0.5), koSwSz.width, koSwSz.height);
+    CGFloat koTextW = contentW - 36.0 - koSwSz.width;
+    self.koreaderTitleLabel.frame = CGRectMake(14.0, 10.0, koTextW, 22.0);
+    self.koreaderSubtitleLabel.frame = CGRectMake(14.0, 34.0, koTextW, 30.0);
+    y = CGRectGetMaxY(self.koreaderCard.frame) + 12.0;
 
     /* PIN card */
     CGFloat pinCardH = 132.0;
@@ -545,16 +689,6 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
     self.awakeTitleLabel.frame = CGRectMake(14.0, 10.0, awakeTextW, 22.0);
     self.awakeSubtitleLabel.frame = CGRectMake(14.0, 34.0, awakeTextW, 30.0);
     y = CGRectGetMaxY(self.awakeCard.frame) + 12.0;
-
-    /* URL card */
-    CGFloat urlCardH = 148.0;
-    self.urlCard.frame = CGRectMake(pad, y, contentW, urlCardH);
-    self.urlCaptionLabel.frame = CGRectMake(14.0, 10.0, contentW - 28.0, 15.0);
-    self.urlValueLabel.frame = CGRectMake(14.0, 29.0, contentW - 28.0, 28.0);
-    self.urlHintLabel.frame = CGRectMake(14.0, 60.0, contentW - 28.0, 30.0);
-    CGFloat copyW = MIN(180.0, contentW - 40.0);
-    self.urlCopyButton.frame = CGRectMake(floor((contentW - copyW) * 0.5), 94.0, copyW, 44.0);
-    y = CGRectGetMaxY(self.urlCard.frame) + 12.0;
 
     /* Stats row */
     CGFloat gap = 12.0;
@@ -590,6 +724,18 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
     }
 }
 
+- (void)applyCopyButtonStyle:(UIButton *)btn theme:(K93Theme *)theme {
+    if (self.copiedButtonTag == btn.tag) {
+        btn.backgroundColor = [UIColor colorWithRed:0.13 green:0.55 blue:0.36 alpha:1.0];
+        [btn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+        [btn setTitle:@"Copied" forState:UIControlStateNormal];
+    } else {
+        btn.backgroundColor = theme.accentColor;
+        [btn setTitleColor:theme.onAccentButtonColor forState:UIControlStateNormal];
+        [btn setTitle:@"Copy" forState:UIControlStateNormal];
+    }
+}
+
 - (void)applyTheme {
     K93Theme *theme = [K93Theme themeForMode:self.themeMode];
     self.view.backgroundColor = theme.libraryBackgroundColor;
@@ -603,16 +749,54 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
         bar.titleTextAttributes = @{NSForegroundColorAttributeName: theme.textColor};
     }
 
-    NSArray<UIView *> *cards = @[self.statusBadge, self.modeCard, self.pinCard, self.awakeCard, self.urlCard,
-                                 self.countStatCard, self.bytesStatCard, self.uploadsCard];
+    NSArray<UIView *> *cards = @[self.statusBadge, self.modeCard, self.urlCard, self.koreaderCard,
+                                 self.pinCard, self.awakeCard, self.countStatCard,
+                                 self.bytesStatCard, self.uploadsCard];
     for (UIView *c in cards) {
         c.backgroundColor = theme.libraryCardColor;
         c.layer.borderColor = theme.borderColor.CGColor;
     }
 
+    NSArray<UIView *> *rowBoxes = @[self.dashRowBox, self.opdsRowBox, self.kosyncRowBox];
+    for (UIView *rb in rowBoxes) {
+        rb.backgroundColor = theme.libraryBackgroundColor;
+        rb.layer.borderColor = theme.borderColor.CGColor;
+    }
+
     self.modeHeaderLabel.textColor = theme.secondaryTextColor;
     self.modeSegment.tintColor = theme.accentColor;
+    UIFont *segNormalFont = [UIFont systemFontOfSize:13.0];
+    UIFont *segSelectedFont = [UIFont boldSystemFontOfSize:13.0];
+    [self.modeSegment setTitleTextAttributes:@{
+        NSForegroundColorAttributeName: theme.accentColor,
+        NSFontAttributeName: segNormalFont
+    } forState:UIControlStateNormal];
+    [self.modeSegment setTitleTextAttributes:@{
+        NSForegroundColorAttributeName: theme.onAccentButtonColor,
+        NSFontAttributeName: segSelectedFont
+    } forState:UIControlStateSelected];
+    [self.modeSegment setTitleTextAttributes:@{
+        NSForegroundColorAttributeName: theme.onAccentButtonColor,
+        NSFontAttributeName: segSelectedFont
+    } forState:UIControlStateHighlighted];
     self.modeSecurityLabel.textColor = theme.secondaryTextColor;
+
+    self.urlHeaderLabel.textColor = theme.secondaryTextColor;
+    self.dashCaptionLabel.textColor = theme.secondaryTextColor;
+    self.dashValueLabel.textColor = theme.accentColor;
+    self.opdsCaptionLabel.textColor = theme.secondaryTextColor;
+    self.opdsValueLabel.textColor = theme.accentColor;
+    self.kosyncCaptionLabel.textColor = theme.secondaryTextColor;
+    self.kosyncValueLabel.textColor = theme.accentColor;
+    self.urlHintLabel.textColor = theme.secondaryTextColor;
+
+    [self applyCopyButtonStyle:self.dashCopyButton theme:theme];
+    [self applyCopyButtonStyle:self.opdsCopyButton theme:theme];
+    [self applyCopyButtonStyle:self.kosyncCopyButton theme:theme];
+
+    self.koreaderTitleLabel.textColor = theme.textColor;
+    self.koreaderSubtitleLabel.textColor = theme.secondaryTextColor;
+    self.localKOReaderSyncSwitch.onTintColor = theme.accentColor;
 
     self.pinTitleLabel.textColor = theme.textColor;
     self.pinSwitch.onTintColor = theme.accentColor;
@@ -629,15 +813,6 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
     self.awakeTitleLabel.textColor = theme.textColor;
     self.awakeSubtitleLabel.textColor = theme.secondaryTextColor;
     self.keepAwakeSwitch.onTintColor = theme.accentColor;
-
-    self.urlCaptionLabel.textColor = theme.secondaryTextColor;
-    self.urlValueLabel.textColor = theme.accentColor;
-    self.urlHintLabel.textColor = theme.secondaryTextColor;
-
-    if (!self.copiedFeedbackActive) {
-        self.urlCopyButton.backgroundColor = theme.accentColor;
-        [self.urlCopyButton setTitleColor:theme.onAccentButtonColor forState:UIControlStateNormal];
-    }
 
     self.countStatValue.textColor = theme.textColor;
     self.countStatTitle.textColor = theme.secondaryTextColor;
@@ -742,6 +917,7 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
     if (self.wifiServer) return;
     NSString *dir = self.rootDirectory.length > 0 ? self.rootDirectory : [K93LibraryManager sharedManager].rootDirectory;
     self.wifiServer = [[K93WiFiServer alloc] initWithRootDirectory:dir];
+    self.wifiServer.localKOReaderSyncEnabled = [K93WiFiServer savedLocalKOReaderSyncEnabled];
     self.wifiServer.onBooksChanged = ^(NSString * _Nullable affectedPath) {
         if (affectedPath.length > 0) {
             [[K93LibraryManager sharedManager] refreshBookAtPath:affectedPath];
@@ -755,10 +931,12 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
     BOOL moduleEnabled = [[K93ModuleRegistry sharedRegistry] isModuleEnabled:K93ModuleIdControlCenter];
     BOOL pinOn = [K93WiFiServer savedPinEnabled];
     NSString *pinCode = [K93WiFiServer savedPinCode];
+    BOOL koSyncOn = [K93WiFiServer savedLocalKOReaderSyncEnabled];
 
     if (self.wifiServer && self.wifiServer.isRunning) {
         pinOn = self.wifiServer.pinEnabled;
         pinCode = self.wifiServer.pinCode;
+        koSyncOn = self.wifiServer.localKOReaderSyncEnabled;
     } else if (moduleEnabled) {
         K93ServerMode savedMode = [K93WiFiServer savedServerMode];
         if (savedMode != K93ServerModeOff) {
@@ -768,6 +946,7 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
 
     self.pinSwitch.on = pinOn;
     self.pinTextField.text = pinCode;
+    self.localKOReaderSyncSwitch.on = koSyncOn;
     self.keepAwakeSwitch.on = [K93WiFiTransferViewController savedKeepScreenAwake];
     [self refreshUIState];
 }
@@ -777,8 +956,8 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
     if (mode != K93ServerModeOff &&
         ![[K93ModuleRegistry sharedRegistry] isModuleEnabled:K93ModuleIdControlCenter]) {
         [K93ThemedAlertController presentNoticeFrom:self
-                                              title:@"Control Center Disabled"
-                                            message:@"Enable the Control Center module in Modules & Extensions to start the server."
+                                              title:@"Web Server Disabled"
+                                            message:@"Enable the Web Server module in Modules & Extensions to start the server."
                                             okTitle:@"OK"
                                               theme:theme
                                          completion:nil];
@@ -796,11 +975,13 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
     }
     self.wifiServer.pinEnabled = pinOn;
     self.wifiServer.pinCode = pin;
+    self.wifiServer.localKOReaderSyncEnabled = self.localKOReaderSyncSwitch.isOn;
 
     if (persist) {
         [K93WiFiServer setSavedServerMode:mode];
         [K93WiFiServer setSavedPinEnabled:pinOn];
         [K93WiFiServer setSavedPinCode:pin];
+        [K93WiFiServer setSavedLocalKOReaderSyncEnabled:self.localKOReaderSyncSwitch.isOn];
     }
 
     NSError *err = nil;
@@ -809,7 +990,7 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
         NSError *ephemErr = nil;
         if (mode == K93ServerModeOff || ![self.wifiServer startWithMode:mode port:0 loopbackOnly:NO error:&ephemErr]) {
             [K93ThemedAlertController presentNoticeFrom:self
-                                                  title:@"Control Center Error"
+                                                  title:@"Web Server Error"
                                                 message:err.localizedDescription ?: @"Unable to start local HTTP server."
                                                 okTitle:@"OK"
                                                   theme:theme
@@ -827,9 +1008,14 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
     BOOL moduleEnabled = [[K93ModuleRegistry sharedRegistry] isModuleEnabled:K93ModuleIdControlCenter];
     BOOL running = (moduleEnabled && self.wifiServer && self.wifiServer.isRunning);
     K93ServerMode activeMode = running ? self.wifiServer.serverMode : K93ServerModeOff;
+    BOOL koEnabled = self.wifiServer ? self.wifiServer.localKOReaderSyncEnabled : [K93WiFiServer savedLocalKOReaderSyncEnabled];
+    if (self.localKOReaderSyncSwitch.isOn != koEnabled) {
+        self.localKOReaderSyncSwitch.on = koEnabled;
+    }
 
     self.modeSegment.enabled = moduleEnabled;
     self.modeSegment.selectedSegmentIndex = (NSInteger)activeMode;
+    self.localKOReaderSyncSwitch.enabled = moduleEnabled;
 
     BOOL pinOn = self.pinSwitch.isOn;
     self.pinSwitch.enabled = moduleEnabled;
@@ -843,7 +1029,7 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
         self.statusLabel.text = @"MODULE DISABLED";
         self.statusLabel.textColor = [UIColor colorWithRed:0.70 green:0.20 blue:0.16 alpha:1.0];
         self.statusBadge.layer.borderColor = self.statusLabel.textColor.CGColor;
-        self.modeSecurityLabel.text = @"Control Center module is turned OFF in Modules & Extensions.";
+        self.modeSecurityLabel.text = @"Web Server module is turned OFF in Modules & Extensions.";
     } else if (running) {
         UIColor *activeColor = (activeMode == K93ServerModeReadOnly)
             ? [UIColor colorWithRed:0.60 green:0.40 blue:0.08 alpha:1.0]
@@ -862,19 +1048,44 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
     }
 
     if (running) {
-        NSString *urlStr = [self.wifiServer serverURLString];
-        self.urlValueLabel.text = urlStr;
+        NSString *dashURL = [self.wifiServer serverURLString];
+        NSString *opdsURL = [self.wifiServer opdsURLString];
+        NSString *koURL = [self.wifiServer kosyncURLString];
+        BOOL isSimple = (activeMode == K93ServerModeSimpleUpload);
+        BOOL koActive = (koEnabled && !isSimple);
+        NSString *koInactiveText = isSimple
+            ? @"Disabled in Simple Upload mode"
+            : @"Paused (Enable Local KOReader Sync)";
+
+        self.dashValueLabel.text = dashURL;
+        self.dashCopyButton.enabled = YES;
+        self.dashCopyButton.alpha = 1.0;
+
+        self.opdsValueLabel.text = koActive ? opdsURL : koInactiveText;
+        self.opdsCopyButton.enabled = koActive;
+        self.opdsCopyButton.alpha = koActive ? 1.0 : 0.45;
+
+        self.kosyncValueLabel.text = koActive ? koURL : koInactiveText;
+        self.kosyncCopyButton.enabled = koActive;
+        self.kosyncCopyButton.alpha = koActive ? 1.0 : 0.45;
+
         BOOL hasWiFi = ([K93WiFiServer deviceWiFiIPAddress] != nil);
         self.urlHintLabel.text = hasWiFi
-            ? @"Open this address in a browser on the same Wi-Fi network."
-            : @"No Wi-Fi IP detected. Connect your iPad to Wi-Fi and reopen.";
-        self.urlCopyButton.enabled = YES;
-        self.urlCopyButton.alpha = 1.0;
+            ? @"Open Web Dashboard on any LAN browser to read books, or add OPDS and kosync URLs in Kindle KOReader."
+            : @"No Wi-Fi IP detected. Connect your iPad to Wi-Fi and reopen this tab.";
     } else {
-        self.urlValueLabel.text = @"Not Running";
-        self.urlHintLabel.text = @"Select Read-Only, Simple, or Full mode above to start on port 8080.";
-        self.urlCopyButton.enabled = NO;
-        self.urlCopyButton.alpha = 0.45;
+        NSString *ipHint = [K93WiFiServer deviceWiFiIPAddress] ?: @"<ipad-ip>";
+        uint16_t port = (self.preferredPort > 0) ? self.preferredPort : 8080;
+        self.dashValueLabel.text = [NSString stringWithFormat:@"http://%@:%u (Stopped)", ipHint, (unsigned)port];
+        self.opdsValueLabel.text = [NSString stringWithFormat:@"http://%@:%u/opds (Stopped)", ipHint, (unsigned)port];
+        self.kosyncValueLabel.text = [NSString stringWithFormat:@"http://%@:%u (Stopped)", ipHint, (unsigned)port];
+        self.urlHintLabel.text = @"Select Read-Only, Simple, or Full mode above to start the K93 Web Server.";
+        self.dashCopyButton.enabled = NO;
+        self.dashCopyButton.alpha = 0.45;
+        self.opdsCopyButton.enabled = NO;
+        self.opdsCopyButton.alpha = 0.45;
+        self.kosyncCopyButton.enabled = NO;
+        self.kosyncCopyButton.alpha = 0.45;
     }
 
     NSUInteger count = self.wifiServer ? self.wifiServer.uploadedFileCount : 0;
@@ -890,6 +1101,15 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
 }
 
 #pragma mark - Actions
+
+- (void)localKOReaderSwitchChanged:(UISwitch *)sender {
+    BOOL en = sender.isOn;
+    [K93WiFiServer setSavedLocalKOReaderSyncEnabled:en];
+    if (self.wifiServer) {
+        self.wifiServer.localKOReaderSyncEnabled = en;
+    }
+    [self refreshUIState];
+}
 
 - (void)keepAwakeSwitchChanged:(UISwitch *)sender {
     [K93WiFiTransferViewController setSavedKeepScreenAwake:sender.isOn];
@@ -948,23 +1168,31 @@ static NSString *k93_securityNoteForMode(K93ServerMode mode, BOOL pinEnabled) {
     return YES;
 }
 
-- (void)copyURLTapped {
+- (void)copyEndpointTapped:(UIButton *)sender {
     if (!self.wifiServer || !self.wifiServer.isRunning) return;
-    NSString *urlStr = [self.wifiServer serverURLString];
+    NSString *urlStr = nil;
+    if (sender.tag == 0) {
+        urlStr = [self.wifiServer serverURLString];
+    } else if (sender.tag == 1) {
+        urlStr = [self.wifiServer opdsURLString];
+    } else if (sender.tag == 2) {
+        urlStr = [self.wifiServer kosyncURLString];
+    }
     if (urlStr.length == 0) return;
 
     [UIPasteboard generalPasteboard].string = urlStr;
-    self.copiedFeedbackActive = YES;
-    [self.urlCopyButton setTitle:@"Copied to Clipboard" forState:UIControlStateNormal];
-    self.urlCopyButton.backgroundColor = [UIColor colorWithRed:0.13 green:0.55 blue:0.36 alpha:1.0];
+    self.copiedButtonTag = sender.tag;
+    [self applyTheme];
 
+    NSInteger tagSnapshot = sender.tag;
     __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) return;
-        strongSelf.copiedFeedbackActive = NO;
-        [strongSelf.urlCopyButton setTitle:@"Copy URL" forState:UIControlStateNormal];
-        [strongSelf applyTheme];
+        if (strongSelf.copiedButtonTag == tagSnapshot) {
+            strongSelf.copiedButtonTag = -1;
+            [strongSelf applyTheme];
+        }
     });
 }
 

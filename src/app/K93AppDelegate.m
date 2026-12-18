@@ -3,10 +3,35 @@
 #import "K93LibraryManager.h"
 #import "K93ModuleRegistry.h"
 #import "K93MemoryCoordinator.h"
+#import "K93ReaderTelemetry.h"
+#import "K93OPDSClient.h"
+#import "K93KoSyncClient.h"
 #import "K93AudioPlayerViewController.h"
 #import "K93WiFiServer.h"
 #import "K93Theme.h"
 #import "K93FontManager.h"
+#import "K93SelfTest.h"
+#import <stdlib.h>
+
+@interface K93SelfTest (V100PreviewRenderer)
++ (int)renderPreviewsToDirectory:(NSString *)outDir
+                        booksDir:(nullable NSString *)booksDir
+                          window:(nullable UIWindow *)window;
+@end
+
+static NSString * _Nullable k93_app_cli_value_for_flag(NSArray<NSString *> *args, NSString *flag) {
+    NSString *prefix = [flag stringByAppendingString:@"="];
+    for (NSUInteger i = 1; i < args.count; i++) {
+        NSString *arg = args[i];
+        if ([arg isEqualToString:flag] && i + 1 < args.count) {
+            return args[i + 1];
+        }
+        if ([arg hasPrefix:prefix]) {
+            return [arg substringFromIndex:prefix.length];
+        }
+    }
+    return nil;
+}
 
 @interface K93AppDelegate ()
 @property (nonatomic, strong) UINavigationController *navController;
@@ -21,10 +46,15 @@
     /* Register bundled static OFL fonts via read-only mmap before UI creation. */
     [K93FontManager registerBundledFonts];
 
-    /* Initialize module registry, library directories, and 3-tier memory coordinator. */
+    /* Initialize module registry, library directories, flight recorder telemetry, and 3-tier memory coordinator. */
     [K93ModuleRegistry sharedRegistry];
     [[K93LibraryManager sharedManager] ensureDirectoriesExist];
+    [K93ReaderTelemetry startFlightRecorder];
     [[K93MemoryCoordinator sharedCoordinator] startObserving];
+
+    /* Transparent, non-destructive migration of OPDS & KOReader sync credentials into K93SecretStore. */
+    [[K93OPDSClient sharedClient] migrateLegacyCredentialsIfNeeded];
+    [[K93KoSyncClient sharedClient] migrateLegacyCredentialsIfNeeded];
 
     /* Lazy custom fonts: register ZERO custom fonts at launch unless active default. */
     NSString *savedDefaultFont = [[NSUserDefaults standardUserDefaults] stringForKey:K93DefaultFontFamilyKey];
@@ -46,6 +76,23 @@
     self.navController.navigationBarHidden = YES;
     self.window.rootViewController = self.navController;
     [self.window makeKeyAndVisible];
+
+    NSArray<NSString *> *args = [[NSProcessInfo processInfo] arguments];
+    NSString *previewDir = k93_app_cli_value_for_flag(args, @"--render-previews");
+    if (previewDir.length > 0) {
+        NSString *booksDir = k93_app_cli_value_for_flag(args, @"--books-dir");
+        if (CGRectGetWidth(self.window.bounds) < 320.0f || CGRectGetHeight(self.window.bounds) < 320.0f) {
+            self.window.frame = CGRectMake(0.0f, 0.0f, 768.0f, 1024.0f);
+        }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            int rc = [K93SelfTest renderPreviewsToDirectory:previewDir
+                                                  booksDir:booksDir
+                                                    window:self.window];
+            exit(rc);
+        });
+    }
+
     return YES;
 }
 
@@ -100,11 +147,13 @@
     if (!mc.isObserving) {
         [mc notifyDidEnterBackground];
     }
+    [K93ReaderTelemetry flush];
 }
 
 - (void)applicationWillTerminate:(UIApplication *)application {
     (void)application;
     [[K93AudioPlayerViewController activePlayer] persistCurrentProgress];
+    [K93ReaderTelemetry endSessionWithReason:@"applicationWillTerminate"];
 }
 
 - (void)applicationDidReceiveMemoryWarning:(UIApplication *)application {

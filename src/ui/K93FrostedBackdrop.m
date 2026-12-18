@@ -106,6 +106,64 @@
     return frosted;
 }
 
++ (CGRect)contentsRectForCardFrame:(CGRect)cardFrame
+                 inContainerBounds:(CGRect)containerBounds {
+    CGFloat cw = containerBounds.size.width;
+    CGFloat ch = containerBounds.size.height;
+    if (cw <= 0.5f || ch <= 0.5f || CGRectIsEmpty(cardFrame)) {
+        return CGRectMake(0.0f, 0.0f, 1.0f, 1.0f);
+    }
+
+    CGFloat nx0 = (cardFrame.origin.x - containerBounds.origin.x) / cw;
+    CGFloat ny0 = (cardFrame.origin.y - containerBounds.origin.y) / ch;
+    CGFloat nx1 = (CGRectGetMaxX(cardFrame) - containerBounds.origin.x) / cw;
+    CGFloat ny1 = (CGRectGetMaxY(cardFrame) - containerBounds.origin.y) / ch;
+
+    nx0 = fmaxf(0.0f, fminf(1.0f, (float)nx0));
+    ny0 = fmaxf(0.0f, fminf(1.0f, (float)ny0));
+    nx1 = fmaxf(0.0f, fminf(1.0f, (float)nx1));
+    ny1 = fmaxf(0.0f, fminf(1.0f, (float)ny1));
+
+    CGFloat nw = nx1 - nx0;
+    CGFloat nh = ny1 - ny0;
+    if (nw <= 0.001f || nh <= 0.001f) {
+        return CGRectMake(0.0f, 0.0f, 1.0f, 1.0f);
+    }
+    return CGRectMake(nx0, ny0, nw, nh);
+}
+
++ (nullable UIImage *)croppedBackdropImage:(nullable UIImage *)backdropImage
+                              forCardFrame:(CGRect)cardFrame
+                         inContainerBounds:(CGRect)containerBounds {
+    if (!backdropImage || !backdropImage.CGImage) return nil;
+    CGImageRef src = backdropImage.CGImage;
+    const size_t imgW = CGImageGetWidth(src);
+    const size_t imgH = CGImageGetHeight(src);
+    if (imgW < 2 || imgH < 2) return nil;
+
+    CGRect norm = [self contentsRectForCardFrame:cardFrame inContainerBounds:containerBounds];
+    CGFloat px = floorf((float)(norm.origin.x * (CGFloat)imgW));
+    CGFloat py = floorf((float)(norm.origin.y * (CGFloat)imgH));
+    CGFloat pw = ceilf((float)(norm.size.width * (CGFloat)imgW));
+    CGFloat ph = ceilf((float)(norm.size.height * (CGFloat)imgH));
+
+    if (px < 0.0f) px = 0.0f;
+    if (py < 0.0f) py = 0.0f;
+    if (px >= (CGFloat)imgW) px = (CGFloat)(imgW - 1);
+    if (py >= (CGFloat)imgH) py = (CGFloat)(imgH - 1);
+    if (pw < 1.0f) pw = 1.0f;
+    if (ph < 1.0f) ph = 1.0f;
+    if (px + pw > (CGFloat)imgW) pw = (CGFloat)imgW - px;
+    if (py + ph > (CGFloat)imgH) ph = (CGFloat)imgH - py;
+    if (pw < 1.0f || ph < 1.0f) return nil;
+
+    CGImageRef croppedCG = CGImageCreateWithImageInRect(src, CGRectMake(px, py, pw, ph));
+    if (!croppedCG) return nil;
+    UIImage *cropped = [UIImage imageWithCGImage:croppedCG scale:1.0f orientation:UIImageOrientationUp];
+    CGImageRelease(croppedCG);
+    return cropped;
+}
+
 + (NSUInteger)estimatedBytesForImage:(nullable UIImage *)image {
     if (!image || !image.CGImage) return 0;
     CGImageRef cg = image.CGImage;

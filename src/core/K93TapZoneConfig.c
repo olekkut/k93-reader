@@ -13,7 +13,7 @@ K93TapAction k93_tap_zone_resolve(K93TapProfile profile,
                                   double width,
                                   double height,
                                   int right_to_left) {
-    if (width <= 0.0 || height <= 0.0) {
+    if (!(width > 0.0) || !(height > 0.0) || x != x || y != y) {
         return K93TapActionNone;
     }
 

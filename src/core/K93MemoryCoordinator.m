@@ -5,21 +5,27 @@
 #import "K93FontManager.h"
 #import "K93ScanEnhancer.h"
 #import "K93GlassAssetFactory.h"
+#import "net/K93NetClient.h"
 
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
+#import <mach/mach.h>
+#import <sys/resource.h>
 #import <sqlite3.h>
 #import <limits.h>
 
-NSString * const K93MemoryCoordinatorDidTriggerTierNotification = @"K93MemoryCoordinatorDidTriggerTierNotification";
-NSString * const K93MemoryCoordinatorTierKey                    = @"tier";
-NSString * const K93MemoryCoordinatorTrimCoversOnlyKey          = @"trimCoversOnly";
-NSString * const K93MemoryCoordinatorCoverBudgetBytesKey        = @"coverBudgetBytes";
-NSString * const K93MemoryCoordinatorEvictPageCacheNotification = @"K93MemoryCoordinatorEvictPageCacheNotification";
-NSString * const K93MemoryCoordinatorResetTiledZoomNotification = @"K93MemoryCoordinatorResetTiledZoomNotification";
+NSString * const K93MemoryCoordinatorDidTriggerTierNotification  = @"K93MemoryCoordinatorDidTriggerTierNotification";
+NSString * const K93MemoryCoordinatorTierKey                     = @"tier";
+NSString * const K93MemoryCoordinatorRSSBytesKey                 = @"rssBytes";
+NSString * const K93MemoryCoordinatorDidExceedBudgetNotification = @"K93MemoryCoordinatorDidExceedBudgetNotification";
+NSString * const K93MemoryCoordinatorTrimCoversOnlyKey           = @"trimCoversOnly";
+NSString * const K93MemoryCoordinatorCoverBudgetBytesKey         = @"coverBudgetBytes";
+NSString * const K93MemoryCoordinatorEvictPageCacheNotification  = @"K93MemoryCoordinatorEvictPageCacheNotification";
+NSString * const K93MemoryCoordinatorResetTiledZoomNotification  = @"K93MemoryCoordinatorResetTiledZoomNotification";
 
 static const double kK93MemoryEscalationWindowSec = 30.0;
 static const NSUInteger kK93ReaderCoverTrimBudgetBytes = 1024u * 1024u; /* 1 MB */
+static const uint64_t kK93DefaultRSSBudgetBytes = 30ULL * 1024ULL * 1024ULL; /* 30 MB */
 
 @interface K93LibraryManager (K93MemoryCoordinatorCoverTrim)
 - (void)trimMemoryCacheToBytes:(NSUInteger)maxBytes;
@@ -41,6 +47,8 @@ static const NSUInteger kK93ReaderCoverTrimBudgetBytes = 1024u * 1024u; /* 1 MB 
     NSUInteger _warningCountInWindow;
     NSUInteger _totalDispatchCount;
     double _lastWarningTime;
+    uint64_t _peakRSSBytes;
+    uint64_t _rssBudgetBytes;
     NSMutableDictionary<NSString *, K93MemoryTierHandlerEntry *> *_handlers;
 }
 @end
@@ -65,6 +73,8 @@ static const NSUInteger kK93ReaderCoverTrimBudgetBytes = 1024u * 1024u; /* 1 MB 
         _warningCountInWindow = 0;
         _totalDispatchCount = 0;
         _lastWarningTime = 0.0;
+        _peakRSSBytes = 0;
+        _rssBudgetBytes = kK93DefaultRSSBudgetBytes;
         _handlers = [NSMutableDictionary dictionary];
 
         /* Zero shared NSURLCache RAM & disk buffers on init to prevent silent RSS creep. */
@@ -106,6 +116,67 @@ static const NSUInteger kK93ReaderCoverTrimBudgetBytes = 1024u * 1024u; /* 1 MB 
     NSUInteger count = _totalDispatchCount;
     [_lock unlock];
     return count;
+}
+
+- (uint64_t)rssBudgetBytes {
+    [_lock lock];
+    uint64_t b = _rssBudgetBytes;
+    [_lock unlock];
+    return b;
+}
+
+- (void)setRssBudgetBytes:(uint64_t)rssBudgetBytes {
+    [_lock lock];
+    _rssBudgetBytes = rssBudgetBytes;
+    [_lock unlock];
+}
+
+- (uint64_t)currentRSSBytes {
+    uint64_t cur = 0;
+    struct mach_task_basic_info info;
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&info, &count) == KERN_SUCCESS) {
+        cur = (uint64_t)info.resident_size;
+    }
+    [_lock lock];
+    if (cur > _peakRSSBytes) {
+        _peakRSSBytes = cur;
+    }
+    [_lock unlock];
+    return cur;
+}
+
+- (uint64_t)peakRSSBytes {
+    uint64_t cur = [self currentRSSBytes];
+    uint64_t peak = cur;
+    struct mach_task_basic_info info;
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&info, &count) == KERN_SUCCESS) {
+        if ((uint64_t)info.resident_size_max > peak) {
+            peak = (uint64_t)info.resident_size_max;
+        }
+    }
+    struct rusage ru;
+    if (getrusage(RUSAGE_SELF, &ru) == 0) {
+        if ((uint64_t)ru.ru_maxrss > peak) {
+            peak = (uint64_t)ru.ru_maxrss;
+        }
+    }
+    [_lock lock];
+    if (_peakRSSBytes > peak) {
+        peak = _peakRSSBytes;
+    } else {
+        _peakRSSBytes = peak;
+    }
+    [_lock unlock];
+    return peak;
+}
+
+- (void)resetPeakRSS {
+    uint64_t cur = [self currentRSSBytes];
+    [_lock lock];
+    _peakRSSBytes = cur;
+    [_lock unlock];
 }
 
 - (void)startObserving {
@@ -273,20 +344,22 @@ static const NSUInteger kK93ReaderCoverTrimBudgetBytes = 1024u * 1024u; /* 1 MB 
 
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
 
-    /* Tier 2: PDF/DjVu page+/-1 cache eviction, ScanEnhancer scratch release, active_book_fts purge, glass cache clear. */
+    /* Tier 2: PDF/DjVu page+/-1 cache eviction, ScanEnhancer scratch release, active_book_fts purge, glass cache clear, Keep-Alive pool drain. */
     if (tier >= K93MemoryTier2) {
         [K93ScanEnhancer releaseScratchBuffers];
         [K93GlassAssetFactory clearCache];
         [[K93Database sharedDatabase] purgeActiveBookFTS];
+        [[K93NetClient sharedClient] drainConnectionPool];
         [nc postNotificationName:K93MemoryCoordinatorEvictPageCacheNotification
                           object:self
                         userInfo:@{K93MemoryCoordinatorTierKey: @(tier)}];
     }
 
-    /* Tier 3: Unregister non-active custom fonts, clear CTFontRef cache, safe tiled zoom reset. */
+    /* Tier 3: Unregister non-active custom fonts, clear CTFontRef cache, clear TLS session cache, safe tiled zoom reset. */
     if (tier >= K93MemoryTier3) {
         [K93FontManager unregisterNonActiveCustomFonts];
         [K93FontManager clearFontCache];
+        [[K93NetClient sharedClient] clearTLSSessionCache];
         [nc postNotificationName:K93MemoryCoordinatorResetTiledZoomNotification
                           object:self
                         userInfo:@{K93MemoryCoordinatorTierKey: @(tier)}];
@@ -298,8 +371,13 @@ static const NSUInteger kK93ReaderCoverTrimBudgetBytes = 1024u * 1024u; /* 1 MB 
         }
     }
 
+    uint64_t curRSS = [self currentRSSBytes];
+    (void)[self peakRSSBytes];
+
+    /* K93TelemetryRecorder observes K93MemoryCoordinatorDidTriggerTierNotification directly. */
     NSDictionary *info = @{
         K93MemoryCoordinatorTierKey: @(tier),
+        K93MemoryCoordinatorRSSBytesKey: @(curRSS),
         K93MemoryCoordinatorTrimCoversOnlyKey: @(useTrimOnly),
         K93MemoryCoordinatorCoverBudgetBytesKey: @(useTrimOnly ? kK93ReaderCoverTrimBudgetBytes : 0u)
     };

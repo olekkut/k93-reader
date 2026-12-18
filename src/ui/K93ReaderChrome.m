@@ -155,6 +155,31 @@ static UIImage *k93_iconHeadphones(void) {
     return [img imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
 }
 
+static UIImage *k93_iconInkPen(void) {
+    UIGraphicsBeginImageContextWithOptions(CGSizeMake(20.0, 20.0), NO, 1.0);
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    CGContextSetStrokeColorWithColor(ctx, [UIColor blackColor].CGColor);
+    CGContextSetLineWidth(ctx, 1.65);
+    CGContextSetLineCap(ctx, kCGLineCapRound);
+    CGContextSetLineJoin(ctx, kCGLineJoinRound);
+
+    CGContextMoveToPoint(ctx, 3.5, 16.5);
+    CGContextAddLineToPoint(ctx, 5.2, 11.8);
+    CGContextAddLineToPoint(ctx, 13.8, 3.2);
+    CGContextAddLineToPoint(ctx, 16.8, 6.2);
+    CGContextAddLineToPoint(ctx, 8.2, 14.8);
+    CGContextClosePath(ctx);
+    CGContextStrokePath(ctx);
+
+    CGContextMoveToPoint(ctx, 11.6, 5.4);
+    CGContextAddLineToPoint(ctx, 14.6, 8.4);
+    CGContextStrokePath(ctx);
+
+    UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return [img imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+}
+
 static UIImage *k93_iconSun(CGFloat size) {
     CGFloat s = floor(size);
     UIGraphicsBeginImageContextWithOptions(CGSizeMake(s, s), NO, 1.0);
@@ -344,6 +369,7 @@ static UIImage *k93_iconSun(CGFloat size) {
 @property (nonatomic, strong) UIButton *closeButton;
 @property (nonatomic, strong) UIButton *jumpBackCircleButton;
 @property (nonatomic, strong, readwrite, nullable) UIButton *audioButton;
+@property (nonatomic, strong, readwrite, nullable) UIButton *inkButton;
 @property (nonatomic, strong) UIButton *bookmarkButton;
 @property (nonatomic, strong, readwrite, nullable) UIButton *moreButton;
 @property (nonatomic, strong, readwrite, nullable) UIButton *syncButton;
@@ -440,6 +466,23 @@ static UIImage *k93_iconSun(CGFloat size) {
 @property (nonatomic, strong, nullable) NSTimer *clockTimer;
 @property (nonatomic, strong) NSDateFormatter *timeFormatter;
 @property (nonatomic, strong) K93Theme *theme;
+- (void)refreshFooterStatusText;
+@end
+
+@interface K93ReaderChromeTimerProxy : NSObject
+@property (nonatomic, weak, nullable) K93ReaderChrome *target;
+- (void)tick:(NSTimer *)timer;
+@end
+
+@implementation K93ReaderChromeTimerProxy
+- (void)tick:(NSTimer *)timer {
+    K93ReaderChrome *t = self.target;
+    if (t) {
+        [t refreshFooterStatusText];
+    } else {
+        [timer invalidate];
+    }
+}
 @end
 
 @implementation K93ReaderChrome
@@ -482,6 +525,8 @@ static UIImage *k93_iconSun(CGFloat size) {
         _showProgressBar = YES;
         _showSyncButton = YES;
         _showAudioButton = NO;
+        _showInkButton = NO;
+        _inkModeActive = NO;
         _showDocumentTools = NO;
         _horizontalSwipesEnabled = YES;
         _lineGuideLevel = [K93LineGuideOverlayView savedLineGuideLevel];
@@ -581,6 +626,12 @@ static UIImage *k93_iconSun(CGFloat size) {
                                          accessibilityLabel:@"Paired Audiobook"];
     self.audioButton.hidden = !self.showAudioButton;
 
+    self.inkButton = [self makeCircleGlassButtonWithImage:k93_iconInkPen()
+                                                    title:nil
+                                                   action:@selector(handleInk)
+                                       accessibilityLabel:@"Draw vector ink"];
+    self.inkButton.hidden = !self.showInkButton;
+
     self.bookmarkButton = [self makeCircleGlassButtonWithImage:k93_iconBookmark(self.currentPageBookmarked)
                                                          title:nil
                                                         action:@selector(handleBookmark)
@@ -598,6 +649,7 @@ static UIImage *k93_iconSun(CGFloat size) {
     [self.topBar addSubview:self.closeButton];
     [self.topBar addSubview:self.jumpBackCircleButton];
     [self.topBar addSubview:self.audioButton];
+    [self.topBar addSubview:self.inkButton];
     [self.topBar addSubview:self.bookmarkButton];
     [self.topBar addSubview:self.moreButton];
 
@@ -893,9 +945,11 @@ static UIImage *k93_iconSun(CGFloat size) {
     [self updateFooterModeVisibility];
     [self refreshFooterStatusText];
 
+    K93ReaderChromeTimerProxy *timerProxy = [[K93ReaderChromeTimerProxy alloc] init];
+    timerProxy.target = self;
     self.clockTimer = [NSTimer scheduledTimerWithTimeInterval:30.0
-                                                       target:self
-                                                     selector:@selector(refreshFooterStatusText)
+                                                       target:timerProxy
+                                                     selector:@selector(tick:)
                                                      userInfo:nil
                                                       repeats:YES];
 }
@@ -1028,6 +1082,17 @@ static UIImage *k93_iconSun(CGFloat size) {
     if (self.hostView) [self layoutInBounds:self.hostView.bounds];
 }
 
+- (void)setShowInkButton:(BOOL)showInkButton {
+    _showInkButton = showInkButton;
+    self.inkButton.hidden = !showInkButton;
+    if (self.hostView) [self layoutInBounds:self.hostView.bounds];
+}
+
+- (void)setInkModeActive:(BOOL)inkModeActive {
+    _inkModeActive = inkModeActive;
+    self.inkButton.tintColor = inkModeActive ? self.theme.accentOnGlassColor : self.theme.primaryOnGlassColor;
+}
+
 - (void)setCurrentPageBookmarked:(BOOL)currentPageBookmarked {
     _currentPageBookmarked = currentPageBookmarked;
     [self.bookmarkButton setImage:k93_iconBookmark(currentPageBookmarked) forState:UIControlStateNormal];
@@ -1053,6 +1118,12 @@ static UIImage *k93_iconSun(CGFloat size) {
     self.moreButton.frame = CGRectMake(rx, kK93TopButtonY, btnSz, btnSz);
     rx -= (btnSz + btnGap);
     self.bookmarkButton.frame = CGRectMake(rx, kK93TopButtonY, btnSz, btnSz);
+
+    self.inkButton.hidden = !self.showInkButton;
+    if (self.showInkButton) {
+        rx -= (btnSz + btnGap);
+        self.inkButton.frame = CGRectMake(rx, kK93TopButtonY, btnSz, btnSz);
+    }
 
     self.audioButton.hidden = !self.showAudioButton;
     if (self.showAudioButton) {
@@ -1352,6 +1423,7 @@ static UIImage *k93_iconSun(CGFloat size) {
         self.closeButton ?: [NSNull null],
         self.jumpBackCircleButton ?: [NSNull null],
         self.audioButton ?: [NSNull null],
+        self.inkButton ?: [NSNull null],
         self.bookmarkButton ?: [NSNull null],
         self.moreButton ?: [NSNull null],
         self.settingsButton ?: [NSNull null]
@@ -1365,6 +1437,7 @@ static UIImage *k93_iconSun(CGFloat size) {
         }
     }
     self.bookmarkButton.tintColor = self.currentPageBookmarked ? theme.accentOnGlassColor : theme.primaryOnGlassColor;
+    self.inkButton.tintColor = self.inkModeActive ? theme.accentOnGlassColor : theme.primaryOnGlassColor;
     self.jumpBackCircleButton.tintColor = theme.accentOnGlassColor;
     self.audioButton.tintColor = theme.accentOnGlassColor;
 
@@ -1661,6 +1734,7 @@ static UIImage *k93_iconSun(CGFloat size) {
     __weak typeof(self) weakSelf = self;
 
     [actions addObject:[K93MenuAction actionWithTitle:@"Contents & Bookmarks"
+                                             iconName:@"toc"
                                                 style:K93MenuActionStyleDefault
                                               handler:^{
         __strong typeof(weakSelf) s = weakSelf;
@@ -1669,6 +1743,7 @@ static UIImage *k93_iconSun(CGFloat size) {
 
     if (self.showSearchButton || [self.delegate respondsToSelector:@selector(readerChromeDidTapSearch:)]) {
         [actions addObject:[K93MenuAction actionWithTitle:@"Search in Book"
+                                                 iconName:@"search"
                                                     style:K93MenuActionStyleDefault
                                                   handler:^{
             __strong typeof(weakSelf) s = weakSelf;
@@ -1680,6 +1755,7 @@ static UIImage *k93_iconSun(CGFloat size) {
 
     if (self.showHighlightButton || [self.delegate respondsToSelector:@selector(readerChromeDidTapHighlightsList:)]) {
         [actions addObject:[K93MenuAction actionWithTitle:@"Highlights & Notes"
+                                                 iconName:@"highlights"
                                                     style:K93MenuActionStyleDefault
                                                   handler:^{
             __strong typeof(weakSelf) s = weakSelf;
@@ -1692,11 +1768,25 @@ static UIImage *k93_iconSun(CGFloat size) {
         }]];
     }
 
+    if (self.showInkButton && [self.delegate respondsToSelector:@selector(readerChromeDidTapInk:)]) {
+        [actions addObject:[K93MenuAction actionWithTitle:@"Draw / Vector Ink"
+                                                 subtitle:nil
+                                               detailText:(self.inkModeActive ? @"Active" : nil)
+                                                 iconName:@"draw"
+                                                    style:K93MenuActionStyleDefault
+                                                  checked:self.inkModeActive
+                                                  handler:^{
+            __strong typeof(weakSelf) s = weakSelf;
+            if (s) [s.delegate readerChromeDidTapInk:s];
+        }]];
+    }
+
     if ([self.delegate respondsToSelector:@selector(readerChromeDidTapLineGuide:)]) {
         NSString *lgSub = [K93LineGuideOverlayView displayNameForLevel:self.lineGuideLevel];
         [actions addObject:[K93MenuAction actionWithTitle:@"Line Guide"
                                                  subtitle:nil
                                                detailText:lgSub
+                                                 iconName:@"lineguide"
                                                     style:K93MenuActionStyleDefault
                                                   checked:(self.lineGuideLevel != K93LineGuideLevelOff)
                                                   handler:^{
@@ -1707,6 +1797,7 @@ static UIImage *k93_iconSun(CGFloat size) {
 
     if ([self.delegate respondsToSelector:@selector(readerChromeDidTapBookDetails:)]) {
         [actions addObject:[K93MenuAction actionWithTitle:@"Book Details"
+                                                 iconName:@"info"
                                                     style:K93MenuActionStyleDefault
                                                   handler:^{
             __strong typeof(weakSelf) s = weakSelf;
@@ -1716,6 +1807,7 @@ static UIImage *k93_iconSun(CGFloat size) {
 
     if (self.showDictionaryButton && [self.delegate respondsToSelector:@selector(readerChromeDidTapDictionary:)]) {
         [actions addObject:[K93MenuAction actionWithTitle:@"Dictionaries (WikDict)"
+                                                 iconName:@"dictionary"
                                                     style:K93MenuActionStyleDefault
                                                   handler:^{
             __strong typeof(weakSelf) s = weakSelf;
@@ -1726,6 +1818,7 @@ static UIImage *k93_iconSun(CGFloat size) {
     if (self.showDocumentTools) {
         if ([self.delegate respondsToSelector:@selector(readerChromeDidTapManualCrop:)]) {
             [actions addObject:[K93MenuAction actionWithTitle:@"Manual Crop"
+                                                     iconName:@"grid"
                                                         style:K93MenuActionStyleDefault
                                                       handler:^{
                 __strong typeof(weakSelf) s = weakSelf;
@@ -1734,6 +1827,7 @@ static UIImage *k93_iconSun(CGFloat size) {
         }
         if ([self.delegate respondsToSelector:@selector(readerChromeDidTapArticleFlow:)]) {
             [actions addObject:[K93MenuAction actionWithTitle:@"Article Flow"
+                                                     iconName:@"book"
                                                         style:K93MenuActionStyleDefault
                                                       handler:^{
                 __strong typeof(weakSelf) s = weakSelf;
@@ -1742,6 +1836,7 @@ static UIImage *k93_iconSun(CGFloat size) {
         }
         if ([self.delegate respondsToSelector:@selector(readerChromeDidTapScanEnhance:)]) {
             [actions addObject:[K93MenuAction actionWithTitle:@"Scan Enhance"
+                                                     iconName:@"theme"
                                                         style:K93MenuActionStyleDefault
                                                       handler:^{
                 __strong typeof(weakSelf) s = weakSelf;
@@ -1752,6 +1847,7 @@ static UIImage *k93_iconSun(CGFloat size) {
 
     if (self.showSyncButton) {
         [actions addObject:[K93MenuAction actionWithTitle:@"KOReader Sync"
+                                                 iconName:@"sync"
                                                     style:K93MenuActionStyleDefault
                                                   handler:^{
             __strong typeof(weakSelf) s = weakSelf;
@@ -2005,14 +2101,12 @@ static UIImage *k93_iconSun(CGFloat size) {
 }
 
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer {
+    if (self.inkModeActive) {
+        return NO;
+    }
     if ((gestureRecognizer == self.swipeLeftRecognizer || gestureRecognizer == self.swipeRightRecognizer) &&
         !self.horizontalSwipesEnabled) {
         return NO;
-    }
-    if ([self.delegate respondsToSelector:@selector(readerChromeShouldHandleGestures:)]) {
-        if (![self.delegate readerChromeShouldHandleGestures:self]) {
-            return (gestureRecognizer == self.tapRecognizer);
-        }
     }
 
     CGPoint pt = [gestureRecognizer locationInView:self.hostView];
@@ -2029,6 +2123,12 @@ static UIImage *k93_iconSun(CGFloat size) {
     if (self.rangeBannerVisible && CGRectContainsPoint(self.rangeBanner.frame, pt)) return NO;
     if (self.selectionBarVisible || self.rangeBannerVisible) {
         if (gestureRecognizer != self.tapRecognizer) return NO;
+    }
+
+    if ([self.delegate respondsToSelector:@selector(readerChromeShouldHandleGestures:)]) {
+        if (![self.delegate readerChromeShouldHandleGestures:self]) {
+            return (gestureRecognizer == self.tapRecognizer);
+        }
     }
 
     if (gestureRecognizer == self.brightnessPanRecognizer) {
@@ -2076,6 +2176,9 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         return;
     }
 
+    BOOL gesturesAllowed = ![self.delegate respondsToSelector:@selector(readerChromeShouldHandleGestures:)] ||
+                           [self.delegate readerChromeShouldHandleGestures:self];
+
     K93TapAction action = k93_tap_zone_resolve(self.tapProfile,
                                                (double)pt.x,
                                                (double)pt.y,
@@ -2084,10 +2187,14 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
                                                self.rightToLeft ? 1 : 0);
     switch (action) {
         case K93TapActionPrev:
-            [self.delegate readerChromeDidRequestPreviousPage:self];
+            if (gesturesAllowed) {
+                [self.delegate readerChromeDidRequestPreviousPage:self];
+            }
             break;
         case K93TapActionNext:
-            [self.delegate readerChromeDidRequestNextPage:self];
+            if (gesturesAllowed) {
+                [self.delegate readerChromeDidRequestNextPage:self];
+            }
             break;
         case K93TapActionToggleHUD:
             [self toggleHUDAnimated:YES];
@@ -2225,6 +2332,12 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 - (void)handleAudio {
     if ([self.delegate respondsToSelector:@selector(readerChromeDidTapAudio:)]) {
         [self.delegate readerChromeDidTapAudio:self];
+    }
+}
+
+- (void)handleInk {
+    if ([self.delegate respondsToSelector:@selector(readerChromeDidTapInk:)]) {
+        [self.delegate readerChromeDidTapInk:self];
     }
 }
 

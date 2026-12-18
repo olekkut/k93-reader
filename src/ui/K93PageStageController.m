@@ -1,4 +1,5 @@
 #import "K93PageStageController.h"
+#import "K93GlassAssetFactory.h"
 #import <math.h>
 
 NSString * const K93PageTurnModeDidChangeNotification = @"K93PageTurnModeDidChangeNotification";
@@ -26,14 +27,22 @@ static UIImage *k93_paperEdgeGradientStrip(BOOL isDark) {
     return img;
 }
 
-@interface K93PageStageController () {
+@interface K93PageStageController () <UIGestureRecognizerDelegate> {
     K93PageStageState _state;
     BOOL _suppressScrollCallbacks;
     BOOL _pendingAnimatedSlideCommit;
     NSInteger _pendingAnimatedTargetPage;
+    CGFloat _pinchStartScale;
+    CGPoint _pinchAnchorUnzoomed;
+    CGPoint _pinchLastStagePoint;
+    BOOL _hasPinchLastStagePoint;
 }
 @property (nonatomic, strong, readwrite) UIView *stageView;
 @property (nonatomic, strong, readwrite) UIScrollView *scrollView;
+@property (nonatomic, strong, readwrite) UIPinchGestureRecognizer *continuousPinchRecognizer;
+@property (nonatomic, strong, readwrite) UIButton *zoomResetBadgeButton;
+@property (nonatomic, assign, readwrite) CGFloat continuousZoomScale;
+@property (nonatomic, strong) UIView *topStatusBarGuardView;
 @property (nonatomic, strong) NSMutableArray<id> *slotViews; /* 3 entries: UIView or NSNull */
 @property (nonatomic, strong) UIImageView *edgeGradientView;
 @property (nonatomic, strong) K93Theme *theme;
@@ -64,6 +73,10 @@ static UIImage *k93_paperEdgeGradientStrip(BOOL isDark) {
         _theme = [K93Theme currentGlobalTheme];
         _interactiveScrollEnabled = YES;
         _verticalPageGap = K93_PAGE_STAGE_DEFAULT_GAP_PX;
+        _continuousScrollTopInset = 20.0;
+        _continuousZoomEnabled = NO;
+        _continuousZoomScale = 1.0;
+        _maxContinuousZoomScale = 4.0;
 
         k93_page_stage_init(&_state,
                             [K93PageStageController savedPageTurnMode],
@@ -95,6 +108,34 @@ static UIImage *k93_paperEdgeGradientStrip(BOOL isDark) {
         _edgeGradientView.hidden = YES;
         [_scrollView addSubview:_edgeGradientView];
 
+        /* 20 px opaque canvas guard at top of Continuous Scroll so text never collides with iOS status bar */
+        _topStatusBarGuardView = [[UIView alloc] initWithFrame:CGRectMake(0.0, 0.0, CGRectGetWidth(safeFrame), _continuousScrollTopInset)];
+        _topStatusBarGuardView.backgroundColor = _theme.canvasColor;
+        _topStatusBarGuardView.userInteractionEnabled = NO;
+        _topStatusBarGuardView.hidden = YES;
+        [_stageView addSubview:_topStatusBarGuardView];
+
+        /* Stage-wide pinch-to-zoom for Continuous Vertical Scroll (1.0x..4.0x, decoupled from page lock) */
+        _continuousPinchRecognizer = [[UIPinchGestureRecognizer alloc] initWithTarget:self
+                                                                               action:@selector(handleContinuousPinch:)];
+        _continuousPinchRecognizer.delegate = self;
+        _continuousPinchRecognizer.enabled = NO;
+        [_scrollView addGestureRecognizer:_continuousPinchRecognizer];
+
+        /* Quick 1x reset badge shown whenever continuousZoomScale > 1.05 */
+        _zoomResetBadgeButton = [UIButton buttonWithType:UIButtonTypeCustom];
+        _zoomResetBadgeButton.titleLabel.font = [UIFont fontWithName:@"HelveticaNeue-Bold" size:12.0]
+            ?: [UIFont boldSystemFontOfSize:12.0];
+        _zoomResetBadgeButton.contentEdgeInsets = UIEdgeInsetsMake(0.0, 12.0, 0.0, 12.0);
+        _zoomResetBadgeButton.accessibilityLabel = @"Reset zoom to 1x";
+        [_zoomResetBadgeButton setTitle:@"1x" forState:UIControlStateNormal];
+        [_zoomResetBadgeButton addTarget:self
+                                  action:@selector(handleZoomResetBadgeTapped)
+                        forControlEvents:UIControlEventTouchUpInside];
+        _zoomResetBadgeButton.hidden = YES;
+        [_stageView addSubview:_zoomResetBadgeButton];
+
+        [self applyTheme:_theme];
         [self configureScrollViewForCurrentMode];
     }
     return self;
@@ -102,7 +143,41 @@ static UIImage *k93_paperEdgeGradientStrip(BOOL isDark) {
 
 - (void)dealloc {
     _scrollView.delegate = nil;
+    _continuousPinchRecognizer.delegate = nil;
     [self evictAllSlots];
+}
+
+#pragma mark - Helpers
+
+- (CGFloat)effectiveContinuousZoom {
+    if (_state.mode == K93PageTurnModeScroll && self.continuousZoomEnabled) {
+        return MAX(1.0, MIN(self.maxContinuousZoomScale, self.continuousZoomScale));
+    }
+    return 1.0;
+}
+
+- (CGFloat)activeScrollTopInset {
+    if (_state.mode == K93PageTurnModeScroll) {
+        return MAX(0.0, floor(self.continuousScrollTopInset));
+    }
+    return 0.0;
+}
+
+- (void)updateZoomResetBadge {
+    BOOL show = (_state.mode == K93PageTurnModeScroll &&
+                 self.continuousZoomEnabled &&
+                 !self.zoomResetBadgeSuppressed &&
+                 self.continuousZoomScale > 1.05);
+    self.zoomResetBadgeButton.hidden = !show;
+    if (show) {
+        NSString *title = [NSString stringWithFormat:@"%.1fx | 1x", (double)self.continuousZoomScale];
+        [self.zoomResetBadgeButton setTitle:title forState:UIControlStateNormal];
+        CGFloat topY = [self activeScrollTopInset] + 10.0;
+        CGSize fit = [self.zoomResetBadgeButton sizeThatFits:CGSizeMake(140.0, 34.0)];
+        CGFloat w = floor(MAX(64.0, fit.width));
+        self.zoomResetBadgeButton.frame = CGRectMake(16.0, floor(topY), w, 34.0);
+        [self.stageView bringSubviewToFront:self.zoomResetBadgeButton];
+    }
 }
 
 #pragma mark - Properties
@@ -118,12 +193,16 @@ static UIImage *k93_paperEdgeGradientStrip(BOOL isDark) {
         return;
     }
     _pendingAnimatedSlideCommit = NO;
+    if (norm != K93PageTurnModeScroll && fabs(self.continuousZoomScale - 1.0) > 0.001) {
+        self.continuousZoomScale = 1.0;
+    }
     K93PageSlotDelta delta;
     k93_page_stage_set_mode(&_state, norm, &delta);
     [self applySlotDelta:&delta];
     [self configureScrollViewForCurrentMode];
     [self syncScrollViewContentGeometryAndOffsetForCurrentPage];
     [self applySlotFramesToViews];
+    [self updateZoomResetBadge];
 }
 
 - (BOOL)rightToLeft {
@@ -148,6 +227,42 @@ static UIImage *k93_paperEdgeGradientStrip(BOOL isDark) {
         [self syncScrollViewContentGeometryAndOffsetForCurrentPage];
         [self applySlotFramesToViews];
     }
+}
+
+- (void)setContinuousScrollTopInset:(CGFloat)continuousScrollTopInset {
+    CGFloat clamped = MAX(0.0, floor(continuousScrollTopInset));
+    if (fabs(_continuousScrollTopInset - clamped) < 0.5) return;
+    _continuousScrollTopInset = clamped;
+    [self configureScrollViewForCurrentMode];
+    if (_state.mode == K93PageTurnModeScroll) {
+        [self syncScrollViewContentGeometryAndOffsetForCurrentPage];
+        [self updateZoomResetBadge];
+    }
+}
+
+- (void)setContinuousZoomEnabled:(BOOL)continuousZoomEnabled {
+    _continuousZoomEnabled = continuousZoomEnabled;
+    if (!continuousZoomEnabled && fabs(self.continuousZoomScale - 1.0) > 0.001) {
+        self.continuousZoomScale = 1.0;
+    }
+    [self configureScrollViewForCurrentMode];
+    if (_state.mode == K93PageTurnModeScroll) {
+        [self syncScrollViewContentGeometryAndOffsetForCurrentPage];
+        [self applySlotFramesToViews];
+    }
+    [self updateZoomResetBadge];
+}
+
+- (void)setMaxContinuousZoomScale:(CGFloat)maxContinuousZoomScale {
+    _maxContinuousZoomScale = MAX(1.0, MIN(8.0, maxContinuousZoomScale));
+    if (self.continuousZoomScale > _maxContinuousZoomScale) {
+        [self setContinuousZoomScale:_maxContinuousZoomScale animated:NO];
+    }
+}
+
+- (void)setZoomResetBadgeSuppressed:(BOOL)zoomResetBadgeSuppressed {
+    _zoomResetBadgeSuppressed = zoomResetBadgeSuppressed;
+    [self updateZoomResetBadge];
 }
 
 - (void)setInteractiveScrollEnabled:(BOOL)interactiveScrollEnabled {
@@ -178,8 +293,13 @@ static UIImage *k93_paperEdgeGradientStrip(BOOL isDark) {
     self.theme = theme;
     self.stageView.backgroundColor = theme.canvasColor;
     self.scrollView.backgroundColor = theme.canvasColor;
+    self.topStatusBarGuardView.backgroundColor = theme.canvasColor;
     self.scrollView.indicatorStyle = theme.isDark ? UIScrollViewIndicatorStyleWhite : UIScrollViewIndicatorStyleBlack;
     self.edgeGradientView.image = k93_paperEdgeGradientStrip(theme.isDark);
+
+    UIImage *pillBg = [K93GlassAssetFactory capsulePillImageForTheme:theme];
+    [self.zoomResetBadgeButton setBackgroundImage:pillBg forState:UIControlStateNormal];
+    [self.zoomResetBadgeButton setTitleColor:theme.accentOnGlassColor forState:UIControlStateNormal];
 }
 
 - (void)layoutInFrame:(CGRect)frame {
@@ -190,6 +310,11 @@ static UIImage *k93_paperEdgeGradientStrip(BOOL isDark) {
     BOOL sizeChanged = !CGSizeEqualToSize(self.stageView.bounds.size, snapped.size);
     self.stageView.frame = snapped;
     self.scrollView.frame = self.stageView.bounds;
+
+    CGFloat topIns = [self activeScrollTopInset];
+    self.topStatusBarGuardView.frame = CGRectMake(0.0, 0.0, snapped.size.width, topIns);
+    [self.stageView bringSubviewToFront:self.topStatusBarGuardView];
+    [self updateZoomResetBadge];
 
     if (sizeChanged || fabs((double)_state.viewport_width - (double)snapped.size.width) > 0.5 ||
         fabs((double)_state.viewport_height - (double)snapped.size.height) > 0.5) {
@@ -210,7 +335,12 @@ static UIImage *k93_paperEdgeGradientStrip(BOOL isDark) {
         self.scrollView.alwaysBounceVertical = NO;
         self.scrollView.showsHorizontalScrollIndicator = NO;
         self.scrollView.showsVerticalScrollIndicator = NO;
+        self.scrollView.directionalLockEnabled = YES;
+        self.scrollView.contentInset = UIEdgeInsetsZero;
+        self.scrollView.scrollIndicatorInsets = UIEdgeInsetsZero;
         self.edgeGradientView.hidden = YES;
+        self.topStatusBarGuardView.hidden = YES;
+        self.continuousPinchRecognizer.enabled = NO;
     } else if (_state.mode == K93PageTurnModeSlide) {
         self.scrollView.scrollEnabled = self.interactiveScrollEnabled && (_state.total_pages > 1);
         self.scrollView.pagingEnabled = YES;
@@ -218,15 +348,30 @@ static UIImage *k93_paperEdgeGradientStrip(BOOL isDark) {
         self.scrollView.alwaysBounceVertical = NO;
         self.scrollView.showsHorizontalScrollIndicator = NO;
         self.scrollView.showsVerticalScrollIndicator = NO;
+        self.scrollView.directionalLockEnabled = YES;
+        self.scrollView.contentInset = UIEdgeInsetsZero;
+        self.scrollView.scrollIndicatorInsets = UIEdgeInsetsZero;
+        self.topStatusBarGuardView.hidden = YES;
+        self.continuousPinchRecognizer.enabled = NO;
     } else {
+        CGFloat z = [self effectiveContinuousZoom];
+        CGFloat topIns = [self activeScrollTopInset];
         self.scrollView.scrollEnabled = self.interactiveScrollEnabled && (_state.total_pages > 0);
         self.scrollView.pagingEnabled = NO;
-        self.scrollView.alwaysBounceHorizontal = NO;
+        self.scrollView.alwaysBounceHorizontal = (z > 1.01);
         self.scrollView.alwaysBounceVertical = YES;
-        self.scrollView.showsHorizontalScrollIndicator = NO;
+        self.scrollView.showsHorizontalScrollIndicator = (z > 1.01);
         self.scrollView.showsVerticalScrollIndicator = YES;
+        self.scrollView.directionalLockEnabled = (z <= 1.01);
+        self.scrollView.contentInset = UIEdgeInsetsMake(topIns, 0.0, 0.0, 0.0);
+        self.scrollView.scrollIndicatorInsets = UIEdgeInsetsMake(topIns, 0.0, 0.0, 0.0);
         self.edgeGradientView.hidden = YES;
+        self.topStatusBarGuardView.hidden = (topIns < 1.0);
+        self.topStatusBarGuardView.frame = CGRectMake(0.0, 0.0, floor(CGRectGetWidth(self.stageView.bounds)), topIns);
+        [self.stageView bringSubviewToFront:self.topStatusBarGuardView];
+        self.continuousPinchRecognizer.enabled = self.continuousZoomEnabled && self.interactiveScrollEnabled && (_state.total_pages > 0);
     }
+    [self updateZoomResetBadge];
 }
 
 - (void)syncScrollViewContentGeometryAndOffsetForCurrentPage {
@@ -244,14 +389,162 @@ static UIImage *k93_paperEdgeGradientStrip(BOOL isDark) {
         self.scrollView.contentOffset = CGPointMake(restX, 0.0);
         self.edgeGradientView.hidden = YES;
     } else {
-        CGFloat ch = MAX(vh, (CGFloat)k93_page_stage_scroll_content_height(&_state));
-        CGFloat targetY = (CGFloat)k93_page_stage_scroll_offset_y_for_page(&_state, _state.current_page);
-        CGFloat maxY = MAX(0.0, ch - vh);
-        targetY = MAX(0.0, MIN(targetY, maxY));
-        self.scrollView.contentSize = CGSizeMake(vw, ch);
-        self.scrollView.contentOffset = CGPointMake(0.0, targetY);
+        CGFloat z = [self effectiveContinuousZoom];
+        CGFloat topIns = [self activeScrollTopInset];
+        CGFloat baseH = MAX(vh, (CGFloat)k93_page_stage_scroll_content_height(&_state));
+        CGFloat scaledW = floor(vw * z);
+        CGFloat scaledH = floor(baseH * z);
+        CGFloat targetY = floor((CGFloat)k93_page_stage_scroll_offset_y_for_page(&_state, _state.current_page) * z) - topIns;
+        CGFloat minY = -topIns;
+        CGFloat maxY = MAX(minY, scaledH - vh);
+        targetY = MAX(minY, MIN(targetY, maxY));
+
+        CGFloat maxX = MAX(0.0, scaledW - vw);
+        CGFloat curX = (z > 1.01) ? MAX(0.0, MIN(self.scrollView.contentOffset.x, maxX)) : 0.0;
+        self.scrollView.contentSize = CGSizeMake(scaledW, scaledH);
+        self.scrollView.contentOffset = CGPointMake(curX, targetY);
     }
     _suppressScrollCallbacks = NO;
+}
+
+#pragma mark - Unified Continuous Scroll Pinch-to-Zoom (1.0x..4.0x)
+
+- (void)applyContinuousZoomScale:(CGFloat)scale
+                  anchorUnzoomed:(CGPoint)anchorUnzoomed
+                      stagePoint:(CGPoint)stagePoint
+                     notifyEnded:(BOOL)notifyEnded {
+    if (_state.mode != K93PageTurnModeScroll || !self.continuousZoomEnabled || _state.total_pages <= 0) {
+        return;
+    }
+    CGFloat clamped = MAX(1.0, MIN(self.maxContinuousZoomScale, scale));
+    self.continuousZoomScale = clamped;
+
+    CGFloat vw = (CGFloat)_state.viewport_width;
+    CGFloat vh = (CGFloat)_state.viewport_height;
+    CGFloat topIns = [self activeScrollTopInset];
+    CGFloat baseH = MAX(vh, (CGFloat)k93_page_stage_scroll_content_height(&_state));
+    CGFloat scaledW = floor(vw * clamped);
+    CGFloat scaledH = floor(baseH * clamped);
+
+    CGFloat maxX = MAX(0.0, scaledW - vw);
+    CGFloat minY = -topIns;
+    CGFloat maxY = MAX(minY, scaledH - vh);
+
+    CGFloat newOffX = MAX(0.0, MIN(maxX, anchorUnzoomed.x * clamped - stagePoint.x));
+    CGFloat newOffY = MAX(minY, MIN(maxY, anchorUnzoomed.y * clamped - stagePoint.y));
+
+    _suppressScrollCallbacks = YES;
+    self.scrollView.contentSize = CGSizeMake(scaledW, scaledH);
+    self.scrollView.contentOffset = CGPointMake(newOffX, newOffY);
+    self.scrollView.directionalLockEnabled = (clamped <= 1.01);
+    self.scrollView.alwaysBounceHorizontal = (clamped > 1.01);
+    self.scrollView.showsHorizontalScrollIndicator = (clamped > 1.01);
+    _suppressScrollCallbacks = NO;
+
+    [self applyScrollOffsetY:newOffY notifyDelegate:YES];
+    [self updateZoomResetBadge];
+
+    if ([self.delegate respondsToSelector:@selector(pageStage:didChangeContinuousZoomScale:)]) {
+        [self.delegate pageStage:self didChangeContinuousZoomScale:clamped];
+    }
+    if ([self.delegate respondsToSelector:@selector(pageStageDidScroll:)]) {
+        [self.delegate pageStageDidScroll:self];
+    }
+    if (notifyEnded && [self.delegate respondsToSelector:@selector(pageStage:didEndContinuousZoomAtScale:)]) {
+        [self.delegate pageStage:self didEndContinuousZoomAtScale:clamped];
+    }
+}
+
+- (void)setContinuousZoomScale:(CGFloat)scale animated:(BOOL)animated {
+    CGPoint centerPt = CGPointMake(CGRectGetMidX(self.stageView.bounds),
+                                   CGRectGetMidY(self.stageView.bounds));
+    [self setContinuousZoomScale:scale aroundStagePoint:centerPt animated:animated];
+}
+
+- (void)setContinuousZoomScale:(CGFloat)scale aroundStagePoint:(CGPoint)stagePoint animated:(BOOL)animated {
+    if (_state.mode != K93PageTurnModeScroll || !self.continuousZoomEnabled) return;
+    CGFloat oldZ = MAX(1.0, self.continuousZoomScale);
+    CGPoint anchor = CGPointMake((self.scrollView.contentOffset.x + stagePoint.x) / oldZ,
+                                 (self.scrollView.contentOffset.y + stagePoint.y) / oldZ);
+    if (animated) {
+        __weak typeof(self) weakSelf = self;
+        [UIView animateWithDuration:0.20 animations:^{
+            __strong typeof(weakSelf) s = weakSelf;
+            if (!s) return;
+            [s applyContinuousZoomScale:scale anchorUnzoomed:anchor stagePoint:stagePoint notifyEnded:NO];
+        } completion:^(BOOL finished) {
+            (void)finished;
+            __strong typeof(weakSelf) s = weakSelf;
+            if (!s) return;
+            if ([s.delegate respondsToSelector:@selector(pageStageDidScroll:)]) {
+                [s.delegate pageStageDidScroll:s];
+            }
+            if ([s.delegate respondsToSelector:@selector(pageStage:didEndContinuousZoomAtScale:)]) {
+                [s.delegate pageStage:s didEndContinuousZoomAtScale:s.continuousZoomScale];
+            }
+        }];
+    } else {
+        [self applyContinuousZoomScale:scale anchorUnzoomed:anchor stagePoint:stagePoint notifyEnded:YES];
+    }
+}
+
+- (void)resetContinuousZoomAnimated:(BOOL)animated {
+    [self setContinuousZoomScale:1.0 animated:animated];
+}
+
+- (void)handleZoomResetBadgeTapped {
+    [self resetContinuousZoomAnimated:YES];
+}
+
+- (void)handleContinuousPinch:(UIPinchGestureRecognizer *)gr {
+    if (_state.mode != K93PageTurnModeScroll || !self.continuousZoomEnabled || _state.total_pages <= 0) {
+        return;
+    }
+    CGPoint ptInStage = [gr locationInView:self.stageView];
+    if (gr.state == UIGestureRecognizerStateBegan) {
+        _pinchStartScale = MAX(1.0, self.continuousZoomScale);
+        _pinchLastStagePoint = ptInStage;
+        _hasPinchLastStagePoint = YES;
+        _pinchAnchorUnzoomed = CGPointMake((self.scrollView.contentOffset.x + ptInStage.x) / _pinchStartScale,
+                                           (self.scrollView.contentOffset.y + ptInStage.y) / _pinchStartScale);
+        if ([self.delegate respondsToSelector:@selector(pageStageWillBeginInteractiveScroll:)]) {
+            [self.delegate pageStageWillBeginInteractiveScroll:self];
+        }
+    } else if (gr.state == UIGestureRecognizerStateChanged) {
+        if (gr.numberOfTouches >= 2) {
+            _pinchLastStagePoint = ptInStage;
+            _hasPinchLastStagePoint = YES;
+        }
+        CGPoint stablePt = _hasPinchLastStagePoint ? _pinchLastStagePoint : ptInStage;
+        CGFloat target = MAX(1.0, MIN(self.maxContinuousZoomScale, _pinchStartScale * gr.scale));
+        [self applyContinuousZoomScale:target
+                        anchorUnzoomed:_pinchAnchorUnzoomed
+                            stagePoint:stablePt
+                           notifyEnded:NO];
+    } else if (gr.state == UIGestureRecognizerStateEnded ||
+               gr.state == UIGestureRecognizerStateCancelled ||
+               gr.state == UIGestureRecognizerStateFailed) {
+        CGPoint stablePt = _hasPinchLastStagePoint ? _pinchLastStagePoint : ptInStage;
+        _hasPinchLastStagePoint = NO;
+        CGFloat finalScale = self.continuousZoomScale;
+        if (finalScale < 1.04) {
+            finalScale = 1.0;
+        }
+        [self applyContinuousZoomScale:finalScale
+                        anchorUnzoomed:_pinchAnchorUnzoomed
+                            stagePoint:stablePt
+                           notifyEnded:YES];
+        if ([self.delegate respondsToSelector:@selector(pageStageDidEndInteractiveScroll:)]) {
+            [self.delegate pageStageDidEndInteractiveScroll:self];
+        }
+    }
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
+shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
+    (void)gestureRecognizer;
+    (void)otherGestureRecognizer;
+    return NO;
 }
 
 #pragma mark - Slot Lifecycle (Strict Evict-Before-Bind, Max 3 Slots)
@@ -269,6 +562,20 @@ static UIImage *k93_paperEdgeGradientStrip(BOOL isDark) {
         self.slotViews[(NSUInteger)slotIndex] = created;
     }
     return created;
+}
+
+- (CGRect)scaledFrameForSlot:(K93PageSlot)s {
+    if (_state.mode == K93PageTurnModeScroll) {
+        CGFloat z = [self effectiveContinuousZoom];
+        return CGRectMake(0.0,
+                          floor((CGFloat)s.origin_y * z),
+                          floor((CGFloat)s.width * z),
+                          floor((CGFloat)s.height * z));
+    }
+    return CGRectMake(floor((CGFloat)s.origin_x),
+                      floor((CGFloat)s.origin_y),
+                      floor((CGFloat)s.width),
+                      floor((CGFloat)s.height));
 }
 
 - (void)applySlotDelta:(const K93PageSlotDelta *)delta {
@@ -298,10 +605,7 @@ static UIImage *k93_paperEdgeGradientStrip(BOOL isDark) {
         UIView *view = [self ensureSlotViewForIndex:slotIdx];
         if (!view) continue;
         K93PageSlot s = _state.slots[slotIdx];
-        view.frame = CGRectMake(floor((CGFloat)s.origin_x),
-                                floor((CGFloat)s.origin_y),
-                                floor((CGFloat)s.width),
-                                floor((CGFloat)s.height));
+        view.frame = [self scaledFrameForSlot:s];
         if (view.superview != self.scrollView) {
             [self.scrollView insertSubview:view belowSubview:self.edgeGradientView];
         }
@@ -316,10 +620,7 @@ static UIImage *k93_paperEdgeGradientStrip(BOOL isDark) {
         if (![obj isKindOfClass:[UIView class]]) continue;
         UIView *view = (UIView *)obj;
         if (s.bound) {
-            view.frame = CGRectMake(floor((CGFloat)s.origin_x),
-                                    floor((CGFloat)s.origin_y),
-                                    floor((CGFloat)s.width),
-                                    floor((CGFloat)s.height));
+            view.frame = [self scaledFrameForSlot:s];
             if (view.superview != self.scrollView) {
                 [self.scrollView insertSubview:view belowSubview:self.edgeGradientView];
             }
@@ -378,10 +679,15 @@ static UIImage *k93_paperEdgeGradientStrip(BOOL isDark) {
     }
 
     if (animated && _state.mode == K93PageTurnModeScroll) {
-        CGFloat targetY = (CGFloat)k93_page_stage_scroll_offset_y_for_page(&_state, clamped);
-        CGFloat maxY = MAX(0.0, self.scrollView.contentSize.height - (CGFloat)_state.viewport_height);
-        targetY = MAX(0.0, MIN(targetY, maxY));
-        [self.scrollView setContentOffset:CGPointMake(0.0, targetY) animated:YES];
+        CGFloat z = [self effectiveContinuousZoom];
+        CGFloat topIns = [self activeScrollTopInset];
+        CGFloat targetY = floor((CGFloat)k93_page_stage_scroll_offset_y_for_page(&_state, clamped) * z) - topIns;
+        CGFloat minY = -topIns;
+        CGFloat maxY = MAX(minY, self.scrollView.contentSize.height - (CGFloat)_state.viewport_height);
+        targetY = MAX(minY, MIN(targetY, maxY));
+        CGFloat maxX = MAX(0.0, self.scrollView.contentSize.width - (CGFloat)_state.viewport_width);
+        CGFloat targetX = MAX(0.0, MIN(self.scrollView.contentOffset.x, maxX));
+        [self.scrollView setContentOffset:CGPointMake(targetX, targetY) animated:YES];
         return;
     }
 
@@ -445,9 +751,15 @@ static UIImage *k93_paperEdgeGradientStrip(BOOL isDark) {
 
 - (void)applyScrollOffsetY:(CGFloat)offsetY notifyDelegate:(BOOL)notify {
     if (_state.mode != K93PageTurnModeScroll || _state.total_pages <= 0) return;
+    CGFloat z = [self effectiveContinuousZoom];
+    CGFloat vh = MAX(1.0, (CGFloat)_state.viewport_height);
+    /* Map zoomed scroll offsetY cleanly to unzoomed viewport center for exact page recycling */
+    CGFloat visCenterUnzoomed = (offsetY + vh * 0.5) / z;
+    CGFloat mathOffsetY = visCenterUnzoomed - vh * 0.5;
+
     int32_t prevPage = _state.current_page;
     K93PageSlotDelta delta;
-    int32_t newPage = k93_page_stage_update_scroll(&_state, (float)offsetY, &delta);
+    int32_t newPage = k93_page_stage_update_scroll(&_state, (float)mathOffsetY, &delta);
     [self applySlotDelta:&delta];
     [self applySlotFramesToViews];
     if (notify && newPage != prevPage &&
@@ -521,6 +833,9 @@ static UIImage *k93_paperEdgeGradientStrip(BOOL isDark) {
         [self updateEdgeGradientForSlideOffsetX:scrollView.contentOffset.x];
     } else if (_state.mode == K93PageTurnModeScroll) {
         [self applyScrollOffsetY:scrollView.contentOffset.y notifyDelegate:YES];
+    }
+    if ([self.delegate respondsToSelector:@selector(pageStageDidScroll:)]) {
+        [self.delegate pageStageDidScroll:self];
     }
 }
 
